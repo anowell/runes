@@ -3705,6 +3705,210 @@ fn states_accept_configured_substates_and_legacy_aliases() {
     );
 }
 
+/// Test: docs and decisions are built-in kinds, each with its own template, its
+/// own substates, and a `--kind` filter that selects it.
+#[test]
+fn docs_and_decisions_are_builtin_kinds() {
+    if !command_exists("jj") {
+        eprintln!("skipping: jj not installed");
+        return;
+    }
+    let (home, store_path) = setup_jj_store("doc-decision-kinds");
+    let store = Path::new(&store_path);
+
+    let doc_id = rune_id(&runes_ok(
+        &home,
+        &[
+            "new",
+            "--project",
+            "test:proj",
+            "How sync works",
+            "--kind",
+            "doc",
+            "--status",
+            "wip:draft",
+        ],
+    ))
+    .to_string();
+    let doc = fs::read_to_string(find_rune_file(store, &doc_id)).expect("read doc");
+    assert!(
+        doc.contains(&format!("doc \"{doc_id}\"")),
+        "kind is the root node: {doc}"
+    );
+    assert!(doc.contains("## Summary"), "doc template not used: {doc}");
+
+    let decision_id = rune_id(&runes_ok(
+        &home,
+        &[
+            "new",
+            "--project",
+            "test:proj",
+            "Use jj as the backend",
+            "--kind",
+            "decision",
+            "--status",
+            "closed:accepted",
+        ],
+    ))
+    .to_string();
+    let decision = fs::read_to_string(find_rune_file(store, &decision_id)).expect("read decision");
+    assert!(
+        decision.contains("## Consequences"),
+        "decision template not used: {decision}"
+    );
+
+    let rejected = runes_output(
+        &home,
+        &[
+            "new",
+            "--project",
+            "test:proj",
+            "Nope",
+            "--kind",
+            "doc",
+            "--status",
+            "wip:impl",
+        ],
+    );
+    assert!(!rejected.status.success(), "wip:impl is not a doc substate");
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        stderr.contains("wip, wip:draft, wip:review"),
+        "error should list the doc substates: {stderr}"
+    );
+    let rejected = runes_output(
+        &home,
+        &[
+            "new",
+            "--project",
+            "test:proj",
+            "Nope",
+            "--status",
+            "closed:accepted",
+        ],
+    );
+    assert!(
+        !rejected.status.success(),
+        "closed:accepted is a decision substate, not a task one"
+    );
+
+    // A status typed as a filter is kind-agnostic: any kind's substate is fair game.
+    let filtered = runes_ok(
+        &home,
+        &[
+            "list",
+            "--project",
+            "test:proj",
+            "--status",
+            "closed:accepted",
+        ],
+    );
+    assert!(filtered.contains(&decision_id), "{filtered}");
+    let rejected = runes_output(
+        &home,
+        &[
+            "list",
+            "--project",
+            "test:proj",
+            "--status",
+            "closed:shipped",
+        ],
+    );
+    assert!(!rejected.status.success(), "no kind allows closed:shipped");
+
+    for filter in ["doc", "docs"] {
+        let listed = runes_ok(
+            &home,
+            &["list", "--project", "test:proj", "--kind", filter, "--all"],
+        );
+        assert!(listed.contains(&doc_id), "--kind {filter}: {listed}");
+        assert!(!listed.contains(&decision_id), "--kind {filter}: {listed}");
+    }
+    let listed = runes_ok(
+        &home,
+        &[
+            "list",
+            "--project",
+            "test:proj",
+            "--kind",
+            "decisions",
+            "--all",
+        ],
+    );
+    assert!(listed.contains(&decision_id), "{listed}");
+    assert!(!listed.contains(&doc_id), "{listed}");
+}
+
+/// Test: a per-kind substate list set through the config file reaches validation,
+/// applies only to that kind, and stops applying once unset.
+#[test]
+fn substates_are_configurable_per_kind() {
+    if !command_exists("jj") {
+        eprintln!("skipping: jj not installed");
+        return;
+    }
+    let (home, _) = setup_jj_store("per-kind-substates");
+    let new_doc = |status: &str| {
+        runes_output(
+            &home,
+            &[
+                "new",
+                "--project",
+                "test:proj",
+                "A doc",
+                "--kind",
+                "doc",
+                "--status",
+                status,
+            ],
+        )
+    };
+
+    runes_ok(
+        &home,
+        &[
+            "config",
+            "set",
+            "kind.doc.state.wip.substate",
+            "outline,draft",
+            "--global",
+        ],
+    );
+    assert_eq!(
+        runes_ok(
+            &home,
+            &["config", "get", "kind.doc.state.wip.substate", "--global"]
+        )
+        .trim(),
+        "outline,draft"
+    );
+    assert!(new_doc("wip:outline").status.success());
+    assert!(
+        !new_doc("wip:review").status.success(),
+        "a per-kind list replaces the built-in one"
+    );
+    // Other kinds keep theirs.
+    runes_ok(
+        &home,
+        &[
+            "new",
+            "--project",
+            "test:proj",
+            "A task",
+            "--status",
+            "wip:impl",
+        ],
+    );
+
+    // Unsetting the override falls back to what it shadowed.
+    runes_ok(
+        &home,
+        &["config", "unset", "kind.doc.state.wip.substate", "--global"],
+    );
+    assert!(new_doc("wip:review").status.success());
+    assert!(!new_doc("wip:outline").status.success());
+}
+
 /// Test: `closed` is terminal for dep resolution and matches every closed substate,
 /// while an exact `state:substate` filter stays exact.
 #[test]

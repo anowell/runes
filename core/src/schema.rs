@@ -3,8 +3,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-// Built-in kind template (content after "# {title}\n\n")
-const BUILTIN_TEMPLATE: &str = "## Description\n\n\n\n## Acceptance\n\n- [ ] ...\n";
+/// Kinds that need no template file or schema declaration to exist.
+pub const BUILTIN_KINDS: [&str; 5] = ["task", "bug", "milestone", "doc", "decision"];
+
+// Built-in kind templates (content after "# {title}\n\n").
+const WORK_TEMPLATE: &str = "## Description\n\n\n\n## Acceptance\n\n- [ ] ...\n";
+const DOC_TEMPLATE: &str = "## Summary\n\n\n\n## Details\n\n\n";
+const DECISION_TEMPLATE: &str = "## Context\n\n\n\n## Decision\n\n\n\n## Consequences\n\n\n";
 
 /// A field definition from the schema: either status or a custom property.
 #[derive(Clone, Debug)]
@@ -130,7 +135,7 @@ impl StoreSchema {
         let mut kinds: Vec<String> = Vec::new();
 
         // Built-in kinds
-        for builtin in &["task", "bug", "milestone"] {
+        for builtin in BUILTIN_KINDS {
             kinds.push(builtin.to_string());
         }
 
@@ -162,9 +167,13 @@ impl StoreSchema {
     }
 }
 
-/// Return the built-in default template used when no custom template file exists.
-pub fn builtin_template() -> &'static str {
-    BUILTIN_TEMPLATE
+/// The built-in template for a kind, used when no template file exists for it.
+pub fn builtin_template(kind: &str) -> &'static str {
+    match kind {
+        "doc" => DOC_TEMPLATE,
+        "decision" => DECISION_TEMPLATE,
+        _ => WORK_TEMPLATE,
+    }
 }
 
 /// Find the path to a custom kind template file, if one exists.
@@ -213,7 +222,7 @@ pub fn load_kind_template(store_path: &Path, project: Option<&str>, kind: &str) 
     }
 
     // Fall back to built-in default
-    BUILTIN_TEMPLATE.to_string()
+    builtin_template(kind).to_string()
 }
 
 /// Load the schema from `.kinds/schema.kdl`.
@@ -383,10 +392,9 @@ mod tests {
     fn parse_default_schema() {
         let schema = StoreSchema::default();
         assert!(schema.fields.is_empty());
-        // Default schema declares task, bug, milestone kinds
-        assert!(schema.kinds.contains_key("task"));
-        assert!(schema.kinds.contains_key("bug"));
-        assert!(schema.kinds.contains_key("milestone"));
+        for kind in BUILTIN_KINDS {
+            assert!(schema.kinds.contains_key(kind), "missing kind {kind}");
+        }
     }
 
     #[test]
@@ -460,15 +468,23 @@ priority "low" "medium" "high" optional
         let custom = load_kind_template(Path::new("/nonexistent"), None, "custom");
         assert!(custom.contains("## Description"));
         assert!(custom.contains("## Acceptance"));
+
+        let doc = load_kind_template(Path::new("/nonexistent"), None, "doc");
+        assert!(doc.contains("## Summary"));
+        assert!(!doc.contains("## Acceptance"));
+
+        let decision = load_kind_template(Path::new("/nonexistent"), None, "decision");
+        assert!(decision.contains("## Context"));
+        assert!(decision.contains("## Consequences"));
     }
 
     #[test]
     fn available_kinds_includes_builtins() {
         let schema = StoreSchema::default();
         let kinds = schema.available_kinds();
-        assert!(kinds.contains(&"task".to_string()));
-        assert!(kinds.contains(&"bug".to_string()));
-        assert!(kinds.contains(&"milestone".to_string()));
+        for kind in BUILTIN_KINDS {
+            assert!(kinds.contains(&kind.to_string()), "missing kind {kind}");
+        }
     }
 
     #[test]

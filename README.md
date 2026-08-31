@@ -100,6 +100,10 @@ runes new "Refactor auth" --status wip --label backend --assignee self
 # Create a milestone
 runes new "v1 Release" --kind milestone
 
+# Docs and decisions are kinds too, for the context work items keep referring to
+runes new "How sync works" --kind doc
+runes new "Use jj as the backend" --kind decision --status closed:accepted
+
 # Edit metadata
 runes edit proj-a3x --status closed
 runes edit proj-a3x --label urgent --assignee alice
@@ -121,6 +125,7 @@ runes list
 runes list --status wip --assignee self       # a state matches its substates too
 runes list --status closed:canceled           # or filter on an exact substate
 runes list --kind milestones
+runes list --kind docs
 
 # Built-in views: open, mine, all, closed
 runes list mine

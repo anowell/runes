@@ -24,6 +24,8 @@ pub struct UserConfig {
     pub(crate) stores: Vec<StoreDefinition>,
     /// Allowed substates, keyed by core state.
     pub(crate) substates: HashMap<String, Vec<String>>,
+    /// Allowed substates for one kind, keyed by kind then core state.
+    pub(crate) kind_substates: HashMap<String, HashMap<String, Vec<String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -109,9 +111,16 @@ impl UserConfig {
                     }
                 }
                 "state" => {
-                    if let Some(core) = first_value(node) {
-                        let substates = split_values(collect_property_values(node, "substate"));
+                    if let Some((core, substates)) = state_node_substates(node) {
                         config.substates.insert(core, substates);
+                    }
+                }
+                "kind" => {
+                    if let Some(name) = first_value(node) {
+                        let entry = config.kind_substates.entry(name).or_default();
+                        for (core, substates) in kind_state_nodes(node) {
+                            entry.insert(core, substates);
+                        }
                     }
                 }
                 "store" => {
@@ -189,6 +198,7 @@ impl UserConfig {
             path_entries,
             stores,
             substates,
+            kind_substates,
         } = other;
         if let Some(detect) = attribution_detect {
             self.attribution_detect = Some(detect);
@@ -239,6 +249,9 @@ impl UserConfig {
         for (core, values) in substates {
             self.substates.insert(core, values);
         }
+        for (kind, values) in kind_substates {
+            self.kind_substates.entry(kind).or_default().extend(values);
+        }
         // Stores: later ones override by name
         for store in stores {
             if let Some(existing) = self.stores.iter_mut().find(|s| s.name == store.name) {
@@ -271,11 +284,16 @@ impl UserConfig {
         None
     }
 
-    /// Core states with the substates this config allows.
+    /// Core states with the substates this config allows, globally and per kind.
     pub fn state_config(&self) -> Result<StateConfig> {
         let mut states = StateConfig::default();
         for (core, substates) in &self.substates {
-            states.set_substates(core, substates.clone())?;
+            states.set_substates(None, core, substates.clone())?;
+        }
+        for (kind, by_core) in &self.kind_substates {
+            for (core, substates) in by_core {
+                states.set_substates(Some(kind), core, substates.clone())?;
+            }
         }
         Ok(states)
     }
@@ -428,10 +446,17 @@ pub fn config_list(path: &Path) -> Result<Vec<(String, String)>> {
                 }
             }
             "state" => {
-                if let Some(core) = first_value(node) {
-                    let substates = split_values(collect_property_values(node, "substate"));
-                    if !substates.is_empty() {
-                        pairs.push((format!("state.{core}.substate"), substates.join(",")));
+                if let Some((core, substates)) = state_node_substates(node) {
+                    pairs.push((format!("state.{core}.substate"), substates.join(",")));
+                }
+            }
+            "kind" => {
+                if let Some(name) = first_value(node) {
+                    for (core, substates) in kind_state_nodes(node) {
+                        pairs.push((
+                            format!("kind.{name}.state.{core}.substate"),
+                            substates.join(","),
+                        ));
                     }
                 }
             }
@@ -510,22 +535,57 @@ pub fn config_get(path: &Path, key: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Parse a dotted key like "user.email" or "query.mine.status"
-/// Returns (node_name, node_arg, property_name)
-fn parse_config_key(key: &str) -> Result<(&str, Option<&str>, &str)> {
-    let parts: Vec<&str> = key.splitn(3, '.').collect();
-    match parts.len() {
-        2 => Ok((parts[0], None, parts[1])),
-        3 => Ok((parts[0], Some(parts[1]), parts[2])),
+/// A dotted config key, resolved to the node path it addresses.
+enum ConfigKey<'a> {
+    /// `user.email`, `state.wip.substate`: one node, optionally with an argument.
+    Node {
+        name: &'a str,
+        arg: Option<&'a str>,
+        prop: &'a str,
+    },
+    /// `kind.doc.state.wip.substate`: a `state` node nested inside a `kind` node.
+    KindState {
+        kind: &'a str,
+        core: &'a str,
+        prop: &'a str,
+    },
+}
+
+fn parse_config_key(key: &str) -> Result<ConfigKey<'_>> {
+    if let ["kind", kind, "state", core, prop] = key.split('.').collect::<Vec<_>>().as_slice() {
+        return Ok(ConfigKey::KindState { kind, core, prop });
+    }
+    match key.splitn(3, '.').collect::<Vec<_>>().as_slice() {
+        [name, prop] => Ok(ConfigKey::Node {
+            name,
+            arg: None,
+            prop,
+        }),
+        [name, arg, prop] => Ok(ConfigKey::Node {
+            name,
+            arg: Some(arg),
+            prop,
+        }),
         _ => Err(Error::new(format!("Invalid config key '{key}'"))),
     }
 }
 
 pub fn config_set(path: &Path, key: &str, value: &str) -> Result<()> {
-    let (node_name, node_arg, prop) = parse_config_key(key)?;
     let mut doc = load_or_empty_doc(path)?;
-    let node = find_or_create_node(&mut doc, node_name, node_arg);
-    set_child_value(node, prop, value);
+    match parse_config_key(key)? {
+        ConfigKey::Node { name, arg, prop } => {
+            let node = find_or_create_node(&mut doc, name, arg);
+            set_child_value(node, prop, value);
+        }
+        ConfigKey::KindState { kind, core, prop } => {
+            let kind_node = find_or_create_node(&mut doc, "kind", Some(kind));
+            let children = kind_node
+                .children_mut()
+                .get_or_insert_with(KdlDocument::new);
+            let state_node = find_or_create_node(children, "state", Some(core));
+            set_child_value(state_node, prop, value);
+        }
+    }
     write_doc(path, &doc)
 }
 
@@ -533,13 +593,30 @@ pub fn config_unset(path: &Path, key: &str) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    let (node_name, node_arg, prop) = parse_config_key(key)?;
     let text = fs::read_to_string(path)?;
     let mut doc = text
         .parse::<KdlDocument>()
         .map_err(|e| Error::new(format!("Failed to parse {}: {e}", path.display())))?;
-    if let Some(node) = find_node_mut(&mut doc, node_name, node_arg) {
-        remove_child_value(node, prop);
+    match parse_config_key(key)? {
+        ConfigKey::Node { name, arg, prop } => {
+            if let Some(node) = find_node_mut(&mut doc, name, arg) {
+                remove_child_value(node, prop);
+            }
+        }
+        ConfigKey::KindState { kind, core, prop } => {
+            if let Some(kind_node) = find_node_mut(&mut doc, "kind", Some(kind)) {
+                if let Some(children) = kind_node.children_mut().as_mut() {
+                    if let Some(state_node) = find_node_mut(children, "state", Some(core)) {
+                        remove_child_value(state_node, prop);
+                    }
+                    children.nodes_mut().retain(|n| !is_empty_block(n));
+                }
+                if kind_node.children().is_none_or(|c| c.nodes().is_empty()) {
+                    doc.nodes_mut()
+                        .retain(|n| n.name().value() != "kind" || first_value_ref(n) != Some(kind));
+                }
+            }
+        }
     }
     write_doc(path, &doc)
 }
@@ -623,6 +700,11 @@ fn set_child_value(node: &mut KdlNode, prop: &str, value: &str) {
     }
 }
 
+fn is_empty_block(node: &KdlNode) -> bool {
+    node.children()
+        .is_some_and(|children| children.nodes().is_empty())
+}
+
 fn remove_child_value(node: &mut KdlNode, prop: &str) {
     if let Some(children) = node.children_mut().as_mut() {
         children.nodes_mut().retain(|n| n.name().value() != prop);
@@ -657,6 +739,30 @@ fn parse_old_creation_node(node: &KdlNode) -> CreationDefaults {
         assignee: value_string(node, "assignee"),
         labels: collect_property_values(node, "labels"),
     }
+}
+
+/// `None` when the node declares no `substate` at all: that is unconfigured —
+/// what `config unset` leaves behind — not "this state takes no substates".
+fn state_node_substates(node: &KdlNode) -> Option<(String, Vec<String>)> {
+    let core = first_value(node)?;
+    let declared = collect_property_values(node, "substate");
+    if declared.is_empty() {
+        return None;
+    }
+    Some((core, split_values(declared)))
+}
+
+/// The `state "<core>" { substate ... }` children of a `kind` node.
+fn kind_state_nodes(node: &KdlNode) -> Vec<(String, Vec<String>)> {
+    let Some(children) = node.children() else {
+        return Vec::new();
+    };
+    children
+        .nodes()
+        .iter()
+        .filter(|child| child.name().value() == "state")
+        .filter_map(state_node_substates)
+        .collect()
 }
 
 fn parse_bool(value: &str) -> bool {

@@ -1,8 +1,8 @@
 //! Rune states. A `status` is a core state plus an optional substate, written
 //! `state:substate`: in `wip:review`, `wip` is the state and `review` the
 //! substate. The core states `todo`, `wip` and `closed` are fixed; their
-//! substates are configurable. Bare `closed` means completed, as does
-//! `closed:done`.
+//! substates are configurable, per kind or across every kind. Bare `closed`
+//! means completed, as does `closed:done`.
 
 use crate::{Error, Result};
 use std::collections::HashMap;
@@ -52,23 +52,68 @@ pub fn normalize(status: &str) -> String {
     }
 }
 
+/// Allowed substates keyed by core state. A core state with no entry accepts any substate.
+type Substates = HashMap<String, Vec<String>>;
+
+/// The kind to ask about when no one kind is in view: it resolves to whatever
+/// a kind with no substates of its own gets.
+pub const ANY_KIND: &str = "";
+
+/// Kinds whose lifecycle differs from the work-item default of [`builtin_substates`].
+fn builtin_kind_substates() -> HashMap<String, Substates> {
+    HashMap::from([
+        (
+            "doc".to_string(),
+            Substates::from([
+                (WIP.to_string(), owned(&["draft", "review"])),
+                (CLOSED.to_string(), owned(&["done", "canceled"])),
+            ]),
+        ),
+        (
+            "decision".to_string(),
+            Substates::from([
+                (WIP.to_string(), owned(&["draft", "review"])),
+                (
+                    CLOSED.to_string(),
+                    owned(&["accepted", "rejected", "canceled"]),
+                ),
+            ]),
+        ),
+    ])
+}
+
+/// The substates every other kind gets.
+fn builtin_substates() -> Substates {
+    Substates::from([
+        (WIP.to_string(), owned(&["design", "impl", "review"])),
+        (
+            CLOSED.to_string(),
+            owned(&["done", "canceled", "duplicate"]),
+        ),
+    ])
+}
+
 /// Allowed substates per core state, from the user config (global or repo).
+///
+/// Four layers resolve a substate list, most specific first: set for this kind,
+/// set for every kind, built in for this kind, built in for everything else. A
+/// core state named by none accepts any substate — that is how `todo` works.
 #[derive(Clone, Debug)]
 pub struct StateConfig {
-    /// A core state with no entry here accepts any substate.
-    allowed: HashMap<String, Vec<String>>,
+    builtin: Substates,
+    builtin_by_kind: HashMap<String, Substates>,
+    configured: Substates,
+    configured_by_kind: HashMap<String, Substates>,
 }
 
 impl Default for StateConfig {
     fn default() -> Self {
-        let allowed = HashMap::from([
-            (WIP.to_string(), owned(&["design", "impl", "review"])),
-            (
-                CLOSED.to_string(),
-                owned(&["done", "canceled", "duplicate"]),
-            ),
-        ]);
-        Self { allowed }
+        Self {
+            builtin: builtin_substates(),
+            builtin_by_kind: builtin_kind_substates(),
+            configured: Substates::new(),
+            configured_by_kind: HashMap::new(),
+        }
     }
 }
 
@@ -78,7 +123,13 @@ fn owned(values: &[&str]) -> Vec<String> {
 
 impl StateConfig {
     /// Restrict a core state to the given substates (empty means "no substates").
-    pub fn set_substates(&mut self, core: &str, substates: Vec<String>) -> Result<()> {
+    /// `kind` of `None` applies to every kind without a per-kind list of its own.
+    pub fn set_substates(
+        &mut self,
+        kind: Option<&str>,
+        core: &str,
+        substates: Vec<String>,
+    ) -> Result<()> {
         if !CORE_STATES.contains(&core) {
             return Err(Error::new(format!(
                 "Unknown state '{}'. Allowed: {}",
@@ -86,17 +137,44 @@ impl StateConfig {
                 CORE_STATES.join(", ")
             )));
         }
-        self.allowed.insert(core.to_string(), substates);
+        let target = match kind {
+            Some(kind) => self.configured_by_kind.entry(kind.to_string()).or_default(),
+            None => &mut self.configured,
+        };
+        target.insert(core.to_string(), substates);
         Ok(())
     }
 
-    /// Allowed substates for a core state, or `None` when any substate is accepted.
-    pub fn substates(&self, core: &str) -> Option<&[String]> {
-        self.allowed.get(core).map(Vec::as_slice)
+    /// Allowed substates for a kind's core state, or `None` when any substate is accepted.
+    pub fn substates(&self, kind: &str, core: &str) -> Option<&[String]> {
+        self.configured_by_kind
+            .get(kind)
+            .and_then(|substates| substates.get(core))
+            .or_else(|| self.configured.get(core))
+            .or_else(|| {
+                self.builtin_by_kind
+                    .get(kind)
+                    .and_then(|substates| substates.get(core))
+            })
+            .or_else(|| self.builtin.get(core))
+            .map(Vec::as_slice)
     }
 
-    /// Validate a `state` or `state:substate` status.
-    pub fn validate(&self, status: &str) -> Result<()> {
+    /// Sorted, so output that walks the kinds stays stable.
+    pub fn kinds_with_own_substates(&self) -> Vec<&str> {
+        let mut kinds: Vec<&str> = self
+            .builtin_by_kind
+            .keys()
+            .chain(self.configured_by_kind.keys())
+            .map(String::as_str)
+            .collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        kinds
+    }
+
+    /// Validate a `state` or `state:substate` status for a kind.
+    pub fn validate(&self, kind: &str, status: &str) -> Result<()> {
         let (core, substate) = split(status);
         if !CORE_STATES.contains(&core) {
             return Err(Error::new(format!(
@@ -108,30 +186,83 @@ impl StateConfig {
         let Some(substate) = substate else {
             return Ok(());
         };
-        let allowed = !substate.is_empty()
-            && self
-                .substates(core)
-                .is_none_or(|allowed| allowed.iter().any(|value| value == substate));
-        if allowed {
+        if self.accepts(kind, core, substate) {
             Ok(())
         } else {
             Err(Error::new(format!(
-                "Invalid status '{}'. Allowed: {}",
+                "Invalid status '{}' for kind '{}'. Allowed: {}",
                 status,
-                self.allowed_display(core)
+                kind,
+                self.allowed_display(kind, core)
             )))
         }
     }
 
-    /// The statuses a core state accepts, e.g. `wip, wip:design, wip:impl, wip:review`.
-    pub fn allowed_display(&self, core: &str) -> String {
-        match self.substates(core) {
-            Some(substates) => std::iter::once(core.to_string())
-                .chain(substates.iter().map(|value| format!("{core}:{value}")))
-                .collect::<Vec<_>>()
-                .join(", "),
-            None => format!("{core}, {core}:*"),
+    /// Validate a status typed as a filter: with no kind in view, anything at least one kind allows.
+    pub fn validate_any(&self, status: &str) -> Result<()> {
+        let (core, substate) = split(status);
+        if !CORE_STATES.contains(&core) {
+            return Err(Error::new(format!(
+                "Invalid status '{}'. Allowed states: {} (each takes an optional substate, e.g. wip:review)",
+                status,
+                CORE_STATES.join(", ")
+            )));
         }
+        let Some(substate) = substate else {
+            return Ok(());
+        };
+        if std::iter::once(ANY_KIND)
+            .chain(self.kinds_with_own_substates())
+            .any(|kind| self.accepts(kind, core, substate))
+        {
+            return Ok(());
+        }
+        Err(Error::new(format!(
+            "Invalid status '{}'. Allowed: {}",
+            status,
+            self.allowed_display_any(core)
+        )))
+    }
+
+    fn accepts(&self, kind: &str, core: &str, substate: &str) -> bool {
+        !substate.is_empty()
+            && self
+                .substates(kind, core)
+                .is_none_or(|allowed| allowed.iter().any(|value| value == substate))
+    }
+
+    /// The statuses a kind's core state accepts, e.g. `wip, wip:design, wip:impl, wip:review`.
+    pub fn allowed_display(&self, kind: &str, core: &str) -> String {
+        display(core, self.substates(kind, core))
+    }
+
+    /// The statuses a core state accepts across every kind, for kind-agnostic messages.
+    fn allowed_display_any(&self, core: &str) -> String {
+        let mut merged: Vec<String> = Vec::new();
+        for kind in std::iter::once(ANY_KIND).chain(self.kinds_with_own_substates()) {
+            match self.substates(kind, core) {
+                Some(substates) => {
+                    for substate in substates {
+                        if !merged.iter().any(|value| value == substate) {
+                            merged.push(substate.clone());
+                        }
+                    }
+                }
+                // Some kind takes anything, so the merged list is unbounded.
+                None => return display(core, None),
+            }
+        }
+        display(core, Some(&merged))
+    }
+}
+
+fn display(core: &str, substates: Option<&[String]>) -> String {
+    match substates {
+        Some(substates) => std::iter::once(core.to_string())
+            .chain(substates.iter().map(|value| format!("{core}:{value}")))
+            .collect::<Vec<_>>()
+            .join(", "),
+        None => format!("{core}, {core}:*"),
     }
 }
 
@@ -170,37 +301,109 @@ mod tests {
             "closed:done",
             "closed:canceled",
         ] {
-            assert!(states.validate(status).is_ok(), "rejected {status}");
+            assert!(states.validate("task", status).is_ok(), "rejected {status}");
         }
         // todo takes any substate by default
-        assert!(states.validate("todo:next").is_ok());
+        assert!(states.validate("task", "todo:next").is_ok());
     }
 
     #[test]
     fn validate_rejects_unknown_states_and_substates() {
         let states = StateConfig::default();
-        let err = states.validate("doing").unwrap_err().to_string();
+        let err = states.validate("task", "doing").unwrap_err().to_string();
         assert!(err.contains("todo, wip, closed"), "{err}");
 
-        let err = states.validate("wip:qa").unwrap_err().to_string();
+        let err = states.validate("task", "wip:qa").unwrap_err().to_string();
         assert!(
             err.contains("wip, wip:design, wip:impl, wip:review"),
             "{err}"
         );
 
         // An empty substate is never a status
-        assert!(states.validate("closed:").is_err());
+        assert!(states.validate("task", "closed:").is_err());
+    }
+
+    #[test]
+    fn doc_and_decision_ship_with_their_own_substates() {
+        let states = StateConfig::default();
+        for status in ["wip:draft", "wip:review", "closed:done", "closed:canceled"] {
+            assert!(states.validate("doc", status).is_ok(), "rejected {status}");
+        }
+        assert!(states.validate("doc", "wip:impl").is_err());
+        assert!(states.validate("doc", "closed:accepted").is_err());
+
+        for status in ["wip:draft", "closed:accepted", "closed:rejected"] {
+            assert!(
+                states.validate("decision", status).is_ok(),
+                "rejected {status}"
+            );
+        }
+        assert!(states.validate("decision", "closed:done").is_err());
+        assert!(states.validate("decision", "todo:someday").is_ok());
     }
 
     #[test]
     fn configured_substates_replace_the_defaults() {
         let mut states = StateConfig::default();
-        states.set_substates(WIP, owned(&["review"])).unwrap();
-        states.set_substates(TODO, owned(&["next"])).unwrap();
-        assert!(states.validate("wip:review").is_ok());
-        assert!(states.validate("wip:design").is_err());
-        assert!(states.validate("todo:next").is_ok());
-        assert!(states.validate("todo:someday").is_err());
-        assert!(states.set_substates("started", owned(&["x"])).is_err());
+        states.set_substates(None, WIP, owned(&["review"])).unwrap();
+        states.set_substates(None, TODO, owned(&["next"])).unwrap();
+        assert!(states.validate("task", "wip:review").is_ok());
+        assert!(states.validate("task", "wip:design").is_err());
+        assert!(states.validate("task", "todo:next").is_ok());
+        assert!(states.validate("task", "todo:someday").is_err());
+        assert!(states
+            .set_substates(None, "started", owned(&["x"]))
+            .is_err());
+    }
+
+    #[test]
+    fn a_global_setting_outranks_a_builtin_per_kind_list() {
+        let mut states = StateConfig::default();
+        states
+            .set_substates(None, CLOSED, owned(&["done", "wontfix"]))
+            .unwrap();
+        assert!(states.validate("doc", "closed:wontfix").is_ok());
+        assert!(states.validate("doc", "closed:canceled").is_err());
+        // The kind's untouched core states keep their built-in list.
+        assert!(states.validate("doc", "wip:draft").is_ok());
+        assert!(states.validate("doc", "wip:impl").is_err());
+    }
+
+    #[test]
+    fn a_per_kind_setting_outranks_everything() {
+        let mut states = StateConfig::default();
+        states.set_substates(None, WIP, owned(&["review"])).unwrap();
+        states
+            .set_substates(Some("doc"), WIP, owned(&["outline", "draft"]))
+            .unwrap();
+        assert!(states.validate("doc", "wip:outline").is_ok());
+        assert!(states.validate("doc", "wip:review").is_err());
+        assert!(states.validate("task", "wip:review").is_ok());
+        assert!(states.validate("task", "wip:outline").is_err());
+    }
+
+    #[test]
+    fn a_configured_kind_falls_back_for_states_it_does_not_name() {
+        let mut states = StateConfig::default();
+        states
+            .set_substates(Some("rfc"), WIP, owned(&["draft"]))
+            .unwrap();
+        assert!(states.validate("rfc", "wip:draft").is_ok());
+        assert!(states.validate("rfc", "closed:duplicate").is_ok());
+    }
+
+    #[test]
+    fn filters_accept_a_substate_any_kind_allows() {
+        let states = StateConfig::default();
+        // `impl` is a task substate, `accepted` a decision one; both are valid filters.
+        assert!(states.validate_any("wip:impl").is_ok());
+        assert!(states.validate_any("closed:accepted").is_ok());
+        let err = states
+            .validate_any("closed:shipped")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("closed:done"), "{err}");
+        assert!(err.contains("closed:accepted"), "{err}");
+        assert!(states.validate_any("nonsense").is_err());
     }
 }

@@ -96,7 +96,12 @@ Discussion and notes...
 The top-level node declares the doc type and ID:
 
 - `task "<id>" { ... }` — a task/issue
+- `bug "<id>" { ... }` — a bug
 - `milestone "<id>" { ... }` — a milestone
+- `doc "<id>" { ... }` — a document: reference material work items point at
+- `decision "<id>" { ... }` — a decision record
+
+Projects can declare kinds of their own; see [Kinds](#kinds) below.
 
 Inside the block:
 
@@ -119,12 +124,37 @@ when there is no email. Passing `--assignee "Ana Ruiz <ana@example.com>"` writes
 
 The `# Title` heading is the source of truth for the document title.
 
-The default body template for all kinds is:
-- `## Description`
-- `## Acceptance`
+Every kind has a default body template:
+
+| Kind | Sections |
+|------|----------|
+| `task`, `bug`, `milestone`, and any custom kind | `## Description`, `## Acceptance` |
+| `doc` | `## Summary`, `## Details` |
+| `decision` | `## Context`, `## Decision`, `## Consequences` |
 
 Custom kind templates can be placed at `<store>/<project>/.kinds/<kind>.md`
 or `<store>/.kinds/<kind>.md` to override the default.
+
+### Kinds
+
+Five kinds are built in and need no declaration:
+
+| Kind | What it holds |
+|------|---------------|
+| `task` | a unit of work (`issue` is accepted as an alias on input) |
+| `bug` | a defect |
+| `milestone` | a container for other runes |
+| `doc` | reference material — the context work items keep restating |
+| `decision` | a decision and the reasoning behind it |
+
+Docs and decisions outlive the work that prompted them: a doc can be completed
+and then, months later, archived or superseded by a newer one. Both can be
+depended on and related to like any other rune, so several tasks can point at
+one guiding decision instead of repeating it.
+
+A project or store declares further kinds in `.kinds/schema.kdl`, or by dropping
+a `<kind>.md` template into `.kinds/`. Custom kinds take the work-item template
+and substates unless configured otherwise.
 
 ### States
 
@@ -138,11 +168,20 @@ A **status** is a core **state** with an optional **substate**, written
 | `wip` | no | `design`, `impl`, `review` |
 | `closed` | yes | `done`, `canceled`, `duplicate` (bare `closed` also means completed) |
 
+Substates are per kind, and a kind whose lifecycle differs ships with its own:
+
+| Kind | `wip` | `closed` |
+|------|-------|----------|
+| `doc` | `draft`, `review` | `done`, `canceled` |
+| `decision` | `draft`, `review` | `accepted`, `rejected`, `canceled` |
+
 Core states are not configurable and are not part of `.kinds/schema.kdl` — a
 `status` or `terminal` declaration there is ignored. Allowed substates come from
-config (see [configuration.md](configuration.md)). `done` and `in-progress`
-are accepted on input and rewritten to `closed` and `wip`; `runes store doctor`
-migrates stores written with the old vocabulary.
+config, globally or per kind (see [configuration.md](configuration.md)). A
+status typed as a *filter* is kind-agnostic: `--status closed:accepted` matches
+even though only decisions can hold it. `done` and `in-progress` are accepted on
+input and rewritten to `closed` and `wip`; `runes store doctor` migrates stores
+written with the old vocabulary.
 
 ## Hierarchy
 

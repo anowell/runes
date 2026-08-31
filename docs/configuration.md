@@ -187,9 +187,9 @@ Creation defaults applied during `runes new`:
 
 ### `state "<core>"`
 
-Allowed substates for a core state. The core states (`todo`, `wip`, `closed`) are
-fixed; only their substates are configurable, and configuring one replaces the
-defaults for that state:
+Allowed substates for a core state, across every kind that has no list of its
+own. The core states (`todo`, `wip`, `closed`) are fixed; only their substates
+are configurable, and configuring one replaces the defaults for that state:
 
 ```kdl
 state "wip" {
@@ -204,6 +204,34 @@ runes config set state.closed.substate "done,canceled,duplicate,wontfix"
 ```
 
 A core state with no `state` node accepts any substate (the default for `todo`).
+
+### `kind "<name>"`
+
+Allowed substates for one kind, overriding both the `state` nodes above and the
+kind's built-in list. `doc` and `decision` ship with substates of their own (see
+[schema.md](schema.md#states)); every other kind starts from the work-item list.
+
+```kdl
+kind "doc" {
+    state "wip" { substate "outline" "draft" "review" }
+    state "closed" { substate "published" "canceled" }
+}
+```
+
+Set from the CLI the same way:
+
+```bash
+runes config set kind.decision.state.closed.substate "accepted,rejected,superseded"
+```
+
+Most specific wins: a substate list set for this kind, then one set for every
+kind, then the kind's built-in list, then the built-in list for everything else.
+A core state named by none of them accepts any substate. Unsetting an override
+falls back to whatever it shadowed:
+
+```bash
+runes config unset kind.doc.state.wip.substate
+```
 
 ### `path`
 

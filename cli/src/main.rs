@@ -179,7 +179,7 @@ struct NewArgs {
     /// Store to create the doc in
     #[arg(long)]
     store: Option<String>,
-    /// Doc kind (e.g. issue, milestone)
+    /// Rune kind (task, bug, milestone, doc, decision, or a project's own)
     #[arg(short = 'k', long = "kind")]
     command_kind: Option<String>,
     /// Initial status
@@ -262,7 +262,7 @@ struct ListArgs {
     /// Show runes in any status (alias for the `all` view)
     #[arg(long = "all", conflicts_with = "view")]
     all: bool,
-    /// Filter by kind (e.g. issues, milestones)
+    /// Filter by kind (e.g. tasks, bugs, docs, decisions, milestones)
     #[arg(short = 'k', long = "kind")]
     kind: Option<String>,
     /// Filter by status
@@ -847,24 +847,22 @@ fn find_short_id(store_path: &Path, short: &str) -> Result<PathBuf> {
         ))),
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ListKind {
-    Issues,
+    /// Milestones are directories with a control doc, so they list differently.
     Milestones,
+    Rows(String),
 }
 
 impl ListKind {
     fn parse(value: &str) -> ListKind {
         match value.to_lowercase().as_str() {
-            "milestones" | "milestone" => ListKind::Milestones,
-            _ => ListKind::Issues,
-        }
-    }
-
-    fn kind_name(&self) -> &'static str {
-        match self {
-            ListKind::Issues => "task",
-            ListKind::Milestones => "milestone",
+            "milestone" | "milestones" => ListKind::Milestones,
+            "issue" | "issues" | "task" | "tasks" => ListKind::Rows("task".to_string()),
+            "bug" | "bugs" => ListKind::Rows("bug".to_string()),
+            "doc" | "docs" => ListKind::Rows("doc".to_string()),
+            "decision" | "decisions" => ListKind::Rows("decision".to_string()),
+            other => ListKind::Rows(other.to_string()),
         }
     }
 }
@@ -1323,7 +1321,7 @@ fn maybe_commit(
 /// Accept legacy status names on any input path, then validate.
 fn normalize_status(doc: &mut RuneDoc, states: &StateConfig) -> Result<()> {
     doc.status = state::normalize(&doc.status);
-    states.validate(&doc.status)
+    states.validate(&doc.kind, &doc.status)
 }
 
 /// Whether the file on disk differs from what `revision` recorded.
@@ -1804,7 +1802,7 @@ fn run_new(args: NewArgs) -> Result<()> {
     let schema = load_schema(&store.path, Some(&project_name))?;
     let states = user_cfg.state_config()?;
     schema.validate_kind(&kind)?;
-    states.validate(&status)?;
+    states.validate(&kind, &status)?;
     if let Some(doc) = &incoming {
         schema.validate_custom_fields(&kind, &doc.frontmatter_extra)?;
     }
@@ -2084,11 +2082,7 @@ fn run_list(args: ListArgs) -> Result<()> {
         .as_deref()
         .and_then(|value| user_cfg.resolve_user_alias(value))
         .map(|value| display.mailmap().canonical_query(&value));
-    let kind_explicitly_set = kind.is_some();
-    let list_kind = kind
-        .as_deref()
-        .map(ListKind::parse)
-        .unwrap_or(ListKind::Issues);
+    let list_kind = kind.as_deref().map(ListKind::parse);
     let blocked_filter = if blocked {
         Some(true)
     } else if ready {
@@ -2100,7 +2094,7 @@ fn run_list(args: ListArgs) -> Result<()> {
     let status = match status {
         Some(value) => {
             let normalized = state::normalize(&value);
-            states.validate(&normalized)?;
+            states.validate_any(&normalized)?;
             Some(normalized)
         }
         None => None,
@@ -2170,8 +2164,8 @@ fn run_list(args: ListArgs) -> Result<()> {
         }
     }
     filters.archived = Some(archived_mode);
-    if kind_explicitly_set {
-        filters.kind = Some(list_kind.kind_name().to_string());
+    if let Some(ListKind::Rows(kind_name)) = &list_kind {
+        filters.kind = Some(kind_name.clone());
     }
     // When no project context could be determined (no --project flag, no repo-local
     // config, no default project), the repo likely hasn't been initialized for
@@ -2186,7 +2180,7 @@ fn run_list(args: ListArgs) -> Result<()> {
         filters.statuses = open_states();
     }
     match list_kind {
-        ListKind::Issues => {
+        Some(ListKind::Rows(_)) | None => {
             let mut rows = cache::query_cache(&store, &filters)?;
             let uncommitted_ids = uncommitted_rune_ids(&store, &rows);
             // Sort: uncommitted first, then by updated DESC (nulls last)
@@ -2210,7 +2204,7 @@ fn run_list(args: ListArgs) -> Result<()> {
             }
             Ok(())
         }
-        ListKind::Milestones => {
+        Some(ListKind::Milestones) => {
             let mut rows = Vec::new();
             if let Some(project_name) = filters.project {
                 rows = list_project_milestones(&store, &project_name, archived_mode)?;
@@ -2338,7 +2332,7 @@ fn run_search(args: SearchArgs) -> Result<()> {
     let status = match status {
         Some(value) => {
             let normalized = state::normalize(&value);
-            states.validate(&normalized)?;
+            states.validate_any(&normalized)?;
             Some(normalized)
         }
         None => None,
@@ -5443,6 +5437,10 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         writeln!(out, "  runes new \"v2.0 release\" --kind milestone")?;
         writeln!(
             out,
+            "  runes new \"Use jj as the backend\" --kind decision  # also: --kind doc"
+        )?;
+        writeln!(
+            out,
             "  runes new \"Fix flake\" -f notes.md          # create it from another markdown file"
         )?;
     }
@@ -5461,7 +5459,7 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         out,
         "  runes list --status wip       # filter by status (matches wip:review too)"
     )?;
-    writeln!(out, "  runes list --kind bug         # filter by kind")?;
+    writeln!(out, "  runes list --kind bugs        # filter by kind")?;
     writeln!(out, "  runes show <id>               # show full rune doc")?;
     writeln!(
         out,
@@ -5632,14 +5630,21 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         let states = user_cfg.state_config().unwrap_or_default();
         writeln!(out, "  Statuses:")?;
         for core in state::CORE_STATES {
-            writeln!(out, "    {}", states.allowed_display(core))?;
+            writeln!(out, "    {}", states.allowed_display(state::ANY_KIND, core))?;
+        }
+        for kind in states.kinds_with_own_substates() {
+            writeln!(out)?;
+            writeln!(out, "  Statuses for {kind}:")?;
+            for core in state::CORE_STATES {
+                writeln!(out, "    {}", states.allowed_display(kind, core))?;
+            }
         }
         writeln!(out)?;
 
         if !live {
             writeln!(
                 out,
-                "  Substates are configurable, and kinds and custom fields are per-project:"
+                "  Substates are configurable per kind, and kinds and custom fields are per-project:"
             )?;
             writeln!(
                 out,

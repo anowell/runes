@@ -6,3 +6,5 @@
 kind "task"
 kind "bug"
 kind "milestone"
+kind "doc"
+kind "decision"
