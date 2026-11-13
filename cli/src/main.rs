@@ -2978,17 +2978,26 @@ fn print_issue_table(
 fn run_show(args: ShowArgs) -> Result<()> {
     let (cfg, user_cfg, cwd) = load_context()?;
     let (store, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &args.id)?;
-    let content = if let Some(revision) = &args.revision {
-        let rel_path = path
-            .strip_prefix(&store.path)
-            .map_err(|e| Error::new(e.to_string()))?;
-        let contents = file_at_revision(&store, rel_path, revision)?;
-        if !args.json {
-            println!("revision={}", &revision[..revision.len().min(12)]);
+    // At a revision, the rune's text and line credits as of that change.
+    let at_revision = match &args.revision {
+        Some(revision) => {
+            let rel_path = path
+                .strip_prefix(&store.path)
+                .map_err(|e| Error::new(e.to_string()))?;
+            let hash = resolve_revision(&store, revision)?;
+            let annotated = engine_for(&store)?
+                .annotate(rel_path, Some(hash))?
+                .ok_or_else(|| Error::new(format!("{} did not exist at {revision}", args.id)))?;
+            if !args.json {
+                println!("revision={}", &revision[..revision.len().min(12)]);
+            }
+            Some((hash, annotated))
         }
-        contents
-    } else {
-        fs::read_to_string(&path)?
+        None => None,
+    };
+    let content = match &at_revision {
+        Some((_, annotated)) => annotated.text.clone(),
+        None => fs::read_to_string(&path)?,
     };
 
     if args.json {
@@ -3034,19 +3043,28 @@ fn run_show(args: ShowArgs) -> Result<()> {
         .strip_prefix(&store.path)
         .map_err(|e| Error::new(e.to_string()))?;
     // At a revision, the rune's history and annotations stop there.
-    let at = match &args.revision {
-        Some(revision) => Some(resolve_revision(&store, revision)?),
-        None => None,
-    };
-    let history = match at {
-        Some(hash) => engine_for(&store)?
-            .history_at(rel_path, hash, 50)
-            .map(|infos| infos.into_iter().map(LogEntry::from_info).collect())
-            .unwrap_or_default(),
-        None => file_rich_log(&store, rel_path, 50).unwrap_or_default(),
+    let history = match &at_revision {
+        Some((hash, _)) => engine_for(&store)?
+            .history_at(rel_path, *hash, 50)?
+            .into_iter()
+            .map(LogEntry::from_info)
+            .collect(),
+        None => file_rich_log(&store, rel_path, 50)?,
     };
     let display = user_display(&user_cfg, &store)?;
-    print_annotated_rune_doc(&content, &history, &store, rel_path, &display, at);
+    let recorded = match at_revision {
+        Some((_, annotated)) => Some(annotated),
+        None => engine_for(&store)?.annotate(rel_path, None)?,
+    };
+    print_annotated_rune_doc(
+        &content,
+        &history,
+        &store,
+        rel_path,
+        &display,
+        args.revision.is_some(),
+        recorded.as_ref(),
+    )?;
     let doc = parse_doc(&path)?;
     // Display dep status inline
     if !doc.deps.is_empty() {
@@ -3138,8 +3156,9 @@ fn print_annotated_rune_doc(
     store: &Store,
     rel_path: &Path,
     display: &UserDisplay,
-    at: Option<ChangeHash>,
-) {
+    at_revision: bool,
+    recorded: Option<&engine::Annotated>,
+) -> Result<()> {
     let (frontmatter, body) = split_rune_doc(content);
     let frontmatter = render_frontmatter_users(&frontmatter, display);
     let is_uncommitted = history.is_empty();
@@ -3148,7 +3167,7 @@ fn print_annotated_rune_doc(
         // Never-committed rune: show frontmatter with red "<not committed>" marker
         inject_frontmatter_metadata(&frontmatter, "  created_at \"<not committed>\"\n", true);
         print_annotated_body(&body, &[], &[], "");
-        return;
+        return Ok(());
     }
 
     // Oldest entry = created, newest = last update
@@ -3180,23 +3199,25 @@ fn print_annotated_rune_doc(
     }
 
     // Check if current disk content differs from latest committed version
-    let has_pending = at.is_none() && has_drifted(store, rel_path);
+    let has_pending = !at_revision && has_drifted(store, rel_path);
     if has_pending {
         injected.push_str("  pending_changes true\n");
     }
 
     inject_frontmatter_metadata(&frontmatter, &injected, false);
 
-    // Build section-level and comment attribution by diffing consecutive revisions
-    // File content after each revision: one rewind of the rune's history.
-    let versions = engine_for(store)
-        .and_then(|engine| match at {
-            Some(hash) => engine.file_versions_at(rel_path, hash, history.len()),
-            None => engine.file_versions(rel_path, history.len()),
-        })
-        .unwrap_or_default();
+    // Section and comment attribution from the change that introduced
+    // each line of the recorded text (one output of the file, no rewind).
+    let engine = engine_for(store)?;
+    let lookup = |hash: &ChangeHash| -> Result<LogEntry> {
+        let revision = hash.to_string();
+        match history.iter().find(|entry| entry.revision == revision) {
+            Some(entry) => Ok(entry.clone()),
+            None => Ok(LogEntry::from_info(engine.change_info(*hash)?)),
+        }
+    };
     let (section_annotations, comment_attributions) =
-        build_annotations(history, &versions, &body, created, has_pending, display);
+        build_annotations(recorded, &body, created, has_pending, display, &lookup)?;
 
     // Print body with section and comment annotations
     print_annotated_body(
@@ -3205,6 +3226,7 @@ fn print_annotated_rune_doc(
         &comment_attributions,
         &created.revision,
     );
+    Ok(())
 }
 
 /// The file keeps the canonical email; only what `show` prints follows
@@ -3291,68 +3313,113 @@ struct CommentAttribution {
     uncommitted: bool,
 }
 
+/// Line indices of a rune file's body sections and comments, by the rules
+/// of [`parse_sections`] and [`split_comments`]: each section's heading and
+/// non-blank lines, and each comment's non-blank lines. Blank lines are left
+/// out: the change that adds a section or comment also adds the blank line
+/// before it, which belongs to the previous one.
+struct BodySpans {
+    sections: Vec<(String, Vec<usize>)>,
+    comments: Vec<Vec<usize>>,
+}
+
+fn body_spans(text: &str) -> BodySpans {
+    let lines: Vec<&str> = text.lines().collect();
+    // Skip the frontmatter, as `split_rune_doc` does.
+    let mut start = 0;
+    if lines.first().is_some_and(|l| l.trim() == "---") {
+        start = lines[1..]
+            .iter()
+            .position(|l| l.trim() == "---")
+            .map_or(lines.len(), |i| i + 2);
+    }
+    let mut sections: Vec<(String, Vec<usize>)> = vec![(String::new(), Vec::new())];
+    let mut in_code_fence = false;
+    for (i, line) in lines.iter().enumerate().skip(start) {
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+            in_code_fence = !in_code_fence;
+        } else if !in_code_fence && line.starts_with('#') {
+            let heading = line.trim_start_matches('#').trim().to_string();
+            sections.push((heading, vec![i]));
+            continue;
+        }
+        if !line.trim().is_empty() {
+            if let Some(last) = sections.last_mut() {
+                last.1.push(i);
+            }
+        }
+    }
+    let mut comments = Vec::new();
+    if let Some((_, span)) = sections.iter().find(|(h, _)| h == "Comments") {
+        let mut current = Vec::new();
+        for &i in span.iter().skip(1) {
+            if lines[i].trim() == "---" {
+                if !current.is_empty() {
+                    comments.push(std::mem::take(&mut current));
+                }
+            } else {
+                current.push(i);
+            }
+        }
+        if !current.is_empty() {
+            comments.push(current);
+        }
+    }
+    BodySpans { sections, comments }
+}
+
 fn build_annotations(
-    history: &[LogEntry],
-    versions: &[(ChangeInfo, Option<String>)],
+    recorded: Option<&engine::Annotated>,
     current_body: &str,
     created: &LogEntry,
     has_pending: bool,
     display: &UserDisplay,
-) -> (Vec<SectionAnnotation>, Vec<CommentAttribution>) {
+    lookup: &dyn Fn(&ChangeHash) -> Result<LogEntry>,
+) -> Result<(Vec<SectionAnnotation>, Vec<CommentAttribution>)> {
     let render = |entry: &LogEntry| display.render_parts(&entry.author, &entry.author_email);
     let current_sections = parse_sections(current_body);
     if current_sections.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
-
-    // File content after each revision, oldest-to-newest for attribution:
-    // one rewind of the rune's own history.
-    let mut revisions_content: Vec<(&LogEntry, String)> = Vec::new();
-    for entry in history.iter().rev() {
-        let text = versions
-            .iter()
-            .find(|(info, _)| info.hash.to_string() == entry.revision)
-            .and_then(|(_, text)| text.clone());
-        if let Some(content) = text {
-            let (_, body) = split_rune_doc(&content);
-            revisions_content.push((entry, body));
+    let recorded_text = recorded.map(|a| a.text.as_str()).unwrap_or("");
+    let spans = body_spans(recorded_text);
+    // The credit of each line of the recorded text.
+    let mut line_credit: Vec<Option<&engine::Credit>> = vec![None; recorded_text.lines().count()];
+    for credit in recorded.map(|a| a.credits.as_slice()).unwrap_or(&[]) {
+        for line in credit.lines.clone() {
+            if let Some(slot) = line_credit.get_mut(line) {
+                *slot = Some(credit);
+            }
         }
     }
+    // The latest change among some lines; the creation when none is credited.
+    let latest = |lines: &[usize]| -> Result<LogEntry> {
+        let newest = lines
+            .iter()
+            .filter_map(|&i| line_credit.get(i).copied().flatten())
+            .max_by_key(|c| c.position);
+        match newest {
+            Some(credit) => lookup(&credit.change),
+            None => Ok(created.clone()),
+        }
+    };
+    let (_, last_committed_body) = split_rune_doc(recorded_text);
+    let last_committed_sections = if recorded.is_some() {
+        parse_sections(&last_committed_body)
+    } else {
+        Vec::new()
+    };
 
-    // Get the last committed body for uncommitted change detection
-    let last_committed_body = revisions_content.last().map(|(_, b)| b.clone());
-    let last_committed_sections = last_committed_body
-        .as_deref()
-        .map(parse_sections)
-        .unwrap_or_default();
-
-    // Section annotations: find the last revision that changed each section
+    // Section annotations: the last change that wrote a line of each section
     let mut section_annotations = Vec::new();
     for (heading, current_text) in &current_sections {
         if heading == "Comments" || heading.is_empty() {
             continue;
         }
-        let mut last_editor = render(created);
-        let mut last_edited_at = created.timestamp;
-        let mut last_edit_revision = created.revision.clone();
-        let mut prev_section_text: Option<String> = None;
-
-        for (entry, body) in &revisions_content {
-            let sections = parse_sections(body);
-            let section_text = sections
-                .iter()
-                .find(|(h, _)| h == heading)
-                .map(|(_, t)| t.clone());
-
-            if let Some(ref text) = section_text {
-                if prev_section_text.as_ref() != Some(text) {
-                    last_editor = render(entry);
-                    last_edited_at = entry.timestamp;
-                    last_edit_revision = entry.revision.clone();
-                }
-            }
-            prev_section_text = section_text;
-        }
+        let entry = match spans.sections.iter().find(|(h, _)| h == heading) {
+            Some((_, lines)) => latest(lines)?,
+            None => created.clone(),
+        };
 
         // Check if this section has uncommitted changes
         let section_uncommitted = has_pending && {
@@ -3365,9 +3432,9 @@ fn build_annotations(
 
         section_annotations.push(SectionAnnotation {
             heading: heading.clone(),
-            last_editor,
-            last_edited_at,
-            last_edit_revision,
+            last_editor: render(&entry),
+            last_edited_at: entry.timestamp,
+            last_edit_revision: entry.revision.clone(),
             uncommitted: section_uncommitted,
         });
     }
@@ -3389,51 +3456,30 @@ fn build_annotations(
         .unwrap_or_default();
     let committed_comments = split_comments(&committed_comments_text);
 
-    if !current_comments.is_empty() {
-        for (ci, comment) in current_comments.iter().enumerate() {
-            let mut author = render(created);
-            let mut timestamp = created.timestamp;
-            let mut prev_text: Option<String> = None;
+    for (ci, comment) in current_comments.iter().enumerate() {
+        let entry = match spans.comments.get(ci) {
+            Some(lines) => latest(lines)?,
+            None => created.clone(),
+        };
 
-            for (entry, body) in &revisions_content {
-                let sections = parse_sections(body);
-                let rev_comments_text = sections
-                    .iter()
-                    .find(|(h, _)| h == "Comments")
-                    .map(|(_, t)| t.clone())
-                    .unwrap_or_default();
-                let rev_comments = split_comments(&rev_comments_text);
-                let rev_text = rev_comments.get(ci).map(|c| c.trim().to_string());
+        // A comment is uncommitted if it doesn't exist in committed version
+        // or its content differs
+        let comment_uncommitted = has_pending && {
+            let committed_text = committed_comments.get(ci).map(|c| c.trim());
+            committed_text != Some(comment.trim())
+        };
 
-                if let Some(ref text) = rev_text {
-                    if prev_text.as_ref() != Some(text) {
-                        author = render(entry);
-                        timestamp = entry.timestamp;
-                    }
-                }
-                prev_text = rev_text;
-            }
-
-            // A comment is uncommitted if it doesn't exist in committed version
-            // or its content differs
-            let comment_uncommitted = has_pending && {
-                let committed_text = committed_comments.get(ci).map(|c| c.trim());
-                committed_text != Some(comment.trim())
-            };
-
-            comment_attributions.push(CommentAttribution {
-                text: comment.clone(),
-                author,
-                timestamp,
-                uncommitted: comment_uncommitted,
-            });
-        }
+        comment_attributions.push(CommentAttribution {
+            text: comment.clone(),
+            author: render(&entry),
+            timestamp: entry.timestamp,
+            uncommitted: comment_uncommitted,
+        });
     }
 
-    (section_annotations, comment_attributions)
+    Ok((section_annotations, comment_attributions))
 }
 
-/// Split comment section text into individual comment blocks separated by ---
 fn split_comments(text: &str) -> Vec<String> {
     let mut comments = Vec::new();
     let mut current = String::new();

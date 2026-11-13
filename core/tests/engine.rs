@@ -378,13 +378,8 @@ fn far_revisions_replay_forward() {
     );
     assert_eq!(e.file_at(&p("rn/a.md"), hashes[0], false).unwrap(), None);
 
-    let at = e.file_versions_at(&p("rn/a.md"), hashes[5], 3).unwrap();
-    let texts: Vec<_> = at.iter().map(|(_, t)| t.clone().unwrap()).collect();
-    assert_eq!(
-        texts,
-        vec![rune("rn-a", "v5"), rune("rn-a", "v4"), rune("rn-a", "v3")]
-    );
-    assert_eq!(at[0].0.hash, hashes[5]);
+    let at = e.annotate(&p("rn/a.md"), Some(hashes[5])).unwrap().unwrap();
+    assert_eq!(at.text, rune("rn-a", "v5"));
     let history = e.history_at(&p("rn/a.md"), hashes[5], 100).unwrap();
     assert_eq!(history.len(), 6);
     // Nothing of the replay is committed.
@@ -410,8 +405,13 @@ fn credit_names_the_change_of_each_line() {
         .record(&lock, &[p("rn/a.md")], &meta("two"))
         .unwrap()
         .unwrap();
-    let credit = e.credit(&p("rn/a.md")).unwrap();
-    let flat: Vec<_> = credit.iter().map(|c| (c.lines.clone(), c.change)).collect();
+    let annotated = e.annotate(&p("rn/a.md"), None).unwrap().unwrap();
+    assert_eq!(annotated.text, "one\ntwo\nthree\nfour\n");
+    let flat: Vec<_> = annotated
+        .credits
+        .iter()
+        .map(|c| (c.lines.clone(), c.change))
+        .collect();
     assert_eq!(flat, vec![(0..2, c1), (2..4, c2)]);
 }
 

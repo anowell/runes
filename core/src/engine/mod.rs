@@ -71,6 +71,9 @@ macro_rules! e {
 
 type Txn = ArcTxn<MutTxn0>;
 type Channel = ChannelRef<MutTxn0>;
+/// Reads a file at a point: the transaction, a channel in that state, the
+/// main channel and the file's inode vertex.
+type ReadAt<'a, R> = dyn Fn(&Txn, &Channel, &Channel, Position<ChangeId>) -> Result<Option<R>> + 'a;
 
 /// A change, by its hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -182,10 +185,20 @@ pub struct LogPosition {
 pub struct Credit {
     pub lines: Range<usize>,
     pub change: ChangeHash,
+    /// The change's position in the main channel (1-based): a larger one
+    /// is a later change.
+    pub position: u64,
 }
 
-/// [`Engine::file_at`] rewinds at most this many later changes of the
-/// file; further back it replays forward instead.
+/// A file's text with the change that introduced each line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Annotated {
+    pub text: String,
+    pub credits: Vec<Credit>,
+}
+
+/// Revision reads rewind at most this many later changes of the file;
+/// further back they replay the file's history forward instead.
 const REWIND_MAX: usize = 8;
 
 /// A move found by [`Engine::infer_moves`].
@@ -1055,6 +1068,11 @@ impl Engine {
         })
     }
 
+    /// A change's header (no paths).
+    pub fn change_info(&self, hash: ChangeHash) -> Result<ChangeInfo> {
+        self.info(hash.0, false)
+    }
+
     /// The channel's changes, newest first. `with_paths` reads each change
     /// in full to list the paths it touches.
     pub fn log(&self, limit: usize, with_paths: bool) -> Result<Vec<ChangeInfo>> {
@@ -1337,149 +1355,193 @@ impl Engine {
 
     /// `path`'s text as of `change`'s position in the channel: after it when
     /// `inclusive`, else just before it. `None` when the file did not exist.
+    /// The file is the one now at `path`, followed back across its moves; an
+    /// earlier, deleted file that had the same path is another file.
     ///
-    /// Computed in a transaction that is never committed, by unrecording
-    /// the file's own later changes (newest first), so the cost grows with
-    /// the file's history. If one of them has dependents outside the file,
-    /// every later change of the channel is unrecorded instead.
+    /// See [`Engine::at_points`] for the cost.
     pub fn file_at(
         &self,
         path: &Path,
         change: ChangeHash,
         inclusive: bool,
     ) -> Result<Option<String>> {
-        // Rewinding costs one unrecord per later change of the file;
-        // replaying costs the change's dependencies. Rewind only a short way.
-        let later = {
-            let history = self.history_ids(path)?;
-            let (txn, channel) = self.txn()?;
-            let t = txn.read();
-            let target = t
-                .get_internal(&change.0.into())
-                .ok()
-                .flatten()
-                .copied()
-                .and_then(|id| {
-                    t.get_changeset(t.changes(&*channel.read()), &id)
-                        .ok()
-                        .flatten()
-                })
-                .map(|n| u64::from(*n));
-            match target {
-                Some(target) => history.iter().filter(|(n, _)| *n > target).count(),
-                None => return Err(Error::new(format!("change {change} is not in this store"))),
-            }
-        };
-        if later <= REWIND_MAX {
-            let mut texts = self.rewind(path, &[(change, inclusive)])?;
-            return Ok(texts.pop().flatten());
-        }
-        self.replay(path, change, inclusive)
+        let mut out = self.at_points(path, &[(change, inclusive)], &|txn, channel, _, v| {
+            self.output_vertex(txn, channel, v)
+        })?;
+        Ok(out.pop().flatten())
     }
 
-    /// The file's text at one change, built forward: the change (or, when
-    /// not `inclusive`, only its dependencies) applied with everything it
-    /// depends on to a scratch channel, in a transaction never committed.
-    fn replay(&self, path: &Path, change: ChangeHash, inclusive: bool) -> Result<Option<String>> {
+    /// The file's text and the change that introduced each line, as
+    /// recorded (`at` = `None`, a read transaction) or as of `at`
+    /// (inclusive, see [`Engine::at_points`]). `None` when the file did not
+    /// exist.
+    pub fn annotate(&self, path: &Path, at: Option<ChangeHash>) -> Result<Option<Annotated>> {
+        let Some(at) = at else {
+            let (txn, channel) = self.read_txn()?;
+            let Some(pos) = Self::file_vertex(&txn, &internal(path)?)? else {
+                return Ok(None);
+            };
+            return self.annotate_on(&txn, &channel, &channel, pos);
+        };
+        let mut out = self.at_points(path, &[(at, true)], &|txn, channel, main, v| {
+            self.annotate_on(txn, channel, main, v)
+        })?;
+        Ok(out.pop().flatten())
+    }
+
+    /// Read the file at each point, `(change, inclusive)`, in the state of
+    /// the channel as of that point. `read` gets the transaction, a channel
+    /// holding that state, the main channel and the file's inode vertex.
+    ///
+    /// Only the file's own changes (and what they depend on) matter for its
+    /// text, so the cost is bounded by the file's history, never the
+    /// store's. When at most [`REWIND_MAX`] of the file's changes come after
+    /// the earliest point, they are unrecorded from the main channel, newest
+    /// first. Otherwise, or when one of them has dependents outside the
+    /// file, the file's changes before the latest point are applied in
+    /// channel order (each with its dependencies) to an empty scratch
+    /// channel, and each point is read on the way. Both run in a mutable
+    /// transaction that is never committed: pijul-core's `unrecord`
+    /// (unrecord/mod.rs:79) and `apply_change_rec` (apply.rs:299) take a
+    /// `MutTxnT`. That transaction holds the pristine's writer lock for its
+    /// duration, which is bounded by the file's history.
+    fn at_points<R>(
+        &self,
+        path: &Path,
+        points: &[(ChangeHash, bool)],
+        read: &ReadAt<'_, R>,
+    ) -> Result<Vec<Option<R>>> {
         let name = internal(path)?;
-        let (txn, _) = self.txn()?;
+        let history = self.history_ids(path)?;
+        let (txn, channel) = self.txn()?;
         let Some(vertex) = Self::file_vertex(&txn, &name)? else {
+            return Ok(points.iter().map(|_| None).collect());
+        };
+        // Each point as a cut: the file's changes at positions below it.
+        let mut cuts = Vec::new();
+        for (change, inclusive) in points {
+            let n = Self::position(&txn, &channel, &change.0)?
+                .ok_or_else(|| Error::new(format!("change {change} is not in this store")))?;
+            cuts.push(if *inclusive { n + 1 } else { n });
+        }
+        let earliest = cuts.iter().copied().min().unwrap_or(u64::MAX);
+        let later = history.iter().filter(|(n, _)| *n >= earliest).count();
+        if later <= REWIND_MAX {
+            if let Some(out) = self.rewind_points(&txn, &channel, vertex, &history, &cuts, read)? {
+                return Ok(out);
+            }
+        }
+        // Discard the partial rewind, if any.
+        drop((txn, channel));
+        let (txn, channel) = self.txn()?;
+        self.replay_points(&txn, &channel, vertex, &history, &cuts, read)
+    }
+
+    /// The channel's position of `hash`, 1-based, if it holds it.
+    fn position<T: ChannelTxnT>(
+        txn: &ArcTxn<T>,
+        channel: &ChannelRef<T>,
+        hash: &Hash,
+    ) -> Result<Option<u64>> {
+        let t = txn.read();
+        let Some(id) = e!("internal", t.get_internal(&hash.into()))?.copied() else {
             return Ok(None);
         };
-        let scratch = self.scratch_at(&txn, change, inclusive)?;
-        let text = self.output_vertex(&txn, &scratch, vertex)?;
-        // Never committed: dropping the transaction discards the channel.
-        drop(txn);
-        Ok(text)
+        let n = e!(
+            "changeset",
+            t.get_changeset(t.changes(&*channel.read()), &id)
+        )?;
+        Ok(n.map(|n| u64::from(*n) + 1))
     }
 
-    /// A scratch channel holding `change` (or only its dependencies) and
-    /// everything it depends on.
-    fn scratch_at(&self, txn: &Txn, change: ChangeHash, inclusive: bool) -> Result<Channel> {
+    /// [`Engine::at_points`] by unrecording the file's later changes from
+    /// `channel`; `None` when one of them cannot be unrecorded (it has
+    /// dependents outside the file), and the transaction must be dropped.
+    fn rewind_points<R>(
+        &self,
+        txn: &Txn,
+        channel: &Channel,
+        vertex: Position<ChangeId>,
+        history: &[(u64, Hash)],
+        cuts: &[u64],
+        read: &ReadAt<'_, R>,
+    ) -> Result<Option<Vec<Option<R>>>> {
+        let mut order: Vec<usize> = (0..cuts.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(cuts[i]));
+        let mut applied: Vec<(u64, Hash)> = history.iter().map(|(n, h)| (n + 1, *h)).collect();
+        let mut out: Vec<Option<Option<R>>> = cuts.iter().map(|_| None).collect();
+        for i in order {
+            while let Some(&(n, hash)) = applied.last() {
+                if n < cuts[i] {
+                    break;
+                }
+                let mut touched = Default::default();
+                let undone = txn
+                    .write()
+                    .unrecord(&self.changes, channel, &hash, 0, &mut touched);
+                if undone.is_err() {
+                    return Ok(None);
+                }
+                applied.pop();
+            }
+            out[i] = Some(read(txn, channel, channel, vertex)?);
+        }
+        Ok(Some(out.into_iter().map(Option::flatten).collect()))
+    }
+
+    /// [`Engine::at_points`] by applying the file's changes, oldest first,
+    /// to an empty scratch channel.
+    fn replay_points<R>(
+        &self,
+        txn: &Txn,
+        main: &Channel,
+        vertex: Position<ChangeId>,
+        history: &[(u64, Hash)],
+        cuts: &[u64],
+        read: &ReadAt<'_, R>,
+    ) -> Result<Vec<Option<R>>> {
         let scratch = e!(
             "scratch channel",
             txn.write()
                 .open_or_create_channel(&pc::small_string::SmallString::from_str("runes-replay"))
         )?;
-        e!(
-            "replay",
-            pc::apply::apply_change_rec(
-                &self.changes,
-                &mut *txn.write(),
-                &mut *scratch.write(),
-                &change.0,
-                !inclusive,
-            )
-        )?;
-        Ok(scratch)
-    }
-
-    /// The file's text after each of its last `limit` changes up to and
-    /// including `at`, newest first: [`Engine::file_versions`] as of a past
-    /// change. Far back, it rewinds a replayed channel rather than the tip.
-    pub fn file_versions_at(
-        &self,
-        path: &Path,
-        at: ChangeHash,
-        limit: usize,
-    ) -> Result<Vec<(ChangeInfo, Option<String>)>> {
-        let (ids, later, infos) = self.history_until(path, at, limit)?;
-        let points: Vec<(ChangeHash, bool)> = infos.iter().map(|c| (c.hash, true)).collect();
-        let history: Vec<Hash> = ids.iter().map(|(_, h)| *h).collect();
-        let (txn, channel) = self.txn()?;
-        let texts = if later <= REWIND_MAX {
-            self.rewind_on(&txn, &channel, path, &history, &points)?
-        } else {
-            let scratch = self.scratch_at(&txn, at, true)?;
-            self.rewind_on(&txn, &scratch, path, &history, &points)?
-        };
-        drop(txn);
-        Ok(infos.into_iter().zip(texts).collect())
+        let mut order: Vec<usize> = (0..cuts.len()).collect();
+        order.sort_by_key(|&i| cuts[i]);
+        let mut next = history.iter().map(|(n, h)| (n + 1, *h)).peekable();
+        let mut out: Vec<Option<Option<R>>> = cuts.iter().map(|_| None).collect();
+        for i in order {
+            while let Some((_, hash)) = next.next_if(|(n, _)| *n < cuts[i]) {
+                e!(
+                    "replay",
+                    pc::apply::apply_change_rec(
+                        &self.changes,
+                        &mut *txn.write(),
+                        &mut *scratch.write(),
+                        &hash,
+                        false,
+                    )
+                )?;
+            }
+            out[i] = Some(read(txn, &scratch, main, vertex)?);
+        }
+        Ok(out.into_iter().map(Option::flatten).collect())
     }
 
     /// [`Engine::history`] as of a past change: the file's last `limit`
     /// changes up to and including `at`, newest first.
     pub fn history_at(&self, path: &Path, at: ChangeHash, limit: usize) -> Result<Vec<ChangeInfo>> {
-        Ok(self.history_until(path, at, limit)?.2)
-    }
-
-    /// The file's change ids, how many of them come after `at`, and the
-    /// infos of the last `limit` up to `at`.
-    #[allow(clippy::type_complexity)]
-    fn history_until(
-        &self,
-        path: &Path,
-        at: ChangeHash,
-        limit: usize,
-    ) -> Result<(Vec<(u64, Hash)>, usize, Vec<ChangeInfo>)> {
         let ids = self.history_ids(path)?;
         let target = {
             let (txn, channel) = self.read_txn()?;
-            let t = txn.read();
-            let id = e!("internal", t.get_internal(&at.0.into()))?
-                .copied()
-                .ok_or_else(|| Error::new(format!("change {at} is not in this store")))?;
-            let n = e!(
-                "changeset",
-                t.get_changeset(t.changes(&*channel.read()), &id)
-            )?
-            .ok_or_else(|| Error::new(format!("change {at} is not in this store")))?;
-            u64::from(*n)
+            Self::position(&txn, &channel, &at.0)?
+                .ok_or_else(|| Error::new(format!("change {at} is not in this store")))?
         };
-        let later = ids.iter().filter(|(n, _)| *n > target).count();
-        let mut kept: Vec<Hash> = ids
-            .iter()
-            .filter(|(n, _)| *n <= target)
-            .map(|(_, h)| *h)
-            .collect();
-        // Newest first, `limit` of them.
-        kept.reverse();
-        kept.truncate(limit);
-        let infos: Vec<ChangeInfo> = kept
-            .iter()
-            .map(|h| self.info(*h, false))
-            .collect::<Result<_>>()?;
-        Ok((ids, later, infos))
+        ids.iter()
+            .rev()
+            .filter(|(n, _)| *n < target)
+            .take(limit)
+            .map(|(_, h)| self.info(*h, false))
+            .collect()
     }
 
     /// The file's text after each of its last `limit` changes, newest first.
@@ -1490,125 +1552,30 @@ impl Engine {
     ) -> Result<Vec<(ChangeInfo, Option<String>)>> {
         let history = self.history(path, limit)?;
         let points: Vec<(ChangeHash, bool)> = history.iter().map(|c| (c.hash, true)).collect();
-        let texts = self.rewind(path, &points)?;
+        let texts = self.at_points(path, &points, &|txn, channel, _, v| {
+            self.output_vertex(txn, channel, v)
+        })?;
         Ok(history.into_iter().zip(texts).collect())
     }
 
-    /// The file's text at each point (newest first), rewinding one
-    /// uncommitted transaction.
-    fn rewind(&self, path: &Path, points: &[(ChangeHash, bool)]) -> Result<Vec<Option<String>>> {
-        let history: Vec<Hash> = self
-            .history_ids(path)?
-            .into_iter()
-            .map(|(_, h)| h)
-            .collect();
-        let (txn, channel) = self.txn()?;
-        let out = self.rewind_on(&txn, &channel, path, &history, points)?;
-        // Never committed: dropping the transaction discards the rewind.
-        drop(txn);
-        Ok(out)
-    }
-
-    /// [`Engine::rewind`] on any channel of an open, never-committed
-    /// transaction; `history` is the file's changes, in any order.
-    fn rewind_on(
+    /// The file's text in `channel`, if its inode is alive there.
+    fn output_vertex<T: TxnTExt>(
         &self,
-        txn: &Txn,
-        channel: &Channel,
-        path: &Path,
-        history: &[Hash],
-        points: &[(ChangeHash, bool)],
-    ) -> Result<Vec<Option<String>>> {
-        let name = internal(path)?;
-        let Some(vertex) = Self::file_vertex(txn, &name)? else {
-            return Ok(points.iter().map(|_| None).collect());
-        };
-        let position = |hash: &Hash| -> Result<Option<u64>> {
-            let t = txn.read();
-            let Some(id) = e!("internal", t.get_internal(&hash.into()))?.copied() else {
-                return Ok(None);
-            };
-            let n = e!(
-                "changeset",
-                t.get_changeset(t.changes(&*channel.read()), &id)
-            )?;
-            Ok(n.map(|n| u64::from(*n)))
-        };
-        // Changes still applied, newest last.
-        let mut applied: Vec<(u64, Hash)> = Vec::new();
-        for hash in history {
-            if let Some(n) = position(hash)? {
-                applied.push((n, *hash));
-            }
-        }
-        applied.sort();
-        let mut whole_channel = false;
-        let mut out = Vec::new();
-        for (change, inclusive) in points {
-            let target = position(&change.0)?
-                .ok_or_else(|| Error::new(format!("change {change} is not in this store")))?;
-            let keep = |n: u64| if *inclusive { n <= target } else { n < target };
-            while let Some(&(n, hash)) = applied.last() {
-                if keep(n) {
-                    break;
-                }
-                if !whole_channel && self.unrecord(txn, channel, &hash).is_err() {
-                    whole_channel = true;
-                }
-                if whole_channel {
-                    self.unrecord_tail(txn, channel, &keep)?;
-                    applied.retain(|(n, _)| keep(*n));
-                    break;
-                }
-                applied.pop();
-            }
-            out.push(self.output_vertex(txn, channel, vertex)?);
-        }
-        Ok(out)
-    }
-
-    fn unrecord(&self, txn: &Txn, channel: &Channel, hash: &Hash) -> Result<()> {
-        let mut touched = Default::default();
-        e!(
-            "unrecord",
-            txn.write()
-                .unrecord(&self.changes, channel, hash, 0, &mut touched)
-        )?;
-        Ok(())
-    }
-
-    /// Unrecord every change of the channel whose position fails `keep`.
-    fn unrecord_tail(
-        &self,
-        txn: &Txn,
-        channel: &Channel,
-        keep: &dyn Fn(u64) -> bool,
-    ) -> Result<()> {
-        let tail: Vec<Hash> = {
-            let t = txn.read();
-            let ch = channel.read();
-            let mut tail = Vec::new();
-            for item in e!("log", t.reverse_log(&*ch, None))? {
-                let (n, (hash, _)) = e!("log", item)?;
-                if keep(n) {
-                    break;
-                }
-                tail.push(hash.into());
-            }
-            tail
-        };
-        for hash in tail {
-            self.unrecord(txn, channel, &hash)?;
-        }
-        Ok(())
-    }
-
-    fn output_vertex(
-        &self,
-        txn: &Txn,
-        channel: &Channel,
+        txn: &ArcTxn<T>,
+        channel: &ChannelRef<T>,
         vertex: Position<ChangeId>,
     ) -> Result<Option<String>> {
+        Ok(self
+            .capture(txn, channel, vertex)?
+            .map(|cap| String::from_utf8_lossy(&cap.text).into_owned()))
+    }
+
+    fn capture<T: TxnTExt>(
+        &self,
+        txn: &ArcTxn<T>,
+        channel: &ChannelRef<T>,
+        vertex: Position<ChangeId>,
+    ) -> Result<Option<LineCapture>> {
         let alive = {
             let t = txn.read();
             let ch = channel.read();
@@ -1631,24 +1598,22 @@ impl Engine {
             "output file",
             pc::output::output_file(&self.changes, txn, channel, vertex, &mut out)
         )?;
-        Ok(Some(String::from_utf8_lossy(&out.text).into_owned()))
+        Ok(Some(out))
     }
 
-    /// The change that introduced each line of `path`'s recorded text, read
-    /// from the graph in one output of the file.
-    pub fn credit(&self, path: &Path) -> Result<Vec<Credit>> {
-        let (txn, channel) = self.read_txn()?;
-        let Some(pos) = Self::file_vertex(&txn, &internal(path)?)? else {
-            return Ok(Vec::new());
+    /// The file in `channel` with each line's change; positions are read
+    /// from `main`.
+    fn annotate_on<T: TxnTExt>(
+        &self,
+        txn: &ArcTxn<T>,
+        channel: &ChannelRef<T>,
+        main: &ChannelRef<T>,
+        vertex: Position<ChangeId>,
+    ) -> Result<Option<Annotated>> {
+        let Some(cap) = self.capture(txn, channel, vertex)? else {
+            return Ok(None);
         };
-        let mut cap = LineCapture::default();
-        e!(
-            "output file",
-            pc::output::output_file(&self.changes, &txn, &channel, pos, &mut cap)
-        )?;
-        // Line number at each byte offset where a vertex starts.
-        let mut out: Vec<Credit> = Vec::new();
-        let t = txn.read();
+        let mut credits: Vec<Credit> = Vec::new();
         let mut line = 0usize;
         let mut cursor = 0usize;
         for (i, (start, change)) in cap.starts.iter().enumerate() {
@@ -1665,19 +1630,33 @@ impl Engine {
             if lines_in == 0 || change.is_root() {
                 continue;
             }
-            let hash: Hash = e!("external", t.get_external(change))?.into();
             let range = line..line + lines_in;
-            match out.last_mut() {
+            let (hash, position) = {
+                let t = txn.read();
+                let hash: Hash = e!("external", t.get_external(change))?.into();
+                let n = e!(
+                    "changeset",
+                    t.get_changeset(t.changes(&*main.read()), change)
+                )?
+                .map(|n| u64::from(*n) + 1)
+                .unwrap_or(0);
+                (hash, n)
+            };
+            match credits.last_mut() {
                 Some(last) if last.change.0 == hash && last.lines.end == range.start => {
                     last.lines.end = range.end
                 }
-                _ => out.push(Credit {
+                _ => credits.push(Credit {
                     lines: range,
                     change: ChangeHash(hash),
+                    position,
                 }),
             }
         }
-        Ok(out)
+        Ok(Some(Annotated {
+            text: String::from_utf8_lossy(&cap.text).into_owned(),
+            credits,
+        }))
     }
 
     /// Every file of the channel as a full library output writes it, from

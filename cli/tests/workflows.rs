@@ -2969,8 +2969,20 @@ fn edit_file_full_doc_round_trip_is_byte_stable() {
     ))
     .to_string();
     let target = format!("test:{id}");
-    // A second revision is what makes `show` annotate the edited headings
+    // A section written after creation is what makes `show` annotate it
     runes_ok(&home, &["edit", &target, "--status", "in-progress"]);
+    let file = find_rune_file(&store_path, &id);
+    let text = fs::read_to_string(&file).expect("read rune doc");
+    fs::write(
+        &file,
+        text.replacen(
+            "## Description\n\n",
+            "## Description\n\nRound trip body.\n",
+            1,
+        ),
+    )
+    .expect("edit rune doc");
+    runes_ok(&home, &["commit", &target]);
     runes_ok(&home, &["comment", &target, "-m", "a comment"]);
 
     let shown = runes_ok(&home, &["show", &target]);
