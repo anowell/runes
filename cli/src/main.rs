@@ -68,9 +68,11 @@ enum CliCommand {
     Commit(CommitArgs),
     /// Move a rune doc to a different project
     Move(MoveArgs),
-    /// Archive a rune doc
+    /// Archive a rune doc (hidden from lists; to bring it back, remove
+    /// `archived #true` from its file and `runes commit <id>`)
     Archive(ArchiveArgs),
-    /// Delete a rune doc
+    /// Delete a rune doc: a recorded rune becomes a tombstone (archived and
+    /// deleted, its id kept); a never-recorded draft is removed
     Delete(DeleteArgs),
     /// Show change log for store or a specific rune doc
     Log(LogArgs),
@@ -139,6 +141,7 @@ enum StoreCommand {
     /// Make a new store that replicates the one at <url> (a path,
     /// ssh://[user@]host[:port]/path, or host:path); its remote `origin` is <url>
     Clone {
+        /// Where the store is: a path, ssh://[user@]host[:port]/path, or host:path
         url: String,
         /// Store name (default: the last part of <url>)
         #[arg(long)]
@@ -173,7 +176,8 @@ enum StoreCommand {
         /// With --from-jj: print the plan and change nothing
         #[arg(long = "dry-run")]
         dry_run: bool,
-        /// Undo an interrupted --from-jj (the jj store and config come back)
+        /// Undo --from-jj: an interrupted one, or a finished one while the
+        /// new store holds no later changes (the jj store and config come back)
         #[arg(long)]
         rollback: bool,
         /// With --from-jj: uncommitted jj edits are refused (default),
@@ -7289,7 +7293,7 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         writeln!(out)?;
         writeln!(
             out,
-            "  Also takes --status, --assignee, --label, --dep, --milestone, --parent."
+            "  Also takes --status, --assignee, --label, --dep, --milestone, --parent <milestone>."
         )?;
         writeln!(out)?;
         writeln!(
@@ -7502,6 +7506,18 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
             out,
             "  returns are always re-read; `modified: true` means not yet recorded."
         )?;
+        writeln!(
+            out,
+            "  If the rune changed meanwhile (another writer, a pull), the commit merges"
+        )?;
+        writeln!(
+            out,
+            "  your edit with it; a text conflict is left as markers, still exits 0 and"
+        )?;
+        writeln!(
+            out,
+            "  is listed in the JSON `merge.conflicts`: resolve it, then commit again."
+        )?;
     } else {
         writeln!(
             out,
@@ -7520,6 +7536,14 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
             out,
             "  Until then `runes list --status ...` may not see the edit; --fresh does."
         )?;
+        writeln!(
+            out,
+            "  If the rune changed meanwhile, your edit is merged in; overlapping text"
+        )?;
+        writeln!(
+            out,
+            "  is left between conflict markers for you to resolve and commit."
+        )?;
     }
     writeln!(out)?;
 
@@ -7534,7 +7558,16 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         )?;
         writeln!(
             out,
-            "  runes delete <id> --force                  # remove it (a draft needs no --force)"
+            "  runes delete <id> --force                  # tombstone: hidden, id kept (a draft is removed)"
+        )?;
+        writeln!(
+            out,
+            "  runes list --with-deleted                  # show tombstones too"
+        )?;
+        writeln!(out)?;
+        writeln!(
+            out,
+            "  To unarchive, remove `archived #true` from the file and `runes commit <id>`."
         )?;
         writeln!(out)?;
     }
@@ -7661,10 +7694,13 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
             out,
             "  runes commit [-m <msg>]       # record every uncommitted rune of the project"
         )?;
-        writeln!(out, "  runes archive <id>            # archive a rune")?;
         writeln!(
             out,
-            "  runes delete <id> --force     # delete a rune (a draft needs no --force)"
+            "  runes archive <id>            # archive (undo: drop `archived #true`, commit)"
+        )?;
+        writeln!(
+            out,
+            "  runes delete <id> --force     # tombstone it (a draft needs no --force)"
         )?;
         writeln!(
             out,
@@ -7684,7 +7720,7 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         )?;
         writeln!(
             out,
-            "  runes sync                    # pull, then push (exit 3: conflicts, 8: no remote)"
+            "  runes sync                    # pull, then push (exit 3 conflicts, 4 unreachable, 8 no remote)"
         )?;
         writeln!(
             out,
