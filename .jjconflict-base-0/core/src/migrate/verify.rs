@@ -39,7 +39,7 @@ pub struct Report {
     pub history_shorter: usize,
     pub samples: usize,
     pub sampled_texts: usize,
-    /// Runes on disk (with carried edits, the working copy's).
+    /// Rune documents on disk that parse (what the index can hold).
     pub disk_runes: usize,
     pub failures: Vec<String>,
 }
@@ -66,15 +66,16 @@ pub struct Expect<'a> {
     pub samples: usize,
 }
 
-/// The rune id in `bytes`, by the model's parser.
+/// The rune id in `bytes`, by the model's parser, else by the file name.
 fn rune_id(path: &str, bytes: &[u8]) -> Option<String> {
     if !path.ends_with(".md") || path.split('/').count() < 2 || path.starts_with('.') {
         return None;
     }
-    let text = std::str::from_utf8(bytes).ok()?;
-    crate::model::parse_doc_text(text, Path::new(path))
+    std::str::from_utf8(bytes)
         .ok()
+        .and_then(|text| crate::model::parse_doc_text(text, Path::new(path)).ok())
         .map(|d| d.id)
+        .or_else(|| layout::path_id(Path::new(path)))
 }
 
 /// `bytes` without an `archived #true` frontmatter line; whether it had one.
@@ -271,7 +272,7 @@ pub fn verify(jj: &JjStore, engine: &Engine, expect: &Expect) -> Result<Report> 
         .collect();
     if expect.carried {
         let source = super::disk_files(jj.root())?;
-        let (on_disk, _) = compare_tree(
+        compare_tree(
             "working copy: ",
             &source,
             &disk,
@@ -279,13 +280,19 @@ pub fn verify(jj: &JjStore, engine: &Engine, expect: &Expect) -> Result<Report> 
             expect.reids,
             &mut report,
         );
-        report.disk_runes = on_disk.len();
-    } else {
-        if disk != recorded {
-            report.fail("the files on disk differ from the recorded tree".into());
-        }
-        report.disk_runes = report.runes;
+    } else if disk != recorded {
+        report.fail("the files on disk differ from the recorded tree".into());
     }
+    report.disk_runes = disk
+        .iter()
+        .filter(|(path, bytes)| {
+            path.ends_with(".md")
+                && std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|t| crate::model::parse_doc_text(t, Path::new(path.as_str())).ok())
+                    .is_some()
+        })
+        .count();
     for (id, (ppath, _)) in &pijul_runes {
         match layout::resolve(engine.root(), id) {
             Ok(paths) if paths == [PathBuf::from(ppath)] => {}

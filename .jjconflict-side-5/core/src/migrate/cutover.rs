@@ -267,6 +267,10 @@ pub fn rollback(marker: &Path) -> Result<Swap> {
             jj.display()
         )));
     }
+    // The notes and config copy have nothing to back up any more.
+    if !jj.exists() && swap.backup.is_dir() {
+        fs::remove_dir_all(&swap.backup)?;
+    }
     crash_point("rollback-3");
     if swap.migrating.exists() {
         fs::remove_dir_all(&swap.migrating)?;
