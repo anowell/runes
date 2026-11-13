@@ -1713,6 +1713,8 @@ struct Committed {
     reassigned: Vec<(String, String)>,
     /// Paths not recorded (only when screened, see [`screen`]).
     skipped: Vec<screen::Skipped>,
+    /// How many changes were recorded (0: nothing to commit).
+    recorded: usize,
 }
 
 /// Record `paths` (or what changed `under` a directory), one change per
@@ -1849,6 +1851,7 @@ fn commit_scope(
     Ok(Committed {
         reassigned,
         skipped,
+        recorded: recorded.iter().filter(|r| r.is_some()).count(),
     })
 }
 
@@ -5285,6 +5288,7 @@ fn run_commit(args: CommitArgs) -> Result<()> {
     let Committed {
         reassigned,
         skipped,
+        recorded,
     } = match (targets.is_empty(), paths.first()) {
         (true, Some(dir)) => {
             let dir = dir.clone();
@@ -5307,13 +5311,16 @@ fn run_commit(args: CommitArgs) -> Result<()> {
         output::object(serde_json::json!({
             "store": store.name,
             "scope": scope_label,
-            "committed": true,
+            "committed": recorded > 0,
+            "recorded": recorded,
             "reassigned": reassigned
                 .iter()
                 .map(|(from, to)| serde_json::json!({ "from": from, "to": to }))
                 .collect::<Vec<_>>(),
             "skipped": skipped.iter().map(screen::Skipped::json).collect::<Vec<_>>(),
         }));
+    } else if recorded == 0 {
+        println!("Nothing to commit in {}", store.name);
     } else {
         println!("Committed changes in {}", store.name);
     }

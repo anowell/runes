@@ -518,6 +518,32 @@ fn json_delete() {
     assert_eq!(v["committed"], true, "{v}");
 }
 
+/// `commit` with nothing to record says so: `committed` false, `recorded`
+/// 0, exit 0, text "Nothing to commit" (e2e retest N3).
+#[test]
+fn commit_with_nothing_to_record_says_so() {
+    let s = setup("json-commit-nothing");
+    let a = s.new_rune("Clean", &[]);
+    for args in [
+        &["commit", "-m", "x"][..],
+        &["commit", &a, "-m", "x"],
+        &["commit", "--project", "proj", "-m", "x"],
+    ] {
+        let v = s.json_ok(args);
+        assert_eq!(v["committed"], false, "{args:?}: {v}");
+        assert_eq!(v["recorded"], 0, "{args:?}: {v}");
+        assert_eq!(v["skipped"], serde_json::json!([]), "{args:?}: {v}");
+        let out = s.ok(args);
+        assert!(out.contains("Nothing to commit"), "{args:?}: {out}");
+    }
+    let path = s.file(&a);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}\nMore.\n")).unwrap();
+    let v = s.json_ok(&["commit", &a, "-m", "x"]);
+    assert_eq!(v["committed"], true, "{v}");
+    assert_eq!(v["recorded"], 1, "{v}");
+}
+
 #[test]
 fn json_write_commands_share_one_shape() {
     let s = setup("json-writes");
