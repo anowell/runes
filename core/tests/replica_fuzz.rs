@@ -13,6 +13,10 @@
 //! - `RUNES_FUZZ_SEED`: base seed (decimal or 0x-hex); printed on every run.
 //! - `RUNES_FUZZ_TRIALS`: trial count (default 2000).
 //! - `RUNES_FUZZ_BUDGET_SECS`: wall-clock budget (default 60, never more).
+//!
+//! Known failures are capped: a run fails when a known bug's count exceeds
+//! `max(1, 2 × baseline_rate × trials)`, with each bug's baseline rate in
+//! `replica_fuzz.baseline.kdl`, so a regression that raises the rate fails.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -64,6 +68,9 @@ struct Failure {
     kind: FailureKind,
     /// A prose conflict was resolved and recorded earlier in the trial.
     after_prose_resolution: bool,
+    /// Every differing byte lies inside the region that resolution rewrote.
+    /// Divergence elsewhere (comments, fields) is never rn-c3w.
+    within_resolved_region: bool,
     detail: String,
 }
 
@@ -85,7 +92,11 @@ const KNOWN_BUGS: &[KnownBug] = &[
     KnownBug {
         id: "rn-c3w/2",
         summary: "same changes, different bytes by pull order",
-        matches: |f| f.after_prose_resolution && f.kind == FailureKind::Divergence,
+        matches: |f| {
+            f.after_prose_resolution
+                && f.within_resolved_region
+                && f.kind == FailureKind::Divergence
+        },
     },
     KnownBug {
         id: "rn-c3w/3",
@@ -102,18 +113,21 @@ fn classify(failure: &Failure) -> Option<&'static KnownBug> {
 
 /// One replicated document under test.
 trait Model {
-    type Change: Clone;
+    type Change: Clone + std::fmt::Debug;
     /// The changes of one trial, all made from a common base.
     fn changes(&self, rng: &mut Rng) -> Vec<Self::Change>;
     /// Bytes a replica ends with after applying `changes` in this order.
     fn replay(&self, changes: &[Self::Change]) -> Result<Vec<u8>, Failure>;
     /// Whether this trial's changes include a recorded prose resolution.
     fn has_prose_resolution(&self, changes: &[Self::Change]) -> bool;
+    /// Whether `a` and `b` differ only inside the region a recorded prose
+    /// resolution rewrote.
+    fn differs_only_in_resolved_region(&self, a: &[u8], b: &[u8]) -> bool;
 }
 
 /// Toy change: add a comment, or set a last-writer-wins field. Order is
 /// derived from content, so every delivery order converges.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum ToyChange {
     Comment {
         stamp: u64,
@@ -123,15 +137,37 @@ enum ToyChange {
         stamp: u64,
         value: String,
     },
-    /// Stands in for a recorded prose resolution (no effect in the toy).
+    /// Stands in for a recorded prose resolution: the toy renders it as a
+    /// `prose` line, the region it rewrote.
     ResolveProse,
+}
+
+/// Fault injected into delivery orders that start with a comment, to
+/// exercise the classifier.
+#[derive(Clone, Debug)]
+struct Fault {
+    kind: FailureKind,
+    /// The trial records a prose resolution.
+    after_resolution: bool,
+    /// A divergence lands inside the resolved prose region (else in `status`).
+    in_region: bool,
 }
 
 #[derive(Default)]
 struct ToyModel {
-    /// Corrupts the output of delivery orders that start with a comment,
-    /// to exercise the classifier: (symptom, after a prose resolution).
-    fault: Option<(FailureKind, bool)>,
+    fault: Option<Fault>,
+}
+
+impl ToyModel {
+    fn with(kind: FailureKind, after_resolution: bool, in_region: bool) -> Self {
+        Self {
+            fault: Some(Fault {
+                kind,
+                after_resolution,
+                in_region,
+            }),
+        }
+    }
 }
 
 impl Model for ToyModel {
@@ -154,7 +190,7 @@ impl Model for ToyModel {
                 }
             });
         }
-        if self.fault.as_ref().is_some_and(|(_, after)| *after) {
+        if self.fault.as_ref().is_some_and(|f| f.after_resolution) {
             out.push(ToyChange::ResolveProse);
         }
         out
@@ -163,6 +199,7 @@ impl Model for ToyModel {
     fn replay(&self, changes: &[ToyChange]) -> Result<Vec<u8>, Failure> {
         let mut comments = BTreeMap::new();
         let mut status: Option<(u64, String)> = None;
+        let mut prose = false;
         for change in changes {
             match change {
                 ToyChange::Comment { stamp, text } => {
@@ -176,33 +213,50 @@ impl Model for ToyModel {
                         status = Some((*stamp, value.clone()));
                     }
                 }
-                ToyChange::ResolveProse => {}
+                ToyChange::ResolveProse => prose = true,
             }
         }
-        let mut out = format!("status {:?}\n", status.map(|(_, v)| v));
+        let faulty = matches!(changes.first(), Some(ToyChange::Comment { .. }));
+        let fault = self.fault.as_ref().filter(|_| faulty);
+        let mut status_line = format!("status {:?}", status.map(|(_, v)| v));
+        let mut prose_line = prose.then(|| "prose resolved".to_string());
+        if let Some(f) = fault {
+            if f.kind == FailureKind::Divergence {
+                match prose_line.as_mut() {
+                    Some(line) if f.in_region => line.push_str(" drift"),
+                    _ => status_line.push_str(" drift"),
+                }
+            } else {
+                return Err(Failure {
+                    kind: f.kind.clone(),
+                    after_prose_resolution: f.after_resolution,
+                    within_resolved_region: f.in_region,
+                    detail: "injected".to_string(),
+                });
+            }
+        }
+        let mut out = status_line + "\n";
+        if let Some(line) = prose_line {
+            out.push_str(&line);
+            out.push('\n');
+        }
         for (stamp, text) in comments.keys() {
             out.push_str(&format!("{stamp} {text}\n"));
-        }
-        if let Some((kind, after)) = &self.fault {
-            // Fault injection: only some orders are affected, like the real bugs.
-            if matches!(changes.first(), Some(ToyChange::Comment { .. })) {
-                match kind {
-                    FailureKind::Divergence => out.push_str("drift\n"),
-                    other => {
-                        return Err(Failure {
-                            kind: other.clone(),
-                            after_prose_resolution: *after,
-                            detail: "injected".to_string(),
-                        })
-                    }
-                }
-            }
         }
         Ok(out.into_bytes())
     }
 
     fn has_prose_resolution(&self, changes: &[ToyChange]) -> bool {
         changes.iter().any(|c| matches!(c, ToyChange::ResolveProse))
+    }
+
+    fn differs_only_in_resolved_region(&self, a: &[u8], b: &[u8]) -> bool {
+        let (a, b) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
+        let (a, b): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+        a.len() == b.len()
+            && a.iter()
+                .zip(&b)
+                .all(|(x, y)| x == y || (x.starts_with("prose") && y.starts_with("prose")))
     }
 }
 
@@ -246,24 +300,70 @@ fn parse_u64(s: &str) -> Option<u64> {
     }
 }
 
+/// Known-failure baseline rates (`replica_fuzz.baseline.kdl`), per bug id.
+fn parse_baseline(text: &str) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    for line in text.lines().map(str::trim) {
+        let Some(rest) = line.strip_prefix("known ") else {
+            continue;
+        };
+        let id = rest.split('"').nth(1).expect("known \"<id>\" rate=<f>");
+        let rate = rest
+            .split("rate=")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|r| r.parse::<f64>().ok())
+            .expect("known entry needs rate=<float>");
+        out.insert(id.to_string(), rate);
+    }
+    out
+}
+
+fn baseline() -> BTreeMap<String, f64> {
+    let text = include_str!("replica_fuzz.baseline.kdl");
+    let rates = parse_baseline(text);
+    for bug in KNOWN_BUGS {
+        assert!(rates.contains_key(bug.id), "baseline misses {}", bug.id);
+    }
+    rates
+}
+
+/// Most known failures of one bug a run of `trials` may have.
+fn cap(rate: f64, trials: usize) -> usize {
+    ((2.0 * rate * trials as f64).ceil() as usize).max(1)
+}
+
 #[derive(Default, Debug)]
 struct Report {
     trials: usize,
-    known: BTreeMap<&'static str, usize>,
+    /// Trial seeds of each known bug's hits.
+    known: BTreeMap<&'static str, Vec<u64>>,
     unknown: Vec<String>,
 }
 
 impl Report {
+    fn known_count(&self) -> usize {
+        self.known.values().map(Vec::len).sum()
+    }
+
     fn print(&self, seed: u64) {
         eprintln!(
-            "replica fuzz: seed=0x{seed:x} trials={} known={:?} unknown={}",
+            "replica fuzz: seed=0x{seed:x} trials={} known={} unknown={}",
             self.trials,
-            self.known,
+            self.known_count(),
             self.unknown.len()
         );
         for bug in KNOWN_BUGS {
-            if let Some(n) = self.known.get(bug.id) {
-                eprintln!("  KNOWN {} ({}): {n} trial(s)", bug.id, bug.summary);
+            if let Some(seeds) = self.known.get(bug.id) {
+                let shown: Vec<String> =
+                    seeds.iter().take(10).map(|s| format!("0x{s:x}")).collect();
+                eprintln!(
+                    "  KNOWN {} ({}): {} trial(s), seeds {}",
+                    bug.id,
+                    bug.summary,
+                    seeds.len(),
+                    shown.join(" ")
+                );
             }
         }
         for line in self.unknown.iter().take(5) {
@@ -272,16 +372,28 @@ impl Report {
     }
 }
 
-/// Pass unless a failure matched no known bug.
-fn gate(report: &Report, seed: u64) -> Result<(), String> {
-    if report.unknown.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
+/// Pass unless a failure matched no known bug, or a known bug happened more
+/// often than its cap allows.
+fn gate(report: &Report, seed: u64, rates: &BTreeMap<String, f64>) -> Result<(), String> {
+    if !report.unknown.is_empty() {
+        return Err(format!(
             "unknown convergence failures (seed 0x{seed:x}):\n{}",
             report.unknown.join("\n")
-        ))
+        ));
     }
+    for (id, seeds) in &report.known {
+        let rate = rates.get(*id).copied().unwrap_or(0.0);
+        let limit = cap(rate, report.trials);
+        if seeds.len() > limit {
+            return Err(format!(
+                "{id}: {} known failures in {} trials exceeds the cap {limit} \
+                 (baseline rate {rate}, seed 0x{seed:x})",
+                seeds.len(),
+                report.trials
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn run<M: Model>(model: &M, config: &Config) -> Report {
@@ -299,7 +411,7 @@ fn run<M: Model>(model: &M, config: &Config) -> Report {
         report.trials += 1;
         if let Some(failure) = trial_failure(model, &changes, config.replicas, resolved, &mut rng) {
             match classify(&failure) {
-                Some(bug) => *report.known.entry(bug.id).or_default() += 1,
+                Some(bug) => report.known.entry(bug.id).or_default().push(trial_seed),
                 None => report.unknown.push(format!(
                     "trial seed=0x{trial_seed:x}: {:?} ({})",
                     failure.kind, failure.detail
@@ -331,6 +443,7 @@ fn trial_failure<M: Model>(
                 return Some(Failure {
                     kind: FailureKind::Divergence,
                     after_prose_resolution,
+                    within_resolved_region: model.differs_only_in_resolved_region(expected, &bytes),
                     detail: format!(
                         "{:?} vs {:?}",
                         String::from_utf8_lossy(expected),
@@ -353,6 +466,11 @@ fn small_config() -> Config {
     }
 }
 
+/// Rates high enough that the injected faults stay under the cap.
+fn permissive_rates() -> BTreeMap<String, f64> {
+    KNOWN_BUGS.iter().map(|b| (b.id.to_string(), 1.0)).collect()
+}
+
 /// The suite's convergence gate (toy model until rn-zzo).
 #[test]
 fn replica_fuzz() {
@@ -360,7 +478,7 @@ fn replica_fuzz() {
     let report = run(&ToyModel::default(), &config);
     report.print(config.seed);
     assert!(report.trials > 0);
-    if let Err(e) = gate(&report, config.seed) {
+    if let Err(e) = gate(&report, config.seed, &baseline()) {
         panic!("{e}");
     }
 }
@@ -372,14 +490,15 @@ fn fuzz_known_failure_is_reported_not_failed() {
         FailureKind::MarkersAfterResolution,
         FailureKind::CycleConflict,
     ] {
-        let model = ToyModel {
-            fault: Some((kind.clone(), true)),
-        };
+        let model = ToyModel::with(kind.clone(), true, true);
         let report = run(&model, &small_config());
         report.print(0xfeed);
-        assert_eq!(gate(&report, 0xfeed), Ok(()), "{kind:?}");
-        let counted: usize = report.known.values().sum();
-        assert!(counted > 0, "{kind:?} was never detected");
+        assert_eq!(
+            gate(&report, 0xfeed, &permissive_rates()),
+            Ok(()),
+            "{kind:?}"
+        );
+        assert!(report.known_count() > 0, "{kind:?} was never detected");
     }
 }
 
@@ -391,16 +510,54 @@ fn fuzz_unknown_failure_fails() {
         FailureKind::MarkersAfterResolution,
         FailureKind::Error,
     ] {
-        let model = ToyModel {
-            fault: Some((kind.clone(), false)),
-        };
+        let model = ToyModel::with(kind.clone(), false, false);
         let report = run(&model, &small_config());
         assert!(report.known.is_empty(), "{kind:?}: {:?}", report.known);
         assert!(
-            gate(&report, 0xfeed).is_err(),
+            gate(&report, 0xfeed, &permissive_rates()).is_err(),
             "{kind:?} did not fail the gate"
         );
     }
+}
+
+#[test]
+fn fuzz_divergence_outside_the_resolved_region_is_unknown() {
+    // A prose resolution happened, but the bytes differ in a field: that is a
+    // field or comment regression, not rn-c3w/2.
+    let model = ToyModel::with(FailureKind::Divergence, true, false);
+    let report = run(&model, &small_config());
+    assert!(report.known.is_empty(), "{:?}", report.known);
+    assert!(gate(&report, 0xfeed, &permissive_rates()).is_err());
+}
+
+#[test]
+fn fuzz_known_failure_rate_over_cap_fails() {
+    let model = ToyModel::with(FailureKind::Divergence, true, true);
+    let report = run(&model, &small_config());
+    let hits = report.known_count();
+    assert!(hits > 1, "the fault should hit several trials: {hits}");
+    // A baseline rate of zero allows one known failure per run.
+    let zero: BTreeMap<String, f64> = KNOWN_BUGS.iter().map(|b| (b.id.to_string(), 0.0)).collect();
+    let err = gate(&report, 0xfeed, &zero).unwrap_err();
+    assert!(err.contains("exceeds the cap 1"), "{err}");
+    // Just under the observed rate fails too; at twice it, it passes.
+    let rate = hits as f64 / report.trials as f64;
+    let tight: BTreeMap<String, f64> = KNOWN_BUGS
+        .iter()
+        .map(|b| (b.id.to_string(), rate / 2.5))
+        .collect();
+    assert!(gate(&report, 0xfeed, &tight).is_err());
+    let loose: BTreeMap<String, f64> = KNOWN_BUGS
+        .iter()
+        .map(|b| (b.id.to_string(), rate))
+        .collect();
+    assert_eq!(gate(&report, 0xfeed, &loose), Ok(()));
+}
+
+#[test]
+fn fuzz_baseline_lists_every_known_bug() {
+    let rates = baseline();
+    assert_eq!(rates.len(), KNOWN_BUGS.len(), "{rates:?}");
 }
 
 #[test]
@@ -408,5 +565,7 @@ fn fuzz_trials_replay_from_their_seed() {
     let model = ToyModel::default();
     let a = model.changes(&mut Rng::new(42));
     let b = model.changes(&mut Rng::new(42));
-    assert_eq!(model.replay(&a).unwrap(), model.replay(&b).unwrap());
+    assert_eq!(a, b);
+    let c = model.changes(&mut Rng::new(43));
+    assert_ne!(a, c, "different seeds should give different trials");
 }
