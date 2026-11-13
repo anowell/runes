@@ -775,9 +775,11 @@ fn truth(s: &S) -> BTreeMap<String, (String, String, String)> {
     let mut out = BTreeMap::new();
     for (id, path) in s.files() {
         let text = fs::read_to_string(&path).unwrap_or_default();
+        // A file with conflict markers is a conflict however it parses (a
+        // folded draft can carry them, rn-ghj).
         let (status, title) = match runes_core::model::parse_doc_text(&text, &path) {
-            Ok(doc) => (doc.status, doc.title),
-            Err(_) => ("conflict".to_string(), String::new()),
+            Ok(doc) if !runes_core::cache::has_conflict_markers(&text) => (doc.status, doc.title),
+            _ => ("conflict".to_string(), String::new()),
         };
         out.insert(id, (status, title, text));
     }

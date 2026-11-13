@@ -527,10 +527,12 @@ fn json_write_commands_share_one_shape() {
         let v = s.json_ok(&args);
         assert_eq!(
             keys(&v),
-            with(SUMMARY, &["schema", "committed"]),
+            with(SUMMARY, &["schema", "committed", "merge"]),
             "{args:?}"
         );
         assert_eq!(v["committed"], true);
+        // Null when nothing was recorded meanwhile and no draft was kept.
+        assert!(v["merge"].is_null(), "{v}");
     }
     let v = s.json_ok(&["edit", &a, "--label", "y", "--no-commit"]);
     assert_eq!(v["committed"], false);

@@ -335,11 +335,12 @@ fn editor_script(s: &Store, name: &str, body: &str) -> PathBuf {
     path
 }
 
-/// Finding 2: an editor that reads its buffer when it opens and saves the
-/// whole buffer at the end (as vim does) must not revert a comment committed
-/// while it was open. The edit is refused and kept in its draft.
+/// Finding 2, then rn-ghj: an editor that reads its buffer when it opens and
+/// saves the whole buffer at the end (as vim does) must not revert a comment
+/// committed while it was open. The save merges (merge protocol v1): the
+/// editor's text in the description and the comment are both recorded.
 #[test]
-fn edit_e_keeps_a_comment_committed_while_the_editor_was_open() {
+fn edit_e_keeps_concurrent_comment() {
     let s = setup("edit-e-buffered");
     let id = s.new_rune("Buffered");
     let target = format!("test:{id}");
@@ -349,7 +350,7 @@ fn edit_e_keeps_a_comment_committed_while_the_editor_was_open() {
         &s,
         "buffered-editor.sh",
         &format!(
-            "buf=$(cat \"$1\")\ntouch '{}'\nn=0\nwhile [ ! -e '{}' ] && [ $n -lt 500 ]; do sleep 0.02; n=$((n+1)); done\nprintf '%s\\n\\nFROM THE EDITOR\\n' \"$buf\" > \"$1\"",
+            "buf=$(cat \"$1\")\ntouch '{}'\nn=0\nwhile [ ! -e '{}' ] && [ $n -lt 500 ]; do sleep 0.02; n=$((n+1)); done\nprintf '%s\\n' \"$buf\" | awk '{{print}} /^## Description$/ {{print \"\"; print \"FROM THE EDITOR\"}}' > \"$1\"",
             started.display(),
             go.display()
         ),
@@ -366,24 +367,12 @@ fn edit_e_keeps_a_comment_committed_while_the_editor_was_open() {
     s.ok(&["comment", &target, "-m", "CONCURRENT COMMENT"]);
     fs::write(&go, "").unwrap();
     let out = edit.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("merged"), "{}", stderr(&out));
     let text = fs::read_to_string(s.file(&id)).unwrap();
-    assert!(
-        text.contains("CONCURRENT COMMENT"),
-        "the edit reverted a committed comment: {text}"
-    );
-    // Not merged here (rn-ghj): refused, with the editor's text kept.
-    assert!(!out.status.success(), "{}", stderr(&out));
-    let err = stderr(&out);
-    let draft = err
-        .lines()
-        .find_map(|l| l.strip_prefix("Your edits are saved in: "))
-        .unwrap_or_else(|| panic!("no draft named: {err}"));
-    assert!(
-        fs::read_to_string(draft.trim())
-            .unwrap()
-            .contains("FROM THE EDITOR"),
-        "{err}"
-    );
+    assert!(text.contains("CONCURRENT COMMENT"), "reverted: {text}");
+    assert!(text.contains("FROM THE EDITOR"), "lost: {text}");
+    assert!(!text.contains(">>>>>>>"), "{text}");
     s.assert_clean();
 }
 
@@ -428,10 +417,15 @@ fn a_concurrent_comment_keeps_the_open_editors_draft() {
     );
     fs::write(&go, "").unwrap();
     let out = edit.wait_with_output().unwrap();
-    // The rune changed under the editor, so the edit is refused, not lost.
+    // The rune changed under the editor: the save merges (rn-ghj).
     let err = stderr(&out);
-    assert!(!err.contains("missing frontmatter"), "{err}");
-    assert!(err.contains("Your edits are saved in:"), "{err}");
+    assert!(out.status.success(), "{err}");
+    let text = fs::read_to_string(s.file(&id)).unwrap();
+    assert!(
+        text.contains("FROM THE EDITOR") && text.contains("here"),
+        "{text}"
+    );
+    s.assert_clean();
 }
 
 /// Finding 10: the store log shows a multi-rune commit as one entry with
