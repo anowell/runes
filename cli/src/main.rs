@@ -834,6 +834,20 @@ fn resolve_store_with_context(
     cwd: &Path,
     store_hint: Option<&str>,
 ) -> Result<Store> {
+    let store = pick_store(stores, user_config, cwd, store_hint)?;
+    // A jj store is listed but not opened; converting it is rn-uf6.
+    if store.path.join(".jj").is_dir() && !engine::is_store(&store.path) {
+        return Err(Error::new(engine::jj_store_message(&store.path)));
+    }
+    Ok(store)
+}
+
+fn pick_store(
+    stores: &[Store],
+    user_config: &UserConfig,
+    cwd: &Path,
+    store_hint: Option<&str>,
+) -> Result<Store> {
     if let Some(name) = store_hint {
         return get_store(stores, name);
     }
@@ -3593,6 +3607,13 @@ fn run_edit(args: EditArgs) -> Result<()> {
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
     let (store, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)?;
+    // Flag and file edits read, rewrite and record under the write lock; an
+    // editor session must not hold it.
+    let _lock = if edit {
+        None
+    } else {
+        Some(engine_for(&store)?.lock_write()?)
+    };
     let mut doc = parse_doc(&path)?;
     let original_doc = doc.clone();
     let original_title = doc.title.clone();
@@ -3773,7 +3794,7 @@ fn run_comment(args: CommentArgs) -> Result<()> {
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
     let (store, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)?;
-    let mut doc = parse_doc(&path)?;
+    let doc = parse_doc(&path)?;
 
     // Get comment text from -m, -f, or editor
     let comment_text = if let Some(msg) = message {
@@ -3801,6 +3822,11 @@ fn run_comment(args: CommentArgs) -> Result<()> {
     };
 
     let comment_text = comment_text.trim_end().to_string();
+
+    // Read, rewrite and record the rune under the write lock (never across
+    // the editor above), so a concurrent writer's comment is not lost.
+    let _lock = engine_for(&store)?.lock_write()?;
+    let mut doc = parse_doc(&path)?;
 
     // Find or create the Comments section in the body
     let body = &doc.body;

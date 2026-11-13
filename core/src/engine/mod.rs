@@ -31,6 +31,7 @@ use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 pub mod diff;
 pub use diff::{DiffHunk, DiffLine, FileDiff};
@@ -188,10 +189,12 @@ pub struct InferredMove {
     pub to: PathBuf,
 }
 
-/// Proof that the caller holds the store's write lock. Dropping it releases
-/// the lock.
+/// Proof that the caller holds the store's write lock. Dropping the last
+/// guard releases the lock. Taking it again on the same engine while a guard
+/// lives is free, so a command can hold it around a read-modify-write and
+/// still call helpers that lock.
 pub struct WriteLock {
-    _file: fs::File,
+    _file: Arc<fs::File>,
 }
 
 /// A store's engine: pristine, change files and the `main` channel.
@@ -199,6 +202,7 @@ pub struct Engine {
     root: PathBuf,
     pristine: Pristine,
     changes: ChangeFiles,
+    held: Mutex<Weak<fs::File>>,
 }
 
 fn dot_dir(root: &Path) -> PathBuf {
@@ -408,6 +412,7 @@ impl Engine {
             root: root.to_path_buf(),
             pristine,
             changes,
+            held: Mutex::new(Weak::new()),
         })
     }
 
@@ -432,6 +437,7 @@ impl Engine {
             root: root.to_path_buf(),
             pristine,
             changes: ChangeFiles::from_root(root, 256),
+            held: Mutex::new(Weak::new()),
         })
     }
 
@@ -441,6 +447,10 @@ impl Engine {
 
     /// Take the store's write lock, waiting for another writer to finish.
     pub fn lock_write(&self) -> Result<WriteLock> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(file) = held.upgrade() {
+            return Ok(WriteLock { _file: file });
+        }
         let path = dot_dir(&self.root).join(LOCK_FILE);
         let file = fs::OpenOptions::new()
             .create(true)
@@ -460,6 +470,8 @@ impl Engine {
                 )));
             }
         }
+        let file = Arc::new(file);
+        *held = Arc::downgrade(&file);
         Ok(WriteLock { _file: file })
     }
 
