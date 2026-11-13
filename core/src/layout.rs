@@ -109,7 +109,9 @@ impl Bucket {
 
 /// Today's date in UTC.
 pub fn today_utc() -> Date {
-    jiff::Timestamp::now()
+    crate::engine::test_env_now()
+        .and_then(|s| jiff::Timestamp::from_second(s).ok())
+        .unwrap_or_else(jiff::Timestamp::now)
         .to_zoned(jiff::tz::TimeZone::UTC)
         .date()
 }

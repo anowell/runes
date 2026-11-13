@@ -35,6 +35,10 @@ pub enum FailureKind {
     IndexDiffersFromRebuild,
     /// A command failed that must succeed (CLI sync fuzz).
     CommandFailed,
+    /// A recorded change inserts a conflict-marker line as text, or a
+    /// draft fold's temporary change (`unrecorded draft`) is on a channel
+    /// (CLI sync fuzz; never a known bug).
+    MarkersRecorded,
 }
 
 /// An rn-c3w symptom seen on a file.

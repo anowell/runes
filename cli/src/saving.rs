@@ -12,16 +12,23 @@ use runes_core::identity::MAILMAP_FILE;
 use runes_core::merge::{self, Area, Base, Conflict, Edit, Saved};
 use runes_core::Result;
 use serde_json::{json, Value};
+use runes_core::merge::same_rendering;
 use std::path::{Path, PathBuf};
 
 /// The recorded state of the rune at `path` (absolute), and its file's
-/// text on disk; `None` for a file never recorded.
+/// text on disk; `None` for a file never recorded. A file that differs
+/// from the recorded text only in its conflict markers' labels (another
+/// rendering of the same conflict) is the recorded text: no draft
+/// (`merge::same_rendering`).
 pub fn start(store: &Store, path: &Path) -> Result<Option<(Base, String)>> {
     let rel = path.strip_prefix(&store.path).unwrap_or(path);
     let Some(base) = Base::of(&*engine_for(store)?, rel)? else {
         return Ok(None);
     };
-    let disk = std::fs::read_to_string(path)?;
+    let mut disk = std::fs::read_to_string(path)?;
+    if disk != base.text && same_rendering(disk.as_bytes(), base.text.as_bytes()) {
+        disk = base.text.clone();
+    }
     Ok(Some((base, disk)))
 }
 
@@ -35,7 +42,10 @@ pub fn draft(store: &Store, path: &Path) -> Result<Option<(Base, String)>> {
     let Some(recorded) = engine.recorded_bytes(rel)? else {
         return Ok(None);
     };
-    if std::fs::read(path).ok().as_deref() == Some(&recorded[..]) {
+    if std::fs::read(path)
+        .ok()
+        .is_some_and(|disk| same_rendering(&disk, &recorded))
+    {
         return Ok(None);
     }
     Ok(start(store, path)?.filter(|(base, disk)| *disk != base.text))

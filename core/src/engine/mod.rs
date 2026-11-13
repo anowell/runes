@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 mod batch_store;
@@ -353,9 +353,39 @@ fn internal(path: &Path) -> Result<String> {
     Ok(raw)
 }
 
-/// `n` bytes from the operating system's random source.
+/// `n` bytes from the operating system's random source. Under the test
+/// harness (`RUNES_TEST_GUARD` set), `RUNES_TEST_RANDOM=<u64>` replaces it
+/// with a stream that is a function of that seed and the call's place in
+/// the process, so a scripted run of commands replays exactly (ids, store
+/// ids, keys; `cli/tests/sync_merge.rs`).
 pub fn os_random(buf: &mut [u8]) -> Result<()> {
+    if let Some(seed) = test_env_u64("RUNES_TEST_RANDOM") {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let mut x = seed ^ CALLS.fetch_add(1, Ordering::Relaxed).wrapping_mul(0xa076_1d64_78bd_642f);
+        for b in buf.iter_mut() {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            *b = (z ^ (z >> 31)) as u8;
+        }
+        return Ok(());
+    }
     getrandom::fill(buf).map_err(|e| Error::new(format!("OS randomness: {e}")))
+}
+
+/// A `u64` test hook from the environment, only under the test harness
+/// (`RUNES_TEST_GUARD`).
+fn test_env_u64(name: &str) -> Option<u64> {
+    std::env::var_os("RUNES_TEST_GUARD")?;
+    std::env::var(name).ok()?.parse().ok()
+}
+
+/// Under the test harness, `RUNES_TEST_NOW=<seconds since the epoch>` is
+/// the clock: the timestamp of every change this process records and the
+/// date of a new rune's bucket.
+pub fn test_env_now() -> Option<i64> {
+    test_env_u64("RUNES_TEST_NOW").map(|s| s as i64)
 }
 
 /// Seconds since the epoch of `year`-01-01T00:00:00Z.
@@ -385,9 +415,7 @@ impl StoreId {
     pub fn generate() -> Result<Self> {
         let mut bytes = [0u8; 32];
         os_random(&mut bytes)?;
-        let year = jiff::Timestamp::now()
-            .to_zoned(jiff::tz::TimeZone::UTC)
-            .year();
+        let year = crate::layout::today_utc().year();
         Ok(Self::new(bytes, year))
     }
 }
@@ -967,7 +995,7 @@ impl Engine {
         let recorded = self.recorded_bytes(path)?;
         Ok(match (disk, recorded) {
             (None, None) => false,
-            (Some(disk), Some(rec)) => disk != rec,
+            (Some(disk), Some(rec)) => !crate::merge::same_rendering(&disk, &rec),
             _ => true,
         })
     }
@@ -1060,6 +1088,28 @@ impl Engine {
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default();
                 deleted_parents.insert(parent);
+            }
+        }
+        // Marker lines carrying another rendering's labels would be recorded
+        // as text: give them the channel's (`merge::relabel_markers`).
+        for name in &present {
+            let full = self.root.join(name);
+            if !full.is_file() {
+                continue;
+            }
+            let disk = fs::read(&full)?;
+            let now = self.rendering_in(txn, channel, name)?;
+            // Markers the channel does not draw here (a fold's conflict,
+            // left in a draft) would become lines of the rune: refused
+            // until a person resolves them (`docs/merge-protocol.md`,
+            // "Markers are never recorded").
+            if crate::merge::foreign_markers(&disk, now.as_deref()) {
+                return Err(Error::new(format!(
+                    "{name} holds conflict markers that are not a conflict recorded in the store (a merge left them in your unrecorded edits). Edit the file so it says what every side meant, remove the lines starting with >>>>>>>, ======= or <<<<<<<, then record it again."
+                )));
+            }
+            if let Some(fixed) = now.and_then(|now| crate::merge::relabel_markers(&disk, &now)) {
+                fs::write(&full, fixed)?;
             }
         }
         let mut builder = pc::RecordBuilder::new();
@@ -1355,7 +1405,12 @@ impl Engine {
                 },
                 None => None,
             };
-            if recorded.as_deref() != fs::read(self.root.join(&rel)).ok().as_deref() {
+            let disk = fs::read(self.root.join(&rel)).ok();
+            let same = match (&recorded, &disk) {
+                (Some(r), Some(d)) => crate::merge::same_rendering(r, d),
+                (r, d) => r == d,
+            };
+            if !same {
                 out.insert(rel);
             }
         }
@@ -2037,6 +2092,19 @@ impl Engine {
         Ok(self
             .capture(txn, channel, vertex)?
             .map(|cap| String::from_utf8_lossy(&cap.text).into_owned()))
+    }
+
+    /// The text the channel draws for the tracked file `name`, if alive.
+    fn rendering_in<T: TxnTExt + TreeTxnT>(
+        &self,
+        txn: &ArcTxn<T>,
+        channel: &ChannelRef<T>,
+        name: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(pos) = Self::file_vertex(txn, name)? else {
+            return Ok(None);
+        };
+        Ok(self.capture(txn, channel, pos)?.map(|c| c.text))
     }
 
     fn capture<T: TxnTExt>(

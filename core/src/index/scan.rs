@@ -48,8 +48,25 @@ pub fn stat(path: &Path) -> Option<Stat> {
     })
 }
 
+/// The content hash the index compares a file with its recorded text by.
+/// Conflict-marker lines count by their marker alone: their labels name
+/// whichever changes a rendering walked to, and are not content
+/// (`merge::same_rendering`).
 pub fn hash(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex()[..32].to_string()
+    let marker = |l: &[u8]| {
+        l.len() > 7 && (l.starts_with(b">>>>>>>") || l.starts_with(b"=======") || l.starts_with(b"<<<<<<<"))
+    };
+    if !bytes.split(|c| *c == b'\n').any(marker) {
+        return blake3::hash(bytes).to_hex()[..32].to_string();
+    }
+    let mut h = blake3::Hasher::new();
+    for (i, l) in bytes.split(|c| *c == b'\n').enumerate() {
+        if i > 0 {
+            h.update(b"\n");
+        }
+        h.update(if marker(l) { &l[..7] } else { l });
+    }
+    h.finalize().to_hex()[..32].to_string()
 }
 
 /// A file as read for the index.

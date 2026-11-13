@@ -43,7 +43,143 @@ use std::path::{Path, PathBuf};
 
 pub(crate) use incoming::{abandon_apply, begin_apply, refuse_if_amended};
 pub use incoming::{after_apply, apply_incoming, repair, Incoming};
-pub use save::{save, Base, Edit, Saved};
+pub use save::{save, Base, Edit, Saved, DRAFT_AUTHOR};
+
+/// Whether two renderings of a file are the same text: equal, or equal but
+/// for the labels of conflict-marker lines. Pijul labels a conflict's
+/// markers by the changes it walks to, and two renderings of one recorded
+/// state (on the channel, on a fork with changes undone, after another
+/// apply order of the same changes) can name different changes. A label is
+/// not content, so a working copy that differs from the recorded text only
+/// there is not a draft (`docs/merge-protocol.md`, "Drafts").
+pub fn same_rendering(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut x = a.split(|c| *c == b'\n');
+    let mut y = b.split(|c| *c == b'\n');
+    loop {
+        match (x.next(), y.next()) {
+            (None, None) => return true,
+            (Some(l), Some(m)) if l == m || (is_marker(l) && is_marker(m) && l[..7] == m[..7]) => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Whether two texts that both hold conflict markers hold the same lines:
+/// the same lines outside markers and the same number of each marker kind,
+/// in any order. Two drawings of one conflicted state (sides in another
+/// order) are; a person's edit that adds, removes or changes a line is
+/// not. Used only for the state before an incoming batch, which Runes
+/// draws on a fork with the batch undone (`docs/merge-protocol.md`,
+/// "Drafts"). A person's edit that only reorders lines inside an
+/// unresolved conflict is taken for that state and not kept (Decided).
+pub fn same_conflicted_lines(a: &[u8], b: &[u8]) -> bool {
+    let lines = |t: &[u8]| {
+        let mut v: Vec<Vec<u8>> = t
+            .split(|c| *c == b'\n')
+            .map(|l| if is_marker(l) { l[..7].to_vec() } else { l.to_vec() })
+            .collect();
+        v.sort();
+        v
+    };
+    !marker_blocks(a).is_empty() && !marker_blocks(b).is_empty() && lines(a) == lines(b)
+}
+
+fn is_marker(l: &[u8]) -> bool {
+    l.len() >= 7 && (l[..7] == *b">>>>>>>" || l[..7] == *b"=======" || l[..7] == *b"<<<<<<<")
+}
+
+/// The conflict blocks of `text`: for each outermost `>>>>>>>` ...
+/// `<<<<<<<` block, its marker lines (line index, line). A marker-like line
+/// outside a block (a Markdown `=======` underline) is text.
+fn marker_blocks(text: &[u8]) -> Vec<Vec<(usize, &[u8])>> {
+    let mut blocks = Vec::new();
+    let mut open: Vec<(usize, &[u8])> = Vec::new();
+    let mut depth = 0usize;
+    for (i, l) in text.split(|c| *c == b'\n').enumerate() {
+        if !is_marker(l) {
+            continue;
+        }
+        match &l[..7] {
+            b">>>>>>>" => {
+                depth += 1;
+                open.push((i, l));
+            }
+            b"<<<<<<<" if depth > 0 => {
+                depth -= 1;
+                open.push((i, l));
+                if depth == 0 {
+                    blocks.push(std::mem::take(&mut open));
+                }
+            }
+            b"=======" if depth > 0 => open.push((i, l)),
+            _ => {}
+        }
+    }
+    blocks
+}
+
+/// Each conflict block of `text` paired with the block of `rendering` it
+/// is, in order, by the shape of its markers; `None` when one has no match
+/// (markers the channel does not draw there now).
+#[allow(clippy::type_complexity)]
+fn match_blocks<'a>(
+    text: &'a [u8],
+    rendering: &'a [u8],
+) -> Option<Vec<(Vec<(usize, &'a [u8])>, Vec<(usize, &'a [u8])>)>> {
+    let shape = |b: &[(usize, &[u8])]| b.iter().map(|(_, l)| l[..7].to_vec()).collect::<Vec<_>>();
+    let mut theirs = marker_blocks(rendering).into_iter();
+    let mut out = Vec::new();
+    for mine in marker_blocks(text) {
+        let want = shape(&mine);
+        let found = theirs.by_ref().find(|b| shape(b) == want)?;
+        out.push((mine, found));
+    }
+    Some(out)
+}
+
+/// Whether `text` holds a conflict block that the channel does not draw in
+/// the file now (`rendering`, or none for a file not recorded): recorded,
+/// its marker lines would be lines of the rune. A partly resolved file
+/// (some blocks removed, the rest as drawn) has none.
+pub fn foreign_markers(text: &[u8], rendering: Option<&[u8]>) -> bool {
+    !marker_blocks(text).is_empty() && match_blocks(text, rendering.unwrap_or_default()).is_none()
+}
+
+/// `text` with its conflict-marker lines' labels taken from `rendering`
+/// (the file as the channel draws it now), block by block; `None` when a
+/// block has no match or nothing changes.
+///
+/// Pijul's record reads a marker line of the working copy as a marker only
+/// when it is the line Pijul draws there now; one carrying another
+/// rendering's label is recorded as text. A file a command rewrites keeps
+/// the labels it was read with, so before recording a text that holds
+/// markers Runes gives them the channel's labels: a marker is never
+/// recorded as a line of the rune (`cli/tests/divergence.rs`).
+pub fn relabel_markers(text: &[u8], rendering: &[u8]) -> Option<Vec<u8>> {
+    let pairs = match_blocks(text, rendering)?;
+    let mut new: BTreeMap<usize, &[u8]> = BTreeMap::new();
+    for (mine, theirs) in &pairs {
+        for ((i, l), (_, r)) in mine.iter().zip(theirs) {
+            if l != r {
+                new.insert(*i, r);
+            }
+        }
+    }
+    if new.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for (i, l) in text.split(|c| *c == b'\n').enumerate() {
+        if i > 0 {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(new.get(&i).copied().unwrap_or(l));
+    }
+    Some(out)
+}
 
 /// The merge protocol this build implements. A rule change is a version
 /// bump; a replica never overrides a resolution made by a newer version.

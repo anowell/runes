@@ -29,6 +29,21 @@ use runes_core::merge::testing;
 use serde_json::Value;
 use support::TestEnv;
 
+thread_local! {
+    /// A trial's pinned clock and randomness: (seed, commands run so far).
+    static PINNED: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The pinned clock's start (2026-11-06): every command run on this thread
+/// after [`pin_clock`] takes the next second, and its randomness (rune ids,
+/// store ids, keys) is a function of the seed and its place, so a trial
+/// replays exactly from its seed.
+const PINNED_EPOCH: u64 = 1_794_000_000;
+
+fn pin_clock(seed: Option<u64>) {
+    PINNED.with(|p| p.set(seed.map(|s| (s, 0))));
+}
+
 struct Machine {
     name: String,
     env: TestEnv,
@@ -49,12 +64,25 @@ impl Machine {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.env
-            .runes()
-            .env("RUNES_USER", &self.user)
-            .args(args)
-            .output()
-            .unwrap()
+        self.runes().args(args).output().unwrap()
+    }
+
+    /// The runes command as this machine's person, on the trial's clock
+    /// when one is pinned ([`pin_clock`]).
+    fn runes(&self) -> std::process::Command {
+        let mut cmd = self.env.runes();
+        cmd.env("RUNES_USER", &self.user);
+        PINNED.with(|p| {
+            if let Some((seed, n)) = p.get() {
+                p.set(Some((seed, n + 1)));
+                cmd.env("RUNES_TEST_NOW", (PINNED_EPOCH + n).to_string())
+                    .env(
+                        "RUNES_TEST_RANDOM",
+                        (seed.wrapping_mul(0x1_0000_01b3) ^ n).to_string(),
+                    );
+            }
+        });
+        cmd
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -839,9 +867,7 @@ fn edit_with_sync_meanwhile(m: &Machine, sid: &str, line: &str, n: usize) -> Out
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let child = m
-        .env
         .runes()
-        .env("RUNES_USER", &m.user)
         .env("EDITOR", &script)
         .args(["edit", sid, "-e", "-m", "editor"])
         .stdout(std::process::Stdio::piped())
@@ -906,6 +932,32 @@ fn check_drafts(ms: &[Machine], drafts: &[Draft]) -> Result<(), Failure> {
     Ok(())
 }
 
+/// No change on any channel is a draft fold's temporary change, and none
+/// inserts a conflict-marker line as text (`merge::relabel_markers`). The
+/// person in this fuzz never writes a marker line, so any is Runes'.
+fn check_recorded_changes<'a>(ms: impl Iterator<Item = &'a Machine>) -> Result<(), Failure> {
+    for m in ms {
+        let engine = Engine::open(&m.store()).unwrap();
+        for h in testing::log(&engine).unwrap() {
+            let text = testing::change_text(&engine, h).unwrap();
+            let bad = text.lines().find(|l| {
+                l.contains(runes_core::merge::DRAFT_AUTHOR)
+                    || ["+ >>>>>>>", "+ =======", "+ <<<<<<<"]
+                        .iter()
+                        .any(|p| l.starts_with(p))
+            });
+            if let Some(line) = bad {
+                return Err(full_failure(
+                    FailureKind::MarkersRecorded,
+                    BTreeSet::new(),
+                    format!("{}: change {h:?} has {line:?}:\n{text}", m.name),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_index(ms: &[Machine]) -> Result<(), Failure> {
     for m in ms {
         let caught_up = m.views();
@@ -926,6 +978,17 @@ fn check_index(ms: &[Machine]) -> Result<(), Failure> {
 }
 
 fn sync_trial_full(seed: u64, rounds: usize, log: &mut Vec<String>) -> Result<(), Failure> {
+    pin_clock(Some(seed));
+    let res = sync_trial_full_pinned(seed, rounds, log);
+    pin_clock(None);
+    res
+}
+
+fn sync_trial_full_pinned(
+    seed: u64,
+    rounds: usize,
+    log: &mut Vec<String>,
+) -> Result<(), Failure> {
     let mut rng = Rng(seed);
     let (hub, ms, first) = network(&format!("smf-{seed:x}"), 3);
     // A second project to move runes to.
@@ -939,12 +1002,16 @@ fn sync_trial_full(seed: u64, rounds: usize, log: &mut Vec<String>) -> Result<()
     for round in 0..rounds {
         let r = rng.below(ms.len());
         let m = &ms[r];
-        let mine: Vec<String> = m.json(&["list", "--store", "s", "--all"])["items"]
+        // By id: the default order is by file time, which a replay does
+        // not repeat.
+        let mut mine: Vec<String> = m.json(&["list", "--store", "s", "--all", "--sort", "id"])
+            ["items"]
             .as_array()
             .unwrap()
             .iter()
             .map(|i| i["id"].as_str().unwrap().to_string())
             .collect();
+        mine.sort();
         if mine.is_empty() {
             continue;
         }
@@ -1026,8 +1093,20 @@ fn sync_trial_full(seed: u64, rounds: usize, log: &mut Vec<String>) -> Result<()
             }
             9 if !drafted && !has_conflict => {
                 let line = format!("Editor line {tag}.");
+                // Decision 163: a session that began on a draft (here, a
+                // draft this replica keeps under the rune's id before a
+                // move) is refused when the sync changes the file, and kept
+                // in its draft file. Only that refusal is expected.
+                let on_draft = m.json(&["show", &sid])["modified"] == true;
                 let out = edit_with_sync_meanwhile(m, &sid, &line, round);
-                if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !out.status.success()
+                    && on_draft
+                    && stderr.contains("changed while the editor was open")
+                    && stderr.contains("Your edits are saved in")
+                {
+                    log.push("  [editor refused: began on a draft]".into());
+                } else if !out.status.success() {
                     return Err(full_failure(
                         FailureKind::CommandFailed,
                         BTreeSet::from([id.clone()]),
@@ -1038,7 +1117,7 @@ fn sync_trial_full(seed: u64, rounds: usize, log: &mut Vec<String>) -> Result<()
                         ),
                     ));
                 }
-                let notes = String::from_utf8_lossy(&out.stderr).to_string();
+                let notes = stderr.to_string();
                 log.push(format!(
                     "  [editor{}]",
                     if notes.contains("merged") {
@@ -1098,14 +1177,48 @@ fn sync_trial_full(seed: u64, rounds: usize, log: &mut Vec<String>) -> Result<()
         }
         check_drafts(&ms, &drafts)?;
     }
-    // Record the drafts, sync, a person resolves what conflicts, sync.
+    // Record the drafts, sync, a person resolves what conflicts, sync. A
+    // draft a fold left markers in is resolved first: `commit` refuses
+    // markers that are not a recorded conflict.
     for (r, id, _) in &drafts {
+        let text = text_following_moves(&ms[*r], id);
+        if has_markers(&text) {
+            let short = id.rsplit('-').next().unwrap_or(id);
+            let path = ms[*r].files().into_keys().find(|k| {
+                Path::new(k)
+                    .file_name()
+                    .is_some_and(|f| f.to_string_lossy().starts_with(&format!("{short}--")))
+            });
+            if let Some(path) = path {
+                fs::write(ms[*r].store().join(&path), unmark(&text)).unwrap();
+                // The markers can be the store's own conflict too: this is
+                // a person's prose resolution (of the rune where it is now).
+                prose_resolved.insert(layout::path_id(Path::new(&path)).unwrap_or(id.clone()));
+            }
+        }
         let out = ms[*r].run(&["commit", &format!("s:{id}"), "-m", "draft"]);
         if !out.status.success() {
             return Err(full_failure(
                 FailureKind::CommandFailed,
                 BTreeSet::from([id.clone()]),
                 String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+        // A commit leaves the file recorded: the working copy is what the
+        // store draws (else the next pull takes it for a draft).
+        let v = ms[*r].json(&["show", &format!("s:{id}")]);
+        if v["modified"] != false {
+            let rel = v["relPath"].as_str().unwrap_or_default().to_string();
+            let engine = Engine::open(&ms[*r].store()).unwrap();
+            let recorded = engine.recorded_text(Path::new(&rel)).ok().flatten();
+            return Err(full_failure(
+                FailureKind::CommandFailed,
+                BTreeSet::from([id.clone()]),
+                format!(
+                    "r{r}: {id} still modified after commit\n--- disk\n{}\n--- recorded\n{}",
+                    fs::read_to_string(ms[*r].store().join(&rel)).unwrap_or_default(),
+                    recorded.unwrap_or_default()
+                ),
             ));
         }
     }
@@ -1142,6 +1255,7 @@ fn sync_trial_full(seed: u64, rounds: usize, log: &mut Vec<String>) -> Result<()
             break;
         }
     }
+    check_recorded_changes(std::iter::once(&hub).chain(&ms))?;
     let hub_files = hub.files();
     let mut differ = BTreeSet::new();
     for m in &ms {

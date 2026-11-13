@@ -214,14 +214,7 @@ pub fn save(engine: &Engine, lock: &WriteLock, edit: &Edit) -> Result<Saved> {
     }
     // The fork-only changes (the draft's, and resolutions built with it)
     // are not on the channel: their files go.
-    {
-        let (txn, channel) = engine.raw_txn()?;
-        for h in &temporary_all {
-            if e!("has", txn.read().has_change(&channel, h))?.is_none() {
-                let _ = std::fs::remove_file(engine.raw_changes().filename(h));
-            }
-        }
-    }
+    drop_temporary(engine, &temporary_all)?;
     let mut conflicts = report.conflicts;
     conflicts.extend(preview.fold_conflicts);
     Ok(Saved {
@@ -233,6 +226,26 @@ pub fn save(engine: &Engine, lock: &WriteLock, edit: &Edit) -> Result<Saved> {
         resolutions: report.resolutions,
         conflicts,
     })
+}
+
+/// Remove the files of fork-only changes (a draft's temporary change, and
+/// resolutions built on the fork with it). Invariant: none of them is on
+/// the channel when a command returns. One that is would be a person's
+/// unrecorded draft recorded under `unrecorded draft`, which no other
+/// replica has: it is an error, never kept quietly (its file stays, for
+/// the investigation).
+pub(super) fn drop_temporary(engine: &Engine, temporary: &[Hash]) -> Result<()> {
+    let (txn, channel) = engine.raw_txn()?;
+    for h in temporary {
+        if e!("has", txn.read().has_change(&channel, h))?.is_some() {
+            return Err(Error::new(format!(
+                "internal error: the temporary change {} of a draft fold is on the channel",
+                pc::Base32::to_base32(h)
+            )));
+        }
+        let _ = std::fs::remove_file(engine.raw_changes().filename(h));
+    }
+    Ok(())
 }
 
 /// Author name of a draft's temporary change. A draft is a person's edit,

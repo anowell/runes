@@ -1949,6 +1949,9 @@ fn mailmap_to_record(store: &Store, engine: &Engine, lock: &engine::WriteLock) -
 }
 
 fn now_epoch_secs() -> i64 {
+    if let Some(secs) = engine::test_env_now() {
+        return secs;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

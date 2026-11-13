@@ -213,7 +213,7 @@ pub fn repair(engine: &Engine, lock: &WriteLock) -> Result<Option<Incoming>> {
     if let Ok(text) = std::fs::read(&plan_path) {
         if let Some(plan) = Plan::parse(&text) {
             let out = execute(engine, &plan)?;
-            finish(engine, &plan);
+            finish(engine, &plan)?;
             return Ok(Some(out));
         }
         // A plan cut short while being written: nothing was carried out.
@@ -451,7 +451,15 @@ fn graph_path(
             alive_names += 1;
         }
     }
-    Ok(Some((found.path.join("/"), alive_names > 1)))
+    // Two alive names that say the same path (one rune moved to the same
+    // project on two replicas) are one name: nothing to choose between.
+    let conflict = alive_names > 1
+        && e!(
+            "find path",
+            pc::fs::find_path(engine.raw_changes(), &*t, &*ch, false, v)
+        )?
+        .is_none_or(|oldest| oldest.path != found.path);
+    Ok(Some((found.path.join("/"), conflict)))
 }
 
 /// The hashes at log positions `from..`, in log order.
@@ -609,7 +617,7 @@ fn output_from(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Incoming>
     crate::write_atomic(&engine.raw_dot_dir().join(PLAN), plan.render())?;
     raw::raw_crash_point("incoming-after-plan");
     let mut out = execute(engine, &plan)?;
-    finish(engine, &plan);
+    finish(engine, &plan)?;
     let mut kept = plan.out;
     kept.written = std::mem::take(&mut out.written);
     kept.removed = std::mem::take(&mut out.removed);
@@ -619,23 +627,15 @@ fn output_from(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Incoming>
 
 /// After a plan is carried out: its temporary change files go, then the
 /// marker, then the plan.
-fn finish(engine: &Engine, plan: &Plan) {
-    let (txn, channel) = match engine.raw_txn() {
-        Ok(x) => x,
-        Err(_) => return,
-    };
-    for h in &plan.temporary {
-        if matches!(txn.read().has_change(&channel, h), Ok(None)) {
-            let _ = std::fs::remove_file(engine.raw_changes().filename(h));
-        }
-    }
-    drop((txn, channel));
+fn finish(engine: &Engine, plan: &Plan) -> Result<()> {
+    super::save::drop_temporary(engine, &plan.temporary)?;
     // The marker first: a plan without a marker is never carried out, while
     // a marker without its plan would plan again and fold a folded draft a
     // second time (review M1).
     remove_marker(engine);
     raw::raw_crash_point("incoming-between-finish");
     let _ = std::fs::remove_file(engine.raw_dot_dir().join(PLAN));
+    Ok(())
 }
 
 fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
@@ -701,8 +701,11 @@ fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
         };
         let bytes = std::fs::read(engine.root().join(at)).ok();
         let known = bytes.as_deref().is_some_and(|b| {
-            mid.get(&t.v).is_some_and(|m| m.as_bytes() == b)
-                || new_text.get(&t.v).is_some_and(|n| n.as_bytes() == b)
+            mid.get(&t.v)
+                .is_some_and(|m| super::same_rendering(m.as_bytes(), b))
+                || new_text
+                    .get(&t.v)
+                    .is_some_and(|n| super::same_rendering(n.as_bytes(), b))
         });
         if !known && bytes.is_some() {
             need_old = true;
@@ -743,10 +746,23 @@ fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
     for t in targets.iter().filter(|t| !t.dir) {
         let bytes = disk.remove(&t.v).flatten();
         let before = old_text.get(&t.v);
+        // A file that holds a recorded rendering, its conflict-marker
+        // labels aside, is not a draft.
+        // `before` is drawn on a fork with the batch undone, and Pijul can
+        // draw a conflict there with its sides in another order than it
+        // did before the batch: a file holding the same conflicted lines
+        // is that state too (`same_conflicted_lines`).
         let is_known = |b: &[u8]| {
-            before.is_some_and(|o| o.as_bytes() == b)
-                || mid.get(&t.v).is_some_and(|m| m.as_bytes() == b)
-                || new_text.get(&t.v).is_some_and(|n| n.as_bytes() == b)
+            before.is_some_and(|o| {
+                super::same_rendering(o.as_bytes(), b)
+                    || super::same_conflicted_lines(o.as_bytes(), b)
+            })
+                || mid
+                    .get(&t.v)
+                    .is_some_and(|m| super::same_rendering(m.as_bytes(), b))
+                || new_text
+                    .get(&t.v)
+                    .is_some_and(|n| super::same_rendering(n.as_bytes(), b))
         };
         let draft = bytes.as_deref().filter(|b| !is_known(b));
         // A name conflict (two alive names) is not settled here: the file

@@ -61,7 +61,9 @@ pub struct TestEnv {
 
 impl Drop for TestEnv {
     fn drop(&mut self) {
-        if self.owned && !std::thread::panicking() {
+        // `RUNES_TEST_KEEP=1` keeps every home, to inspect a failure.
+        if self.owned && !std::thread::panicking() && std::env::var_os("RUNES_TEST_KEEP").is_none()
+        {
             let _ = fs::remove_dir_all(&self.home);
         }
     }

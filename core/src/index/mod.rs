@@ -30,7 +30,7 @@
 //!   (busy timeout 5 s), and re-read the checkpoint inside the transaction,
 //!   so concurrent readers ingest each change once.
 
-mod scan;
+pub(crate) mod scan;
 
 pub use scan::{conflict_label, has_conflict_markers};
 
@@ -54,8 +54,10 @@ use std::time::Duration;
 /// author entry (key, agent role, session; rn-zoy), and `archived = 2` marks
 /// a deleted rune's tombstone (rn-zzo). v9: v8 with no row left with its
 /// recorded content unknown (`'?'`; rn-xzr); a rebuild drops the rows that
-/// were.
-pub const SCHEMA_VERSION: i64 = 9;
+/// were. v10: content hashes count a conflict-marker line by its marker
+/// alone, not its label (`scan::hash`), so a rebuild rehashes conflicted
+/// files.
+pub const SCHEMA_VERSION: i64 = 10;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 

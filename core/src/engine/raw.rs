@@ -70,7 +70,7 @@ pub fn set_test_clock(secs: Option<i64>) {
 
 /// The timestamp a record takes.
 pub(crate) fn now() -> jiff::Timestamp {
-    match CLOCK.with(Cell::get) {
+    match CLOCK.with(Cell::get).or_else(super::test_env_now) {
         Some(secs) => timestamp(secs),
         None => jiff::Timestamp::now(),
     }
@@ -162,6 +162,13 @@ impl Engine {
         meta: &ChangeMeta,
         amends: &[Hash],
     ) -> Result<Option<Hash>> {
+        // Marker lines carrying another rendering's labels would be recorded
+        // as text: give them this channel's (`merge::relabel_markers`).
+        let relabelled = match self.rendering_in(txn, channel, path)? {
+            Some(now) => crate::merge::relabel_markers(text, &now),
+            None => None,
+        };
+        let text = relabelled.as_deref().unwrap_or(text);
         let mem = pc::working_copy::memory::Memory::new();
         let mut prefix = String::new();
         let parts: Vec<&str> = path.split('/').collect();
