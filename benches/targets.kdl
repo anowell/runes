@@ -17,10 +17,19 @@ target "list.page" tier="small" p95-ms=80 gate=#true owner="rn-roa"
 target "list.all" tier="small" p95-ms=51 gate=#true owner="rn-roa"
 target "search.one-match" tier="small" p95-ms=17 gate=#true owner="rn-roa"
 target "log.one" tier="small" p95-ms=45 gate=#true owner="rn-roa"
+// rn-cjn review fixes: revision reads and plain `show` on the deep rune
+// (spread edits, 100 changes back), the worse of two runs + 50%. restore.one
+// alternates two revisions, so every run records.
+target "show.deep" tier="small" p95-ms=27 gate=#true owner="rn-cjn"
+target "show.revision" tier="small" p95-ms=50 gate=#true owner="rn-cjn"
+target "diff.revision" tier="small" p95-ms=62 gate=#true owner="rn-cjn"
+target "restore.one" tier="small" p95-ms=53 gate=#true owner="rn-cjn"
 
 // standard. rn-cjn rows: the worse of two runs + 50%, within the rn-cjn caps (commit.one
 // stays at its 50ms cap; measured 42-52ms; startup ranged 3.8-7.2ms). Steady
-// state: cache built, runes aged.
+// state: cache built, runes aged. Not re-measured since the rn-cjn review:
+// the deep rune's edits are now spread (new fixture key) and revision reads
+// replay the rune's history, so the revision rows below are Not shown.
 target "startup" tier="standard" p95-ms=11 gate=#true owner="rn-cjn"
 target "engine.open" tier="standard" p95-ms=0.15 gate=#true owner="rn-cjn"
 target "restore.one" tier="standard" p95-ms=95 gate=#true owner="rn-cjn"

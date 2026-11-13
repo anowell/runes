@@ -824,6 +824,7 @@ impl Engine {
         }
         crash_point("before-commit");
         e!("commit", txn.commit())?;
+        crash_point("after-commit");
         Ok(out)
     }
 

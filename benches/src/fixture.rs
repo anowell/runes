@@ -78,6 +78,13 @@ pub struct Spec {
 /// The rune (1-based) with a long history: steady, outside the hot set.
 pub const DEEP_RUNE: usize = 5;
 
+/// How the deep rune is edited (part of the fixture key): each edit inserts
+/// a line at a spread-out place in its body, so its edits rarely depend on
+/// each other, the shape that a replay of only one change's dependencies
+/// got wrong (rn-cjn review). Appends would make every edit depend on the
+/// one before.
+const DEEP_EDIT_SHAPE: &str = "spread";
+
 impl Spec {
     pub fn new(runes: usize, edits: usize) -> Self {
         Self {
@@ -93,7 +100,8 @@ impl Spec {
 
     /// Stable across builds of this crate: FNV-1a over the spec and engine.
     pub fn key(&self) -> String {
-        let text = format!("{self:?}|{ENGINE_VERSION}|layout {LAYOUT_VERSION}");
+        let text =
+            format!("{self:?}|{ENGINE_VERSION}|layout {LAYOUT_VERSION}|deep {DEEP_EDIT_SHAPE}");
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for byte in text.bytes() {
             hash ^= byte as u64;
@@ -258,7 +266,14 @@ pub fn build(spec: &Spec, path: &Path) -> Result<(), String> {
         let rel = relpath(i);
         let full = path.join(&rel);
         let mut doc = parse_doc(&full).map_err(|e| e.to_string())?;
-        doc.body.push_str(&format!("\nedit {k}\n\n---\n"));
+        if i == DEEP_RUNE {
+            let mut lines: Vec<String> = doc.body.lines().map(str::to_string).collect();
+            let at = 1 + (k * 7919) % lines.len().max(1);
+            lines.insert(at.min(lines.len()), format!("edit {k}"));
+            doc.body = lines.join("\n") + "\n";
+        } else {
+            doc.body.push_str(&format!("\nedit {k}\n\n---\n"));
+        }
         fs::write(&full, render_doc(&doc)).map_err(|e| e.to_string())?;
         commit(&[rel], &format!("edit {k}"))
     };

@@ -293,18 +293,14 @@ fn installed_skill_describes_no_particular_machine() {
 #[test]
 fn init_survives_an_unwritable_skill_location() {
     let (home, work) = initable_home("init-skill-unwritable");
+    // A file where the directory should be: unwritable for any user,
+    // root included, on any filesystem.
     let blocked = home.join(".agents");
-    fs::create_dir_all(&blocked).expect("create .agents");
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).expect("chmod .agents");
-    if fs::create_dir(blocked.join("probe")).is_ok() {
-        eprintln!("skipping: filesystem ignores directory permissions");
-        return;
-    }
+    fs::write(&blocked, "not a directory").expect("create .agents");
 
     let output = runes_in_output(&home, &work, &["init", "--project", "demo"]);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).expect("restore .agents");
 
     assert!(
         output.status.success(),
@@ -2101,10 +2097,11 @@ fn store_doctor_prunes_aged_drafts() {
 
 #[test]
 fn comment_editor_draft_lives_under_runes_drafts() {
-    if !command_exists("script") {
-        eprintln!("skipping: no script(1) to provide a pty");
-        return;
-    }
+    // A requirement, not a skip: a missing tool fails the test.
+    assert!(
+        command_exists("script"),
+        "this test needs script(1) to provide a pty"
+    );
     let (home, _) = setup_store("comment-draft");
     let id = rune_id(&runes_ok(
         &home,
@@ -3803,10 +3800,8 @@ fn user_format_config_selects_the_rendering() {
 /// config of the repo the runes config lives in.
 #[test]
 fn author_falls_back_to_git_config_of_the_repo() {
-    if !command_exists("git") {
-        eprintln!("skipping: git not installed");
-        return;
-    }
+    // The fallback runs `git config`: a requirement, not a skip.
+    assert!(command_exists("git"), "this test needs git");
     let (home, store_path) = setup_store("git-config-author");
     let work = home.join("work");
     fs::create_dir_all(&work).expect("create work dir");

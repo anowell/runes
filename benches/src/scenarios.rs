@@ -25,6 +25,7 @@ pub const NAMES: &[&str] = &[
     "diff.one",
     "diff.revision",
     "show.revision",
+    "show.deep",
     "new.one",
     "comment.one",
     "commit.one",
@@ -129,6 +130,11 @@ fn plan(name: &str, spec: &Spec) -> Plan {
                 "--revision".into(),
                 REVISION.into(),
             ],
+            prep: Prep::None,
+        },
+        // Plain `show` of the rune with a long history (its attribution).
+        "show.deep" => Plan::Run {
+            args: vec!["show".into(), full(fixture::DEEP_RUNE)],
             prep: Prep::None,
         },
         "restore.one" => Plan::Run {
@@ -329,21 +335,36 @@ impl Bench {
             Plan::Resolve => return self.run_resolve(),
             Plan::Run { args, prep } => (args, prep),
         };
-        let args = if args.iter().any(|a| a == REVISION) {
-            let revision = match self.deep_revision() {
-                Ok(rev) => rev,
+        let revisions = if args.iter().any(|a| a == REVISION) {
+            match self.deep_revisions() {
+                Ok(revs) => revs,
                 Err(why) => return Outcome::Errored(why),
-            };
-            args.into_iter()
-                .map(|a| if a == REVISION { revision.clone() } else { a })
-                .collect()
+            }
         } else {
-            args
+            Vec::new()
+        };
+        // A scenario that changes the store alternates between two
+        // revisions: restoring the text a rune already has records nothing.
+        let alternate = mutates(name);
+        let args_at = |round: usize| -> Vec<String> {
+            let revision = revisions
+                .get(if alternate { round % 2 } else { 0 })
+                .cloned()
+                .unwrap_or_default();
+            args.iter()
+                .map(|a| {
+                    if a == REVISION {
+                        revision.clone()
+                    } else {
+                        a.clone()
+                    }
+                })
+                .collect()
         };
         let mut round = 0;
         let once = |round: usize| -> Result<f64, RunError> {
             self.prepare(&prep, round).map_err(RunError::Failed)?;
-            self.timed(&args)
+            self.timed(&args_at(round))
         };
         let failed = |e: RunError| match e {
             RunError::Failed(why) => Outcome::Errored(why),
@@ -380,22 +401,24 @@ impl Bench {
 }
 
 impl Bench {
-    /// The deep rune's change `REVISIONS_BACK` back in its history.
-    fn deep_revision(&self) -> Result<String, String> {
+    /// The deep rune's changes `REVISIONS_BACK` and `REVISIONS_BACK - 1`
+    /// back in its history.
+    fn deep_revisions(&self) -> Result<Vec<String>, String> {
         let engine = Engine::open(&self.store).map_err(|e| e.to_string())?;
         let history = engine
             .history(&fixture::relpath(fixture::DEEP_RUNE), REVISIONS_BACK + 1)
             .map_err(|e| e.to_string())?;
-        history
-            .get(REVISIONS_BACK)
-            .map(|c| c.hash.to_string())
-            .ok_or_else(|| {
-                format!(
-                    "the deep rune has {} changes, fewer than {}",
-                    history.len(),
-                    REVISIONS_BACK + 1
-                )
-            })
+        if history.len() <= REVISIONS_BACK {
+            return Err(format!(
+                "the deep rune has {} changes, fewer than {}",
+                history.len(),
+                REVISIONS_BACK + 1
+            ));
+        }
+        Ok(vec![
+            history[REVISIONS_BACK].hash.to_string(),
+            history[REVISIONS_BACK - 1].hash.to_string(),
+        ])
     }
 
     /// `Engine::open` alone, in process: what every command pays before its

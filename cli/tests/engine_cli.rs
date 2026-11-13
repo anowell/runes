@@ -250,38 +250,79 @@ fn edit_e_does_not_block_other_writers() {
         .contains("while editing"));
 }
 
+/// Change files saved in the store (orphans included).
+fn change_files(s: &Store) -> usize {
+    let mut n = 0;
+    let mut dirs = vec![s.path.join(".pijul").join("changes")];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            if entry.path().is_dir() {
+                dirs.push(entry.path());
+            } else {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// `kill -9` of a two-rune commit at each step of the record. The crash
+/// points are distinct: `after-save` (the first rune's change file saved,
+/// nothing applied), `after-apply` (the first rune's change applied in the
+/// open transaction, the second rune not yet recorded), `before-commit`
+/// (both applied, both change files saved, nothing committed) and
+/// `after-commit` (committed; the cache not yet refreshed). The first two
+/// differ only in the transaction, which a crash discards.
 #[test]
 fn record_kill9_leaves_store_consistent() {
-    for point in ["after-save", "after-apply", "before-commit"] {
+    for (point, orphans, committed) in [
+        ("after-save", 1, false),
+        ("after-apply", 1, false),
+        ("before-commit", 2, false),
+        ("after-commit", 0, true),
+    ] {
         let s = setup(&format!("kill9-{point}"));
-        let id = s.new_rune("Crashy");
-        let target = format!("test:{id}");
-        let before = s.revisions(&id).len();
+        let ids = [s.new_rune("Crashy one"), s.new_rune("Crashy two")];
+        let before: Vec<usize> = ids.iter().map(|id| s.revisions(id).len()).collect();
+        for id in &ids {
+            let path = s.file(id);
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(
+                &path,
+                text.replace("## Description\n", "## Description\n\ninterrupted\n"),
+            )
+            .unwrap();
+        }
+        let files = change_files(&s);
         let out = s
             .env
             .runes()
             .env("RUNES_TEST_CRASH_AT", point)
-            .args(["comment", &target, "-m", "interrupted"])
+            .args(["commit", "--store", "test", "-m", "crashing"])
             .output()
             .unwrap();
         assert!(
             !out.status.success(),
             "{point}: the crash point never fired"
         );
+        // Recorded change files: one per rune when committed, else orphans.
+        let saved = if committed { 2 } else { orphans };
+        assert_eq!(change_files(&s), files + saved, "{point}");
 
-        // The store opens, reads, and the next commit records the comment
-        // exactly once.
-        assert_eq!(
-            s.revisions(&id).len(),
-            before,
-            "{point}: a change survived the crash"
-        );
+        // The store opens, reads, and the next commit records each edit
+        // exactly once (or finds it already recorded).
+        for (id, n) in ids.iter().zip(&before) {
+            let expected = n + usize::from(committed);
+            assert_eq!(s.revisions(id).len(), expected, "{point}: {id}");
+        }
         s.ok(&["list"]);
-        s.ok(&["commit", &target, "-m", "after the crash"]);
+        s.ok(&["commit", "--store", "test", "-m", "after the crash"]);
         s.assert_clean();
-        assert_eq!(s.revisions(&id).len(), before + 1, "{point}");
-        let text = fs::read_to_string(s.file(&id)).unwrap();
-        assert_eq!(text.matches("interrupted").count(), 1, "{point}: {text}");
+        for (id, n) in ids.iter().zip(&before) {
+            assert_eq!(s.revisions(id).len(), n + 1, "{point}: {id}");
+            let text = fs::read_to_string(s.file(id)).unwrap();
+            assert_eq!(text.matches("interrupted").count(), 1, "{point}: {text}");
+        }
     }
 }
 
