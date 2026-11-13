@@ -187,8 +187,11 @@ batch folds drafts again. A crash between the two (crash point
   before the batch is a draft: it is folded onto the new recorded state as
   on save (the draft comment orders last; a prose overlap leaves markers in
   the draft only) and listed in `Incoming::folded`. A draft of a file the
-  batch deletes is kept on disk, untracked, in `Incoming::orphaned`. Files
-  the batch did not touch are not read or written.
+  batch deletes is kept on disk, untracked, in `Incoming::orphaned`. A
+  draft that is not UTF-8 text is never folded (the fold works on text): it
+  stays byte for byte and is listed in `Incoming::unplaced` (review L8,
+  `non_utf8_draft_is_kept_byte_for_byte`). Files the batch did not touch
+  are not read or written.
 - **Crashes.** Before applying, a marker (`.pijul/runes-applying`) records
   the log position; every file write is planned into
   `.pijul/runes-applying.plan` before any is made. The next write lock
@@ -348,7 +351,11 @@ Semantics, from each change's own inserted and deleted lines:
   every change's additions and removals apply in history order. Removing
   and re-adding works.
 - **Other single values** (`milestone`, `archived`, anything else): last
-  writer wins per key, by the same frontier rule.
+  writer wins per key, by the same frontier rule. `archived` and `deleted`
+  are two of them: a delete concurrent with a later unarchive ends
+  `deleted #true`, `archived #false`, hidden like any deleted rune (review
+  L1, `tombstone_vs_later_unarchive_keeps_deleted`; one pair would let the
+  unarchive undo the delete, a choice left to the user).
 
 The resolver writes the canonical block: `status`, `assignee`, `labels`,
 `milestone`, `relations`, `dep`, `archived`, then other keys sorted. It
@@ -389,7 +396,10 @@ holds the block alone, under the root line). Tests:
 `move_with_a_field_draft_merges_in_the_draft`
 (`cli/tests/merge_on_save.rs`). `title` is the body's `# ` heading, prose:
 concurrent retitles are a prose conflict, not last writer wins as rn-52k
-says (not implemented; left for the user, review M4).
+says (not implemented; left for the user, review M4). As the CLI renames
+the file to the title's slug, concurrent retitles also leave two alive
+names, each replica keeping one, not always the same
+(`cli/tests/divergence.rs::concurrent_title_changes_are_a_prose_conflict_not_last_writer_wins`).
 
 Escalated: a conflict in the opening fence, a root line as above, or
 anything that does not parse as fields. A resolution never deletes a line
