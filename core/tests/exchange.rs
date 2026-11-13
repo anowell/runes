@@ -1489,3 +1489,26 @@ fn a_pull_reports_invalid_signatures() {
     assert_eq!(r.outcome.signatures.len(), 1, "{:?}", r.outcome.signatures);
     assert_eq!(r.outcome.signatures[0].0, h);
 }
+
+/// A batch whose saving fails part way leaves none of the files it saved.
+#[test]
+fn a_batch_that_fails_to_save_leaves_no_change_files() {
+    let (a, b) = pair("recv-fail");
+    a.new_rune("gg001", "one");
+    a.new_rune("gg002", "two");
+    let batch = missing_bytes(&a, &b);
+    assert!(batch.len() >= 2);
+    // The last file's temporary path is taken by a directory.
+    let (last, _) = batch.last().unwrap();
+    let incoming = b.root.join(".pijul").join("runes-incoming");
+    let blocker = incoming.join(format!("{}-{last}.tmp", std::process::id()));
+    fs::create_dir_all(blocker.join("x")).unwrap();
+    let refs: Vec<(ChangeHash, &[u8])> = batch.iter().map(|(h, v)| (*h, v.as_slice())).collect();
+    assert!(b
+        .engine
+        .receive_changes(&refs, runes_core::engine::Saving::Atomic)
+        .is_err());
+    for (h, _) in &batch {
+        assert!(b.engine.change_size(*h).is_err(), "{h} was left behind");
+    }
+}

@@ -383,43 +383,66 @@ impl Engine {
         clock.lap("receive.held");
         let mut dirs = HashSet::new();
         let mut out = Vec::with_capacity(plan.len());
-        for (hash, bytes, change, dest, exists, replace) in plan {
-            let deps = change
-                .hashed
-                .dependencies
-                .iter()
-                .filter(|h| !matches!(h, Hash::None))
-                .map(|h| ChangeHash(*h))
-                .collect();
-            if exists && !replace {
+        // New files written so far: removed again if a later one fails, so
+        // a failed call leaves none (a replaced file stays replaced).
+        let mut written = Vec::new();
+        let saved = (|| -> Result<()> {
+            for (hash, bytes, change, dest, exists, replace) in plan {
+                let deps = change
+                    .hashed
+                    .dependencies
+                    .iter()
+                    .filter(|h| !matches!(h, Hash::None))
+                    .map(|h| ChangeHash(*h))
+                    .collect();
+                if exists && !replace {
+                    out.push(Received {
+                        hash,
+                        deps,
+                        saved: false,
+                    });
+                    continue;
+                }
+                let dir = dest
+                    .parent()
+                    .ok_or_else(|| Error::new("change file has no directory"))?;
+                if dirs.insert(dir.to_path_buf()) {
+                    fs::create_dir_all(dir)?;
+                }
+                match saving {
+                    // A store being built, that no other process uses and
+                    // that is removed whole if the build fails: written in
+                    // place.
+                    Saving::Building if !exists => {
+                        written.push(hash);
+                        write_synced(&dest, bytes, true)?;
+                    }
+                    _ => {
+                        let tmp = incoming.join(format!("{}-{hash}.tmp", std::process::id()));
+                        let w = write_synced(&tmp, bytes, false)
+                            .and_then(|()| Ok(fs::rename(&tmp, &dest)?));
+                        if w.is_err() {
+                            let _ = fs::remove_file(&tmp);
+                        }
+                        w?;
+                        if !replace {
+                            written.push(hash);
+                        }
+                    }
+                }
                 out.push(Received {
                     hash,
                     deps,
-                    saved: false,
+                    saved: !replace,
                 });
-                continue;
             }
-            let dir = dest
-                .parent()
-                .ok_or_else(|| Error::new("change file has no directory"))?;
-            if dirs.insert(dir.to_path_buf()) {
-                fs::create_dir_all(dir)?;
+            Ok(())
+        })();
+        if let Err(e) = saved {
+            for h in self.lacks(&written).unwrap_or_default() {
+                self.remove_change_file(h);
             }
-            match saving {
-                // A store being built, that no other process uses and that
-                // is removed whole if the build fails: written in place.
-                Saving::Building if !exists => write_synced(&dest, bytes, true)?,
-                _ => {
-                    let tmp = incoming.join(format!("{}-{hash}.tmp", std::process::id()));
-                    write_synced(&tmp, bytes, false)?;
-                    fs::rename(&tmp, &dest)?;
-                }
-            }
-            out.push(Received {
-                hash,
-                deps,
-                saved: !replace,
-            });
+            return Err(e);
         }
         clock.lap("receive.write");
         self.forget_damaged(&hashes)?;
