@@ -941,7 +941,13 @@ fn tombstone_vs_later_unarchive_keeps_deleted() {
     rs[0].edit(archived, "a", T0 + 1);
     rs[1].pull(&rs[0], false);
     rs[0].edit(
-        |t| t.replacen("  archived #true\n", "  archived #true\n  deleted #true\n", 1),
+        |t| {
+            t.replacen(
+                "  archived #true\n",
+                "  archived #true\n  deleted #true\n",
+                1,
+            )
+        },
         "a",
         T0 + 10,
     );

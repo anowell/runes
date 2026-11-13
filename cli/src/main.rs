@@ -4972,11 +4972,14 @@ fn run_bulk_edit(
             None => by_store.push((store, vec![id.clone()])),
         }
     }
-    let mut items = Vec::new();
+    // Every rune's result is computed and checked first, under every
+    // store's lock (taken in path order), and nothing is written until all
+    // pass: a failure part way leaves no rune edited (review M5).
+    by_store.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    let mut planned = Vec::new();
     for (store, ids) in by_store {
         let lock = engine_for(&store)?.lock_write()?;
-        let mut plain = Vec::new();
-        let mut saved_paths = Vec::new();
+        let mut runes = Vec::new();
         for id in &ids {
             let (_, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, id)?;
             let draft = if no_commit && message.is_none() {
@@ -4994,7 +4997,16 @@ fn run_bulk_edit(
             links::normalize_refs(&store, &mut doc);
             links::check_added(&store, Some(&original), &doc)?;
             let rendered = render_doc(&doc);
-            let default_msg = build_commit_message("Update", &doc.id, &[]);
+            runes.push((path, draft, text, doc.id.clone(), rendered));
+        }
+        planned.push((store, lock, runes));
+    }
+    let mut items = Vec::new();
+    for (store, lock, runes) in planned {
+        let mut plain = Vec::new();
+        let mut saved_paths = Vec::new();
+        for (path, draft, text, id, rendered) in runes {
+            let default_msg = build_commit_message("Update", &id, &[]);
             match draft {
                 Some((base, disk)) => {
                     let saved = saving::save(
@@ -5007,7 +5019,7 @@ fn run_bulk_edit(
                         Some((&disk, &base)),
                         message.unwrap_or(&default_msg),
                     )?;
-                    saving::report(&doc.id, &saved);
+                    saving::report(&id, &saved);
                     saved_paths.push((path, saved.change.is_some()));
                 }
                 None => {

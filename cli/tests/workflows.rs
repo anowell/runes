@@ -4061,3 +4061,30 @@ fn kept_draft_survives_other_edits_of_the_rune() {
         "a refused session's text"
     );
 }
+
+/// Review M5: a bulk edit checks every rune's result before writing any:
+/// when the third of three fails (a self-reference), none is edited or
+/// recorded.
+#[test]
+fn bulk_edit_failure_leaves_nothing_written() {
+    let (home, store_path) = setup_store("bulk-atomic");
+    let ids: Vec<String> = ["One", "Two", "Three"]
+        .iter()
+        .map(|t| rune_id(&runes_ok(&home, &["new", "--project", "test:proj", t])).to_string())
+        .collect();
+    let before: Vec<String> = ids
+        .iter()
+        .map(|id| fs::read_to_string(find_rune_file(Path::new(&store_path), id)).unwrap())
+        .collect();
+    let targets: Vec<String> = ids.iter().map(|id| format!("test:{id}")).collect();
+    let dep = targets[2].clone();
+    let mut args = vec!["edit"];
+    args.extend(targets.iter().map(String::as_str));
+    args.extend(["--dep", dep.as_str()]);
+    let out = runes_output_with_env(&home, &[], &args);
+    assert!(!out.status.success(), "a self-reference fails the edit");
+    for (id, was) in ids.iter().zip(&before) {
+        let now = fs::read_to_string(find_rune_file(Path::new(&store_path), id)).unwrap();
+        assert_eq!(&now, was, "{id} was edited");
+    }
+}
