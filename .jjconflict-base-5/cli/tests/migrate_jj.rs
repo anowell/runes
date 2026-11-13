@@ -310,3 +310,64 @@ fn cli_doctor_without_marker_is_unchanged_and_rollback_needs_one() {
         text(&out)
     );
 }
+
+/// rn-uf6 review H2: after a kill with the new store in place, commands
+/// refuse the store until the swap is finished or rolled back, and a
+/// rollback refuses (deleting nothing) when the new store holds changes the
+/// migration did not make; `store doctor` still finishes.
+#[test]
+fn cli_half_swapped_store_is_not_used_and_rollback_keeps_later_work() {
+    use runes_core::engine::{Author, ChangeMeta, Engine};
+    let s = setup("migrate-later-work");
+    let out = run(
+        &s,
+        &["store", "doctor", "proj", "--from-jj"],
+        Some("migrate-4"),
+    );
+    assert!(!out.status.success(), "not killed");
+    assert!(s.store.join("MIGRATION-STATE").exists());
+    for args in [
+        &["list", "all", "--project", ""][..],
+        &["new", "Late", "--project", "rn", "--commit"][..],
+    ] {
+        let out = run(&s, args, None);
+        assert!(!out.status.success(), "{args:?}: {}", text(&out));
+        assert!(text(&out).contains("interrupted"), "{}", text(&out));
+    }
+
+    // Work recorded some other way (an older binary, by hand).
+    let path = "rn/031/zzz--late.md";
+    {
+        let engine = Engine::open(&s.store).unwrap();
+        let lock = engine.lock_write().unwrap();
+        runes_core::layout::prepare(&engine, &lock, std::path::Path::new(path)).unwrap();
+        fs::write(
+            s.store.join(path),
+            rune("task", "rn-zzz", "Late", "keep me"),
+        )
+        .unwrap();
+        let meta = ChangeMeta {
+            message: "late".into(),
+            authors: vec![Author::new("Ann", "ann@example.com")],
+            batch: None,
+        };
+        engine
+            .record_dated(&lock, &[PathBuf::from(path)], &meta, T0 + 999)
+            .unwrap()
+            .expect("recorded");
+    }
+    let out = run(&s, &["store", "doctor", "proj", "--rollback"], None);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains("made after the migration"),
+        "{}",
+        text(&out)
+    );
+    assert!(s.store.join(path).is_file());
+    assert!(runes_core::engine::is_store(&s.store));
+
+    let out = run(&s, &["store", "doctor", "proj"], None);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_migrated(&s);
+    assert!(s.store.join(path).is_file());
+}

@@ -33,6 +33,12 @@ fn marker_of(store: &Path) -> Option<PathBuf> {
     .find(|p| p.is_file())
 }
 
+/// Whether `store` is the new store of an interrupted swap (its marker
+/// in its root).
+pub fn marker_in(store: &Path) -> bool {
+    store.join(MARKER).is_file()
+}
+
 /// Whether a migration of `name` was interrupted.
 pub fn interrupted(name: &str) -> Result<bool> {
     Ok(marker_of(&store_path(name)?).is_some())

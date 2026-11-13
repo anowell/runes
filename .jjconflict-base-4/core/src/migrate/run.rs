@@ -445,7 +445,7 @@ fn write_backup_notes(
             hash.map_or("-".to_string(), |h| h.to_string())
         );
     }
-    fs::write(backup.join("jj-to-pijul.tsv"), map)?;
+    fs::write(backup.join(cutover::CHANGE_MAP), map)?;
     let mut text = String::from("runes store doctor --from-jj\n\n");
     text.push_str(plan_text);
     let _ = writeln!(text, "\nverified: {report:?}");

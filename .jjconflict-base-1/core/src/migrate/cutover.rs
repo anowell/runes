@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 
 /// The recovery marker's file name.
 pub const MARKER: &str = "MIGRATION-STATE";
+/// The map of jj commits to the changes the migration recorded, in the
+/// backup.
+pub const CHANGE_MAP: &str = "jj-to-pijul.tsv";
 /// The copy of the global config taken before step 3, in the backup.
 pub const CONFIG_BEFORE: &str = "config.kdl.before";
 const MAGIC: &str = "runes-migration 1";
@@ -244,10 +247,54 @@ pub fn resume(marker: &Path, rewrite_config: &dyn Fn(&Path) -> Result<()>) -> Re
     Ok(swap)
 }
 
+/// The changes in the new store at `root` that the migration did not make:
+/// neither in the backup's [`CHANGE_MAP`] nor Runes' own bookkeeping.
+fn changes_since(swap: &Swap, root: &Path) -> Result<Vec<crate::engine::ChangeHash>> {
+    let map = fs::read_to_string(swap.backup.join(CHANGE_MAP)).map_err(|e| {
+        Error::new(format!(
+            "cannot read {} ({e}), so cannot tell whether the new store holds later work",
+            swap.backup.join(CHANGE_MAP).display()
+        ))
+    })?;
+    let made: std::collections::HashSet<&str> = map
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split('\t').nth(2))
+        .collect();
+    let engine = crate::engine::Engine::open(root)?;
+    let mut out = Vec::new();
+    for hash in engine.change_set()? {
+        if !made.contains(hash.to_string().as_str()) && !engine.is_bookkeeping(hash)? {
+            out.push(hash);
+        }
+    }
+    Ok(out)
+}
+
 /// Undo an interrupted (or finished but still marked) swap: the old config
-/// back, the jj store back in place, the new store deleted.
+/// back, the jj store back in place, the new store deleted. Refused when
+/// the new store holds changes the migration did not make (rn-uf6 review
+/// H2): work recorded after a crash is never deleted by a rollback.
 pub fn rollback(marker: &Path) -> Result<Swap> {
     let (swap, _) = read_marker(marker)?;
+    // Until the jj store is back, the new store may have been used.
+    if !swap.store.join(".jj").is_dir() {
+        let new_store = [&swap.store, &swap.migrating]
+            .into_iter()
+            .find(|p| is_new_store(p));
+        if let Some(root) = new_store {
+            let later = changes_since(&swap, root)?;
+            if !later.is_empty() {
+                return Err(Error::new(format!(
+                    "the new store at {} holds {} change(s) made after the migration (first {}); a rollback would delete them, so it is refused. Run `runes store doctor {}` to finish the migration instead",
+                    root.display(),
+                    later.len(),
+                    later[0],
+                    swap.name
+                )));
+            }
+        }
+    }
     if let Some(config) = &swap.config {
         let before = swap.backup.join(CONFIG_BEFORE);
         if before.is_file() {

@@ -1000,6 +1000,14 @@ fn resolve_store_with_context(
     {
         return Err(Error::new(engine::jj_store_message(&store.path)));
     }
+    // A store mid-swap (rn-uf6) is not used until the swap is finished or
+    // rolled back, so a rollback never has later work to lose.
+    if doctor_migrate::marker_in(&store.path) {
+        return Err(Error::new(format!(
+            "a migration of store '{0}' was interrupted; run `runes store doctor {0}` to finish it, or add --rollback to undo it",
+            store.name
+        )));
+    }
     Ok(store)
 }
 
