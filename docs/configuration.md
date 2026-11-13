@@ -29,8 +29,10 @@ location (`<repo>/runes.kdl`) is migrated automatically by `runes init`.
 ### The Runes home
 
 Global state lives in the *Runes home*: `$RUNES_HOME` if set, else
-`~/.runes`. It holds the global `config.kdl`, `stores/`, `drafts/` and
-`cache/`. `$HOME` is still used for `~` expansion in config values, for the
+`~/.runes`. It holds the global `config.kdl`, `stores/`, `drafts/`,
+`cache/` (the index files), `keys/` (secret and public keys), `machine` (this
+machine's random label), `sessions/` (agent session ids) and, after a jj
+conversion, `backups/`. `$HOME` is still used for `~` expansion in config values, for the
 skill `runes init` installs (`~/.claude/skills/runes/`, `~/.agents/skills/runes/`),
 and by Git for its own config. Nothing else locates state.
 
@@ -175,8 +177,11 @@ Steps 1 and 2 skip agent detection, except that `<agent>@agents.localhost`
 
 Each person has one ed25519 key per machine, created by Runes on their first
 change: `$RUNES_HOME/keys/<email>-<person tag>` (an unencrypted OpenSSH
-private key, mode 0600, owned by you, never read through a symbolic link,
-usable with `ssh`) and `<email>-<person tag>.pub`. A key made under the
+private key, mode 0600 in a 0700 directory, owned by you, never read through
+a symbolic link, zeroed in memory after use, usable with `ssh`) and
+`<email>-<person tag>.pub`. `<email>` is the email lowercased, with any
+character outside `a`-`z`, `0`-`9` and `@._+-` written `_`, cut to 64 bytes;
+the tag tells apart two people whose names map to one file name. A key made under the
 older names `<email>` and `<email>.pub` is linked to the new ones on first
 use, not replaced. Recording reads only the `.pub`;
 the author entry is `{key, email, name}`, inside the change hash, so the
@@ -196,7 +201,11 @@ only for changes recorded in that store, never for one that arrived from a
 peer. `(signed)` means: signed by the key of the first author entry, which
 is a person entry, the key has a backed claim in the store, and any email the
 entry names is that claim's person. `(invalid signature)` marks a signature
-that fails any of that; unsigned changes carry no marker. `--json` output
+that fails any of that; unsigned changes carry no marker. `(change file
+unreadable)` marks a change whose file is damaged or missing on disk; it is
+never trusted, and the next `runes pull` from a replica that has it fetches
+it again (`cli/tests/damaged_changes.rs`). A damaged signature on an
+otherwise intact change shows `(invalid signature)` until a pull replaces it. `--json` output
 carries the same state as `verification`. Shown by
 `cli/tests/identity.rs::log_and_show_mark_signature_state`.
 

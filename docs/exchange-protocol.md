@@ -19,9 +19,11 @@ shown**.
   '<path>'`, then the protocol on ssh's stdin and stdout. Host keys, agents and
   credentials are ssh's; with `BatchMode=yes` ssh fails instead of prompting.
   `RUNES_SSH` replaces the `ssh` command line and `RUNES_REMOTE_RUNES` the
-  `runes` run on the far side (tests use both). Shown:
+  `runes` run on the far side (tests use both). Shown, against a stand-in
+  script for `ssh` that runs the far side locally:
   `cli/tests/remotes.rs::ssh_uses_batch_mode`, `cli/src/remote.rs` unit test
-  `ssh_uses_batch_mode_and_quotes_the_path`.
+  `ssh_uses_batch_mode_and_quotes_the_path`. **Not shown: no test or soak has
+  run against a real ssh server.**
 - `runes serve --stdio [--init] <path>` (hidden) serves one session. Shown:
   `serve_stdio_roundtrip` (plain pipes, no ssh). The path comes from the
   client, so `serve` serves only a store its Runes home knows (one under
@@ -224,9 +226,10 @@ it, so a missing file was never repaired):
   pull fetches it again.
 
 `runes store doctor` checks every change file and lists both kinds under
-`changeFiles`. After a repair, `store doctor` rebuilds the index, which
-restores the attribution of a change indexed while unreadable (Not shown
-otherwise). Shown: `cli/tests/damaged_changes.rs`.
+`changeFiles`. A pull that repaired a change file rebuilds the index, so a
+change indexed while unreadable shows its authors and time again (Shown:
+`a_repaired_change_shows_its_author_without_a_rebuild`); `store doctor`
+rebuilds it too. Shown: `cli/tests/damaged_changes.rs`.
 
 Then the batch is applied in one transaction under the receiver's write lock,
 ordered by dependencies; a dependency neither held nor in the batch means
@@ -272,10 +275,10 @@ uncommitted, now on top of the pulled changes, and its path is reported
 pulled changes. Shown:
 `core/tests/exchange.rs::a_draft_behind_a_pull_is_folded_and_records_without_undoing`,
 `core/tests/exchange.rs::push_into_store_with_draft_folds_it`,
-`cli/tests/remotes.rs::pulled_change_under_a_draft_is_never_undone_silently`.
-Not shown: a field edit in a draft is lost when a field merge on the same
-rune is pulled (review finding C1, pinned as an expected failure by
-`cli/tests/sync_merge.rs::draft_field_edit_survives_a_pull_after_a_field_merge`).
+`cli/tests/remotes.rs::pulled_change_under_a_draft_is_never_undone_silently`,
+and for hand-edited fields under pulled field edits
+`cli/tests/sync_merge.rs::draft_field_edit_survives_a_pull_after_a_field_merge`,
+`hand_edited_fields_survive_pulled_field_edits`.
 
 ## Signatures (Decided)
 
@@ -304,10 +307,14 @@ a failure adds `"error": {"code", "message"}` beside what did succeed, early
 ones (an unknown store or remote) included, and the message also goes to
 stderr. Paths a peer names are only labels (by file name, control
 characters escaped); no file is opened for them. `conflicts` lists every
-conflict standing in the store, not only those this exchange made. Exit
+conflict standing in the store, not only those this exchange made: the files
+an apply left in conflict are noted in `.pijul/runes-conflicts`, re-checked
+on every report, and dropped from that file at the next apply once resolved
+(`the_conflict_list_forgets_resolved_files`). Exit
 codes, with the error `code`: 0 done and clean; 3 done with conflicts left
 (no error); 1 `error`, any other failure; 4 `unreachable`, the remote cannot
-be reached (ssh failed, exit 255, or connection refused); 5
+be reached (ssh failed, exit 255, or connection refused; or no store at a
+local path, `a_missing_local_remote_is_unreachable`); 5
 `no-remote-runes`, the far side has no `runes` (exit 126/127); 6 `protocol`,
 a protocol error (version, different stores, garbage); 7 `closed`, the peer
 closed the connection (with its exit status and the tail of its stderr); 8

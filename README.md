@@ -52,9 +52,13 @@ At run time Runes needs no `pijul`, `jj` or `git` command (remotes over ssh
 run the system `ssh`). Who you record as is, first hit wins: `--author`,
 `RUNES_USER`, `user.email`/`user.name` in runes config, then `git config
 user.email` if `git` is installed. A detected AI agent acts for that person:
-its changes name the person first and the agent second ("Ana via claude").
-Each person gets an ed25519 key per machine on their first change; changes
-are signed at push (see [docs/configuration.md](docs/configuration.md#keys)).
+its changes name the person first and the agent second (`log` and `show`
+print "Ana via claude"). Each person gets an ed25519 key per machine on
+their first change, kept in `$RUNES_HOME/keys/`; the store records a claim
+for it naming the person and a random machine label (never the host name).
+Changes are recorded unsigned and signed at push; `log` and `show` mark a
+change `(signed)` only when its signature checks out (see
+[docs/configuration.md](docs/configuration.md#keys)).
 
 ## Getting Started
 
@@ -190,12 +194,55 @@ runes config set state.wip.substate "design,impl,review,qa"
 # Move a rune to another project
 runes move proj-a3xk7 --project otherproject
 
-# Archive a rune
+# Archive a rune (to undo: remove `archived #true` from its file, then `runes commit <id>`)
 runes archive proj-a3xk7
+
+# Delete a recorded rune: it becomes a tombstone (`archived` and `deleted`),
+# its id stays taken; `runes list --with-deleted` shows it. There is no purge.
+runes delete proj-a3xk7 --force
 
 # Exchange changes with the store's remote (see Remotes below)
 runes sync
 ```
+
+A rune file removed by hand is not a deletion: `runes commit` writes it back
+from history and says to use `runes delete`. Removing files is never
+recorded, because a file deletion that meets a concurrent edit gives
+different bytes on different replicas
+(`known_file_deletes_diverge`, `core/tests/replica_fuzz.rs`).
+
+### Editing while others edit
+
+Editing a rune file directly is expected. What happens when the rune changes
+underneath you:
+
+- A **draft** is a rune file whose text differs from what was last recorded
+  (an unrecorded edit), or a new rune never recorded. `runes diff <id>` shows
+  it; `runes commit <id>` records it; `list` marks it `*` (`modified`) or
+  `draft`.
+- **Merge on save.** If another process or a pull recorded a change to the
+  rune after you started editing, your save (`runes commit <id>`, `runes
+  edit`, `runes comment`, an `-e` session) is recorded as a concurrent edit
+  from your base and merged with theirs under the merge protocol
+  ([docs/merge-protocol.md](docs/merge-protocol.md)): fields, labels, deps
+  and comments merge automatically; overlapping prose is left between
+  conflict markers. A save that leaves such a conflict still exits 0 (your
+  edit was saved, nothing was lost); the conflict is printed on stderr and
+  listed in the JSON `merge.conflicts`. Edit the markers away and commit
+  again.
+- **A command on a rune that holds someone else's draft** records only its
+  own edit; the draft is folded on top and stays unrecorded for its owner to
+  commit.
+- **A pull under a draft** folds the draft onto the pulled changes: it stays
+  on disk, unrecorded, now on top of them (`draftsKept` in `sync --json`).
+  Recording it afterwards undoes nothing that was pulled. There is no
+  `--over-pulled` flag any more.
+- A record refuses a conflict-marker block that no recorded conflict draws,
+  so marker-shaped text of your own cannot be committed.
+- Every recorded change to a rune depends on the rune file's latest changes
+  (its heads), so one person's sequential edits are never taken for
+  concurrent ones (`core/tests/reorder.rs`). Consequence: changes to one rune
+  cannot be cherry-picked independently.
 
 ### Configuration
 
@@ -259,8 +306,16 @@ How a store is laid out (details and the rules behind them in
   everything else about a rune live in its frontmatter, never in its path.
 - A path cannot be derived from an ID; `runes show <id> --json` gives it.
 - New IDs have 5 characters (6 from 32,768 runes in a project, 7 from
-  1,048,576).
-- The index lives in `$RUNES_HOME/cache/<store>.index.sqlite`; deleting it is safe.
+  1,048,576), random base32. A custom `--id` is 1 to 32 characters of
+  `a`-`z`, `0`-`9`. The slug after `--` is cut to 100 bytes.
+- A project name is 1 to 64 characters of `a`-`z`, `0`-`9` and `_`,
+  starting with a letter or digit.
+- When a bucket holds 1000 entries, the next is named for today, or gets the
+  suffix `.1`, `.2` … if a bucket of that date exists.
+- `.pijul/` holds the engine's data (changes, pristine) and Runes' markers;
+  `.mailmap` and `.runes/keys/` (key claims) sit at the store root.
+- The index lives in `$RUNES_HOME/cache/<store>.index.sqlite` (schema v10);
+  deleting it is safe.
 
 #### Converting a jj store
 
@@ -268,14 +323,16 @@ The conversion replays the store's jj history (main line) into a new Pijul store
 
 1. Stop every agent and editor that uses runes.
 2. Build into a separate target directory, so the installed binary is not replaced before the conversion succeeds: `CARGO_TARGET_DIR=target/migrate cargo build --release --features migrate-jj`.
-3. Dry run first: `target/migrate/release/runes store doctor <store> --from-jj --dry-run --uncommitted carry` writes nothing and reports the plan: duplicate ids and which copy is kept, commits off the main line (left in the backup), any path a store may not hold (rename or remove those in jj, then run the dry run again), and every uncommitted file in the jj working copy with its kind (modified, added, deleted) and what `--uncommitted carry` and `--uncommitted leave` each do with it.
+3. Dry run first: `target/migrate/release/runes store doctor <store> --from-jj --dry-run --uncommitted carry` writes nothing and reports the plan (with `--json`, as data: [docs/schema.md](docs/schema.md#migration-plan)): duplicate ids and which copy is kept, commits off the main line (left in the backup), any path a store may not hold (rename or remove those in jj, then run the dry run again), and every uncommitted file in the jj working copy with its kind (modified, added, deleted) and what `--uncommitted carry` and `--uncommitted leave` each do with it.
 4. Choose for the uncommitted files (the run refuses while there are any and no choice is given; the jj-era `runes commit` does not record deletions, so committing them first is not always possible):
    - `--uncommitted carry`: edits and new files become unrecorded edits in the new store (record them with `runes commit` afterwards; a new rune is placed in a bucket). A deleted file is absent from the new store; a deleted stale duplicate copy is dropped either way.
    - `--uncommitted leave`: the new store holds the last commit; the uncommitted files stay only in the backup's jj working copy. A deleted rune is kept as last committed.
 5. `target/migrate/release/runes store doctor <store> --from-jj --uncommitted <carry|leave>`. One conversion runs at a time.
 6. Only after it reports success, relink the installed `runes` to the new build (or rebuild into the usual target directory), then resume agents.
 
-The jj-era binary is not locked out of a converted store (Shown: `cli/tests/commit_screen.rs::a_draft_outside_a_bucket_is_never_recorded`, `cli/tests/index.rs::foreign_runes_table_rebuilds`; the old binary itself was run by hand, not in the suite). It still lists the store, creates new runes directly in the project directory (outside the buckets), and writes an edit to the file before failing to record it. This build never records such a new rune (`runes commit` skips it, `runes list` and `runes store doctor` name it: recreate it with `runes new`), and keeps its index in `<store>.index.sqlite`, a file the old binary never opens. An edit the old binary wrote stays as an unrecorded edit of that rune. So relink before agents resume.
+Status: Shown by the tests in `cli/tests/migrate_jj.rs` and `core/tests/migrate_jj.rs`, and on copies of two real stores (both "Verified"); no live store has been converted. The feature is off by default because it pulls in jj-lib.
+
+The jj-era binary is **not locked out** of a converted store (Shown: `cli/tests/commit_screen.rs::a_draft_outside_a_bucket_is_never_recorded`, `cli/tests/index.rs::foreign_runes_table_rebuilds`; the old binary itself was run by hand, not in the suite). It still lists the store, creates new runes directly in the project directory (outside the buckets), and writes an edit to the file before failing to record it. This build never records such a new rune (`runes commit` skips it, `runes list` and `runes store doctor` name it: recreate it with `runes new`), and keeps its index in `<store>.index.sqlite`, a file the old binary never opens. An edit the old binary wrote stays as an unrecorded edit of that rune. So relink before agents resume.
 
 If the run is killed during the swap, `runes store doctor <store>` finishes it and `runes store doctor <store> --rollback` undoes it; until then, other commands refuse that store. A rollback refuses if the new store holds changes made after the conversion, and keeps the new store in the backup directory (`rolled-back-pijul-store`) if it holds unrecorded edits.
 
@@ -286,7 +343,10 @@ To undo a completed conversion: stop agents, run `runes store doctor <store> --r
 A store's replicas exchange changes with Runes' own protocol, over a local
 path or ssh (the far side runs `runes serve --stdio`; no other server). Each
 change keeps its hash on every replica, and the same changes give the same
-files in any order. Details, limits and what is measured:
+files in any order, apart from known engine defects
+([docs/framing.md](docs/framing.md#status-of-the-claims)). The ssh transport
+is tested only against a stand-in script, never a real ssh server (Not
+shown). Details, limits and what is measured:
 [docs/exchange-protocol.md](docs/exchange-protocol.md).
 
 ```bash
@@ -311,6 +371,16 @@ error, as for every command. A pulled change to a rune you have an
 uncommitted edit of is folded under it: your edit stays on disk,
 uncommitted, now on top of the pulled change, and `runes commit` records it
 without undoing anything pulled.
+
+- Names in the store's `.mailmap`, written on several replicas, merge as a
+  set of lines; one email given two names keeps the later one.
+- A pulled change that was amended (re-recorded with other content) is not
+  applied, nor anything depending on it; `sync --json` lists them under
+  `refused`.
+- A damaged or missing change file affects only that change: `log` marks it
+  `(invalid signature)` (a damaged signature) or `(change file unreadable)`,
+  `store doctor` lists it, and the next `runes pull` fetches it again from
+  the remote.
 
 ## What is measured
 
@@ -345,9 +415,15 @@ drifts from it.
 | `cache.cold-rebuild` | first `list` with no index | 6000 ms |
 | `list.all.after-rebuild` | first `list --all` with no index, every file newer than its change | 6500 ms |
 | `list.fresh.after-touch` | `runes list --fresh` after every file's mtime moved | 5000 ms |
+| `fold.one` | fold one pulled comment onto a rune holding a draft (in process) | 20 ms |
+| `apply.place-new` | place one pulled new rune (in process) | 20 ms |
+| `bulk.1000` | `runes edit` of 1000 runes in one transaction | 1000 ms |
 
-Not shown: targets with `gate=#false` in `benches/targets.kdl` (merge,
-fold, bulk edits) and the 1M-rune tier. The exchange (`sync.noop`,
+Known misses at this tier, gates left failing: `cache.catch-up-1000`
+measured about 350 ms p95 after the index performance pass, and `bulk.1000`
+about 3 s. The standard tier was not rerun on the final code, so other gates
+are Shown only as of their last run. Not shown: targets with `gate=#false`
+in `benches/targets.kdl` and the 1M-rune tier (never run). The exchange (`sync.noop`,
 `pull.100`, `push.100`) is gated at the small tier only; `pull.500` and
 `clone` are measured, not gated ([docs/exchange-protocol.md](docs/exchange-protocol.md)). Some gates above have missed
 in runs made while other work loaded the machine; those runs are recorded

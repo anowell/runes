@@ -33,6 +33,9 @@ record just that rune.
   `cargo test`. Reproduce a run with `RUNES_FUZZ_SEED` (printed on every
   run); `RUNES_FUZZ_TRIALS` and `RUNES_FUZZ_BUDGET_SECS` size it. Known
   engine bugs are counted against `core/tests/replica_fuzz.baseline.kdl`.
+  The fuzz of the whole CLI path (drafts, merge on save, real sync, files on
+  disk) is `seeded_sync_fuzz_full` in `cli/tests/sync_merge.rs`; it runs 2
+  trials by default (`RUNES_SYNC_FUZZ_FULL_SEED`, `_TRIALS`, `_ROUNDS`).
 - Tests never touch the real `~/.runes`: integration tests spawn every
   process through `cli/tests/support::TestEnv` (temp `HOME` and `RUNES_HOME`,
   `RUNES_TEST_GUARD=1`, which makes the binary exit 70 on the real home).
@@ -63,3 +66,7 @@ record just that rune.
   freshness, references, JSON output.
 - `docs/configuration.md`: global and local config keys.
 - `docs/exchange-protocol.md`: remotes, pull/push/sync, the wire protocol.
+- `docs/merge-protocol.md`: the merge rules (protocol v1), merge on save,
+  drafts and incoming changes.
+- `docs/framing.md` ends with the status table of the claims (Shown /
+  Decided / Not shown); update it when evidence changes.
