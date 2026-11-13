@@ -1,8 +1,15 @@
 //! The storage engine: one typed API over `pijul-core`, opened once per
 //! process. This module is the only code that names `pijul_core`.
 //!
-//! - Reads take no lock: sanakirja serializes pristine transactions across
-//!   processes and gives readers a consistent snapshot.
+//! - Plain reads (recorded text, history, log, line credits, store
+//!   position) use sanakirja read transactions: they take no lock and see a
+//!   consistent snapshot while a writer works.
+//! - Revision reads (`file_at`, `annotate` at a change, `file_versions`) and
+//!   `checkout` need pijul-core operations that only exist on mutable
+//!   transactions (unrecord, apply, output to a working copy). They run in
+//!   one that is never committed, which holds sanakirja's writer lock
+//!   (an exclusive file lock across processes) for as long as the read
+//!   takes: bounded by the file's own history, not the store's.
 //! - Writes (record, move, delete) need a [`WriteLock`]: an exclusive `flock`
 //!   on `<store>/.pijul/runes.lock`, held only around read-merge-record-apply,
 //!   never across an editor session. It protects the working copy and the
@@ -977,6 +984,11 @@ impl Engine {
 
     /// Paths the working copy changed, found by a full record that is not
     /// kept (stat cache first, then content). Deleted tracked files count.
+    /// pijul-core's record needs a mutable transaction (`RecordBuilder::record`
+    /// takes `T: ChannelMutTxnT`, record.rs:465), so this holds the
+    /// pristine's writer lock for a scan of the whole store: callers are
+    /// writers that hold the store's write lock anyway. Reports use
+    /// [`Engine::modified_paths`].
     pub fn changed_paths(&self) -> Result<Vec<PathBuf>> {
         let (txn, channel) = self.txn()?;
         let wc = WorkingCopy::from_root(&self.root);
@@ -1023,6 +1035,33 @@ impl Engine {
         }
         // Dropped without commit: nothing of this record is kept.
         drop(txn);
+        Ok(out.into_iter().collect())
+    }
+
+    /// [`Engine::changed_paths`] for reports, in a read transaction: never
+    /// takes the pristine's writer lock, so writers are not held up. It
+    /// compares every rune on disk with its recorded text (no stat cache),
+    /// so its cost grows with the store; a move shows as both paths.
+    pub fn modified_paths(&self) -> Result<Vec<PathBuf>> {
+        let mut on_disk = Vec::new();
+        walk_md(&self.root, &self.root, &mut on_disk)?;
+        let (txn, channel) = self.read_txn()?;
+        pause_point("read");
+        let mut out = BTreeSet::new();
+        for path in self.tracked_files()? {
+            if !self.root.join(&path).exists() {
+                out.insert(path);
+            }
+        }
+        for rel in on_disk {
+            let recorded = match Self::file_vertex(&txn, &internal(&rel)?)? {
+                Some(pos) => self.capture(&txn, &channel, pos)?.map(|cap| cap.text),
+                None => None,
+            };
+            if recorded.as_deref() != fs::read(self.root.join(&rel)).ok().as_deref() {
+                out.insert(rel);
+            }
+        }
         Ok(out.into_iter().collect())
     }
 
@@ -1378,6 +1417,7 @@ impl Engine {
     pub fn annotate(&self, path: &Path, at: Option<ChangeHash>) -> Result<Option<Annotated>> {
         let Some(at) = at else {
             let (txn, channel) = self.read_txn()?;
+            pause_point("read");
             let Some(pos) = Self::file_vertex(&txn, &internal(path)?)? else {
                 return Ok(None);
             };
@@ -1793,6 +1833,23 @@ fn crash_point(step: &str) {
         unsafe {
             libc::kill(libc::getpid(), libc::SIGKILL);
         }
+    }
+}
+
+/// Test hook: with `RUNES_TEST_PAUSE_AT=<step>` and
+/// `RUNES_TEST_PAUSE_DIR=<dir>`, the process creates `<dir>/paused` at that
+/// step and waits (at most 30 s) for `<dir>/go`, holding whatever it holds.
+fn pause_point(step: &str) {
+    if std::env::var("RUNES_TEST_PAUSE_AT").as_deref() != Ok(step) {
+        return;
+    }
+    let Some(dir) = std::env::var_os("RUNES_TEST_PAUSE_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let _ = fs::write(dir.join("paused"), "");
+    let started = std::time::Instant::now();
+    while !dir.join("go").exists() && started.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 

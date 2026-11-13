@@ -4940,19 +4940,13 @@ fn store_info(name: Option<String>) -> Result<()> {
     println!("  status {{");
     println!("    changes={}", position.changes);
     println!("    state=\"{}\"", position.state);
-    // Uncommitted runes
-    match engine.changed_paths() {
-        Ok(paths) if !paths.is_empty() => {
-            for p in &paths {
-                let rune_id = rune_id_from_store_path(p);
-                if let Some(id) = &rune_id {
-                    println!("    uncommitted \"{id}\" path=\"{}\"", p.display());
-                } else {
-                    println!("    uncommitted path=\"{}\"", p.display());
-                }
-            }
+    // Uncommitted runes, in a read transaction: a report never holds up
+    // writers.
+    for p in &engine.modified_paths()? {
+        match rune_id_from_store_path(p) {
+            Some(id) => println!("    uncommitted \"{id}\" path=\"{}\"", p.display()),
+            None => println!("    uncommitted path=\"{}\"", p.display()),
         }
-        _ => {}
     }
     println!("  }}");
     println!("}}");

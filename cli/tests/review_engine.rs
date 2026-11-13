@@ -4,8 +4,9 @@
 //! lock holder, and multi-rune commits in the log.
 
 use std::fs;
-use std::path::PathBuf;
-use std::process::Output;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 mod support;
 use runes_core::engine::Engine;
@@ -38,6 +39,10 @@ fn stdout(out: &Output) -> String {
 }
 
 impl Store {
+    fn cmd(&self) -> Command {
+        self.env.runes()
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         self.env.runes().args(args).output().unwrap()
     }
@@ -124,4 +129,76 @@ fn far_revision_keeps_changes_it_does_not_depend_on() {
     assert!(text.contains("status \"wip\""), "{text}");
     assert!(!text.contains("later 0"), "{text}");
     s.assert_clean();
+}
+
+/// Wait until `path` exists, at most `secs` seconds.
+fn wait_for(path: &Path, secs: u64) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(secs) {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+/// Wait for `child` at most `secs` seconds; `None` if it is still running.
+fn wait_child(child: &mut Child, secs: u64) -> Option<std::process::ExitStatus> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(secs) {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    None
+}
+
+/// Finding 5: a plain `show` (and `store info`) reads in a read transaction,
+/// so a writer records while one is stopped in the middle of its read.
+#[test]
+fn plain_reads_do_not_block_writers() {
+    let s = setup("reads-no-block");
+    let long = s.new_rune("Long history");
+    let other = s.new_rune("Other");
+    for i in 0..12 {
+        s.ok(&["comment", &format!("test:{long}"), "-m", &format!("c{i}")]);
+    }
+    for (n, read) in [
+        vec!["show".to_string(), format!("test:{long}")],
+        vec!["store".to_string(), "info".to_string(), "test".to_string()],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = s.env.home().join(format!("pause-{n}"));
+        fs::create_dir_all(&dir).unwrap();
+        let reader = s
+            .cmd()
+            .env("RUNES_TEST_PAUSE_AT", "read")
+            .env("RUNES_TEST_PAUSE_DIR", &dir)
+            .args(&read)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(wait_for(&dir.join("paused"), 10), "{read:?} never paused");
+        let mut writer = s
+            .cmd()
+            .args(["comment", &format!("test:{other}"), "-m", &format!("w{n}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let done = wait_child(&mut writer, 5);
+        fs::write(dir.join("go"), "").unwrap();
+        let reader = reader.wait_with_output().unwrap();
+        assert!(reader.status.success(), "{}", stderr(&reader));
+        let status = done.unwrap_or_else(|| {
+            let _ = writer.wait();
+            panic!("a writer waited more than 5 s behind a paused {read:?}")
+        });
+        assert!(status.success(), "{read:?}");
+    }
 }
