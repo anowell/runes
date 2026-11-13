@@ -13,6 +13,8 @@ const DOCS: &[&str] = &[
     "AGENTS.md",
     "docs/framing.md",
     "docs/schema.md",
+    "docs/configuration.md",
+    "docs/exchange-protocol.md",
 ];
 
 fn repo() -> PathBuf {
@@ -399,5 +401,121 @@ fn invocation_parsing() {
     assert_eq!(
         long_flags("--commit, -e or --no-commit; a-- b --x"),
         vec!["--commit", "--no-commit"]
+    );
+}
+
+/// The exit codes `docs/schema.md` and `README.md` name for pull, push and
+/// sync are the code's (`cli/src/sync.rs`), and every one the code has is
+/// documented.
+#[test]
+fn exit_codes_in_docs_match_the_code() {
+    let code = read("cli/src/sync.rs");
+    let mut table: Vec<(String, i32)> = code
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub const EXIT_"))
+        .filter_map(|rest| {
+            let (name, value) = rest.split_once(": i32 = ")?;
+            Some((name.to_string(), value.trim_end_matches(';').parse().ok()?))
+        })
+        .collect();
+    table.sort_by_key(|(_, n)| *n);
+    assert!(table.len() >= 6, "{table:?}");
+    let schema = read("docs/schema.md");
+    let section = schema
+        .split("\n### Exit codes")
+        .nth(1)
+        .expect("schema.md has an Exit codes section")
+        .split("\n### ")
+        .next()
+        .unwrap();
+    let documented: Vec<(i32, String)> = section
+        .lines()
+        .filter(|l| l.starts_with("| ") && !l.starts_with("| Exit"))
+        .filter_map(|l| {
+            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+            Some((
+                cells[1].parse().ok()?,
+                cells[2].trim_matches('`').to_string(),
+            ))
+        })
+        .collect();
+    let codes: Vec<i32> = documented.iter().map(|(n, _)| *n).collect();
+    let want: Vec<i32> = table.iter().map(|(_, n)| *n).collect();
+    assert_eq!(
+        codes, want,
+        "schema.md exit codes vs cli/src/sync.rs {table:?}"
+    );
+    // Each JSON code next to its exit is the one `error_kind` gives.
+    for (n, json_code) in &documented {
+        if json_code.starts_with('(') {
+            continue;
+        }
+        assert!(
+            code.contains(&format!("(\"{json_code}\", EXIT_")),
+            "exit {n}: `{json_code}` is no code in sync.rs"
+        );
+    }
+    // The README's list names the same codes.
+    let readme = read("README.md");
+    for n in &want {
+        assert!(
+            readme.contains(&format!("; {n} ")) || readme.contains(&format!(" {n} the")),
+            "README does not name exit {n}"
+        );
+    }
+}
+
+/// Every key the JSON tables of `docs/schema.md` name (a code span in a
+/// table row of the "JSON output" section) is written by the code as a JSON
+/// key somewhere: `"key"` appears in the CLI's or the core's sources.
+#[test]
+fn json_keys_in_schema_exist_in_the_code() {
+    let schema = read("docs/schema.md");
+    let section = schema
+        .split("\n## JSON output")
+        .nth(1)
+        .expect("schema.md has a JSON output section")
+        .split("\n## Listing width")
+        .next()
+        .unwrap();
+    let mut sources = String::new();
+    for dir in ["cli/src", "core/src"] {
+        rust_sources(&repo().join(dir), &mut sources);
+    }
+    let mut missing = Vec::new();
+    let mut checked = 0;
+    let mut by_command = false;
+    for line in section.lines().filter(|l| l.starts_with('|')) {
+        if line.starts_with("| Command") {
+            by_command = true;
+        } else if line.starts_with("| Key") || line.starts_with("| Exit") {
+            by_command = false;
+        }
+        // In the per-command table the first cell names commands.
+        let cells = if by_command {
+            line.splitn(3, '|').nth(2).unwrap_or("")
+        } else {
+            line
+        };
+        for span in code_spans(cells) {
+            let key = span.trim_end_matches('?');
+            let is_key = key.len() > 1
+                && key.starts_with(|c: char| c.is_ascii_lowercase())
+                && key.chars().all(|c| c.is_ascii_alphanumeric());
+            if !is_key {
+                continue;
+            }
+            checked += 1;
+            if !sources.contains(&format!("\"{key}\"")) {
+                missing.push(key.to_string());
+            }
+        }
+    }
+    missing.sort();
+    missing.dedup();
+    assert!(checked > 60, "only {checked} keys read");
+    assert!(
+        missing.is_empty(),
+        "keys documented but never written: {missing:?}"
     );
 }

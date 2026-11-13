@@ -11,7 +11,10 @@
 
 ```text
 ~/.runes/stores/
-  proj/                               # store (Pijul)
+  proj/                               # store
+    .pijul/                           # the engine's data: changes, pristine, Runes' markers
+    .mailmap                          # canonical email -> display name
+    .runes/keys/                      # key claims (one per person and machine)
     myproject/                        # project directory
       0bc/                            # bucket started 2026-11-12
         a3xk7--fix-login-bug.md       # task (id: myproject-a3xk7)
@@ -60,7 +63,7 @@ Index (not canonical, rebuildable; `core/src/index/`):
 
 ```text
 ~/.runes/cache/
-  <store>.index.sqlite        # sqlite, WAL; schema version (9) in PRAGMA user_version
+  <store>.index.sqlite        # sqlite, WAL; schema version (10) in PRAGMA user_version
   <store>.index.sqlite.lock   # serializes index writers
 ```
 
@@ -257,7 +260,7 @@ paths a pull accepts):
   `$RUNES_HOME/keys/<email>-<tag>` and `.pub`
   ([configuration.md](configuration.md#keys)).
 - `.kinds/` at the root or in a project: `schema.kdl` and `<kind>.md`
-  templates.
+  templates. Known gap: `runes commit` does not record files under `.kinds/`.
 
 Each change records its authors, inside its hash: a person's entry
 `{name, email, key}` (key: their ed25519 public key on that machine), and
@@ -297,8 +300,9 @@ and then, months later, archived or superseded by a newer one. Both can be
 depended on and related to like any other rune, so several tasks can point at
 one guiding decision instead of repeating it.
 
-A project or store declares further kinds in `.kinds/schema.kdl`, or by dropping
-a `<kind>.md` template into `.kinds/`. Custom kinds take the work-item template
+A project or store declares further kinds with a `kind "<name>"` node in
+`.kinds/schema.kdl`; a `<kind>.md` template in `.kinds/` only sets the body of a
+kind that is declared (or built in). Custom kinds take the work-item template
 and substates unless configured otherwise.
 
 ### States
@@ -334,13 +338,19 @@ written with the old vocabulary.
 (rn-eg2, rn-7up):
 
 - A bare ID (`rn-abc12`) names a rune of the **same store**, in any of its
-  projects. `new` and `edit` check that it exists when they add it; a
-  reference that was already there is not checked again (its target may have
-  been deleted since).
+  projects. `new` and `edit` check that it exists and was not deleted when
+  they add it; a reference that was already there is not checked again (its
+  target may have been deleted since). A rune cannot reference itself, and a
+  `dep` that would close a cycle of deps is refused, naming the chain
+  (`cli/tests/blackbox_findings.rs::self_references_and_dep_cycles_are_refused`).
 - `<store>:<id>` names a rune of **another store**. It is free text: never
-  checked, never rewritten (a store is the access boundary). The store's own
-  name is dropped on input, so `proj:rn-abc12` in store `proj` is written
-  `rn-abc12`.
+  checked, never rewritten, and never blocks (a store is the access
+  boundary). The store's own name is dropped on input, so `proj:rn-abc12` in
+  store `proj` is written `rn-abc12`.
+- Values that flags write into the frontmatter (`--label`, `--status`,
+  `--assignee`, `--dep`, `--relation`, `--milestone`) cannot hold a double
+  quote, a backslash or a control character: fields are read as plain quoted
+  strings (`flag_values_that_would_break_the_frontmatter_are_refused`).
 - Relation kinds are a fixed list; any other kind is rejected where a
   relation is written. `related`, which older stores hold, is accepted and
   written as `relates`.
@@ -354,7 +364,10 @@ written with the old vocabulary.
 | `informs` | this rune is context for the target | `informed-by` |
 | `relates` | loosely related | `relates` |
 
-Only `dep` feeds `blocked` / `--ready`; relations never block.
+Only `dep` feeds `blocked` / `--ready`; relations never block. A dep blocks
+while its target is not `closed`, or is missing from this store; a dep on a
+deleted rune or on another store's rune never blocks
+(`foreign_and_deleted_deps_do_not_block`).
 
 Incoming references come from the index (table `rune_links`, plus
 `rune_deps`), so `show` lists them without reading other files. They match
@@ -382,7 +395,8 @@ included.
 - stdout carries **exactly one JSON object** and nothing else; prose, hints
   and notes go to stderr. With `--json` nothing opens an editor (`-e` is an
   error) and nothing prompts.
-- Every object has `"schema": 1` first. A change to any shape below bumps it.
+- Every object has `"schema": 1` first. Adding a key is not a shape change;
+  removing or retyping one bumps the schema number.
 - **Collections** (`list`, `search`, `log`, `store list`,
   `store remote list`, `config list`): `{"schema", "items", "total",
   "offset", "limit"}`; `limit` is null when there is none.
@@ -426,17 +440,17 @@ included.
 
 | Command | Shape |
 |---------|-------|
-| `show` | RuneSummary + `milestone`, `deps` (`[{id, status}]`), `relations` (`[{kind, id, status}]`), `incoming` (`[{kind, id, status}]`, kinds as in [References](#references)), `fields` (other frontmatter lines, as written), `revision` (with `--revision`, else null), `createdBy` and `updatedBy` (the rune's first and last change, as of `--revision`: `{revision, time, authors, verification}` as in `log`; null for a draft), `body`. A file that does not parse: its summary + `body` (the raw text). |
+| `show` | RuneSummary + `milestone`, `deps` (`[{id, status, deleted}]`), `relations` (`[{kind, id, status, deleted}]`), `incoming` (`[{kind, id, status, deleted}]`, kinds as in [References](#references); `status` null for another store's rune or a missing one, `deleted` true when the target is a tombstone, whose status is its last one), `fields` (other frontmatter lines, as written), `revision` (with `--revision`, else null), `createdBy` and `updatedBy` (the rune's first and last change, as of `--revision`: `{revision, time, authors, verification}` as in `log`; null for a draft), `body`. A file that does not parse: its summary + `body` (the raw text). |
 | `new` | RuneSummary + `committed` |
 | `edit`, `comment`, `archive`, `restore` | RuneSummary + `committed`, `merge` (null, or `{merged, draftKept, resolutions, conflicts: [{area, reason, prompt}]}` when the save merged with changes recorded meanwhile or kept another writer's draft; `docs/merge-protocol.md`, "On save") |
-| `move` | RuneSummary of the moved rune + `committed`, `previousId`, `rewritten` (ids of the runes whose references were rewritten) |
+| `move` | RuneSummary of the moved rune + `committed`, `previousId`, `rewritten` (ids of the runes whose references were rewritten), `merge` (as for `edit`) |
 | `delete` | `id`, `store`, `path`, `relPath`, `deleted` (true), `tombstone` (true for a committed rune, whose file stays; false for a discarded draft), `committed` |
-| `commit` | `store`, `scope`, `committed`, `reassigned` (`[{from, to}]`: drafts given a fresh id because a recorded rune took theirs meanwhile) |
+| `commit` | `store`, `scope`, `committed`, `reassigned` (`[{from, to}]`: drafts given a fresh id because a recorded rune took theirs meanwhile), `skipped` (`[{path, id, reason, restored}]`: files not recorded — a recorded rune's file removed by hand is written back (`restored` true; use `runes delete`), a file that does not parse or is not valid KDL, one whose name carries another id, one outside the layout; `cli/tests/commit_screen.rs`) |
 | `list --kind milestones` | collection of `id`, `kind`, `status`, `title`, `assignee`, `labels`, `store`, `project`, `path`, `relPath`, `archived`, `children` (`{total, closed, wip, todo, completePct}`) |
-| `log` | collection of `revision`, `time`, `authors`, `verification`, `message`, `runes` (ids); with `--section`: `revision`, `time`, `message`, `diff` (lines). `authors`: `[{name, email}]`, the person as the store's key claims attribute them, then `{name, role: "agent"}` when an agent acted for them. `verification`: `{state}`, `state` one of `signed` (with `person`), `unsigned`, `invalid` (with `reason`), `bookkeeping` |
+| `log` | collection of `revision`, `time`, `authors`, `verification`, `message`, `runes` (ids); with `--section`: `revision`, `time`, `message`, `diff` (lines). `authors`: `[{name, email}]`, the person as the store's key claims attribute them, then `{name, role: "agent"}` when an agent acted for them. `verification`: `{state}`, `state` one of `signed` (with `person`), `unsigned`, `invalid` (with `reason`), `unreadable` (with `reason`: the change file is damaged or missing; `runes pull` fetches it again), `bookkeeping` |
 | `diff` | `id`, `store`, `path`, `relPath`, `revision`, `from`, `to`, `changed`, `diff` (unified text) |
 | `pull`, `push`, `sync` | `store`, `remote`, `pulled`, `pushed`, `signed`, `conflicts` (ids), `draftsKept` (ids), `signatureProblems`, `refused` (pulled changes not applied, with why), `repaired`, `merge` (null when nothing was pulled, else `merged`, `draftKept`, `resolutions`, `conflicts`); a failure adds `error` (above) beside what did succeed |
-| `store clone` | `name`, `path`, `url`, `remote` (`origin`), `fetched`, `default`, `cloned` (true); a URL a store already has is pulled instead: the `pull` fields + `name`, `path`, `url`, `cloned` (false) |
+| `store clone` | `name`, `path`, `url`, `remote` (`origin`), `fetched`, `default`, `cloned` (true); a URL a store already has is pulled instead: the fields of a pull + `name`, `path`, `url`, `cloned` (false) |
 | `store publish` | `store`, `remote`, `url`, `pushed`, `signed` |
 | `store remote add` | `store`, `name`, `url` |
 | `store remote remove` | `store`, `name`, `removed` |
@@ -445,11 +459,52 @@ included.
 | `store info` | `name`, `path`, `engine`, `changes`, `state`, `uncommitted` (`[{id, relPath}]`) |
 | `store init` | `name`, `path`, `default` |
 | `store remove` | `name`, `path`, `removed` (false: Runes never deletes a store), `message` |
-| `store doctor` | `store`, `migrated`, `indexRebuilt`, `draftsPruned` |
-| `store doctor --from-jj`, `--rollback`, finishing an interrupted conversion | `store`, `action` (`dry-run`, `migrated`, `rolled-back`, `undone`, `resumed`); `dry-run`: `plan` (text); `migrated`: `plan`, `seconds`, `verified` (`{runes, otherFiles, changes, directoryChanges, droppedCopies, historyChecked, sampledTexts, samples}`), `backup`; `rolled-back`: `path`, `keptNewStore` (null, or where a new store with unrecorded edits was kept); `undone` (`--rollback` after a finished conversion): `path`, `keptNewStore`; `resumed`: `backup` (`cli/tests/migrate_jj.rs::cli_migrate_json`) |
+| `store doctor` | `store`, `migrated`, `indexRebuilt`, `draftsPruned`, `problems` (as `commit`'s `skipped`), `changeFiles` (`[{hash, state, reason}]`, `state` `damaged` or `signature-damaged`; `cli/tests/damaged_changes.rs`) |
+| `store doctor --from-jj`, `--rollback`, finishing an interrupted conversion | `store`, `action` (`dry-run`, `migrated`, `rolled-back`, `undone`, `resumed`); `dry-run`: `plan` (below); `migrated`: `plan`, `seconds`, `verified` (`{runes, otherFiles, changes, directoryChanges, droppedCopies, historyChecked, sampledTexts, samples}`), `backup`; `rolled-back`: `path`, `keptNewStore` (null, or where a new store with unrecorded edits was kept); `undone` (`--rollback` after a finished conversion): `path`, `keptNewStore`; `resumed`: `backup` (`cli/tests/migrate_jj.rs::cli_migrate_json`) |
 | `config list` | collection of `key`, `value`, `source` |
-| `config get`, `set`, `unset` | `key`, `value` (null after `unset`), `source` |
+| `config get`, `set`, `unset` | `key`, `value` (null after an unset), `source` |
 | `quickstart` | `audience`, `text` |
+
+### Exit codes
+
+Every command: 0 success, 1 failure, 2 usage error. `pull`, `push` and
+`sync` add:
+
+| Exit | JSON `error.code` | Meaning |
+|------|-------------------|---------|
+| 3 | (none) | done, with conflicts left, here or reported by the remote |
+| 4 | `unreachable` | the remote cannot be reached (ssh failed, or no store at a local path) |
+| 5 | `no-remote-runes` | the far side has no `runes` |
+| 6 | `protocol` | another protocol version, another store, or garbage from the peer |
+| 7 | `closed` | the peer closed the connection |
+| 8 | `no-remote` | the store has no remote |
+
+A test (`exit_codes_in_docs_match_the_code` in `cli/tests/docs.rs`) checks
+this table against `cli/src/sync.rs`.
+
+### Migration plan
+
+`store doctor <store> --from-jj --dry-run --json` (feature `migrate-jj`)
+prints `{schema, store, action: "dry-run", plan}`; a real run prints the same
+`plan` beside `seconds`, `verified` and `backup`. The human plan goes to
+stderr. `plan`:
+
+| Key | Value |
+|-----|-------|
+| `opHead` | the jj operation the plan was made from (a real run refuses if it moved) |
+| `commits`, `mergeCommits` | main-line commits to replay; how many are merges (diffed against their first parent) |
+| `runes`, `projects`, `epochYear` | counts after the replay; the new store's epoch year |
+| `buckets` | `[{project, bucket, entries}]` |
+| `moves`, `movesOntoReusedPaths` | renames replayed as moves; moves onto a path another rune left in the same commit (recorded as edits) |
+| `duplicates` | `{staleCopies: [{id, commit}], distinct: [{id, newId, commit}]}` (`commit` 1-based on the main line) |
+| `staleCopiesDropped` | paths of stale copies in the last commit, not carried over |
+| `otherFiles`, `dsStoreDropped` | non-rune files kept; `.DS_Store` files dropped |
+| `offLine` | `[{commit, change, merged}]`: commits off the main line, left in the backup |
+| `uncommitted` | `{choice, files}`: `choice` is `refuse`, `carry` or `leave` (the `--uncommitted` given); `files` is `[{path, kind, carry, leave}]`, `kind` `modified`, `added` or `deleted`, `carry`/`leave` what each choice does with that file |
+| `config` | `{path, dropsBackend}`: the global config, and whether the run removes the store's `backend` key |
+| `refusals` | `[{reason, message, paths?}]`, empty when a real run with these flags would go ahead: `uncommitted` (files and no choice), `paths` (paths a store may not hold; `paths` lists them), `backups` (the backup directory is not writable) |
+
+Test: `cli/tests/migrate_jj.rs::cli_migrate_json`.
 
 ## Listing width
 
@@ -467,18 +522,26 @@ Tests: `list_fits_width_60` … `_200`, `list_not_truncated_when_piped`,
 
 - Milestone containers are directories with a `_milestone.md` control doc.
 - Child rune docs live in the same directory (`runes new --parent
-  <milestone-id>`, `runes move --parent`); the `milestone` field links a rune
-  to a milestone without moving it.
+  <milestone-id>`, `runes move --parent`; `--parent` naming any other rune is
+  refused); the `milestone` field links a rune to a milestone without moving
+  it.
 - `list --kind milestones` counts the runes in each milestone's container by
   state (`children` in JSON; `count_milestone_children` in `cli/src/main.rs`).
   Runes linked only by the `milestone` field are not counted. Nothing changes
   a milestone's status from its children's.
 - Archiving sets `archived #true` in the frontmatter (a milestone's children
   too); nothing moves. Archived runes are hidden from `list` and `search`
-  unless `--archived` or `--with-archived` is given.
-- Deleting a committed rune leaves a tombstone: `archived #true` and
+  unless `--archived` or `--with-archived` is given. There is no unarchive
+  command: remove the `archived #true` line from the file and `runes commit
+  <id>` (`unarchive_by_hand_as_documented`; a milestone's children are not
+  unarchived with it).
+- `runes delete --force` of a committed rune leaves a tombstone (`--force` is
+  required for a recorded rune, not for a draft): `archived #true` and
   `deleted #true`, the file kept and the deletion recorded as an edit
   (removing the file diverges between replicas; `docs/merge-protocol.md`).
+  A rune file removed by hand is not recorded as a deletion: `runes commit`
+  writes it back from history and says to use `runes delete`
+  (`cli/tests/commit_screen.rs`).
   A tombstone is hidden from `list` and `search` even with `--archived` or
   `--with-archived`; `--with-deleted` shows it, marked `[deleted]` (JSON
   `deleted: true`). Its id stays taken, `show <id>` still shows it with a
