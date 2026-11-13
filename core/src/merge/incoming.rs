@@ -819,6 +819,14 @@ fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
             }
             (Some(old), Some(new)) => {
                 let text = match (draft, before) {
+                    // The fold works on text: a draft that is not UTF-8
+                    // stays byte for byte (review L8).
+                    (Some(draft), _) if std::str::from_utf8(draft).is_err() => {
+                        plan.out
+                            .unplaced
+                            .push((PathBuf::from(old), "the draft is not UTF-8 text".into()));
+                        continue;
+                    }
                     (Some(draft), Some(old_text)) => {
                         let folded = fold(engine, old, from, old_text, draft, &mut plan)?;
                         plan.out.folded.push(PathBuf::from(new));

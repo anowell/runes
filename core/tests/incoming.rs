@@ -600,3 +600,24 @@ fn repair_error_does_not_wedge_the_store() {
     assert_eq!(rs[1].read(PATH), rs[2].read(PATH));
     assert!(rs[1].root.join(NEW_FAR).is_file());
 }
+
+/// Review L8: a draft that is not UTF-8 text is never folded (the fold
+/// works on text and would write replacement characters back): its bytes
+/// stay as they are and the file is listed as unplaced.
+#[test]
+fn non_utf8_draft_is_kept_byte_for_byte() {
+    let rs = stores("fold-binary", 1);
+    let r = &rs[1];
+    let mut draft = r.read(PATH).into_bytes();
+    draft.extend_from_slice(b"\nbad bytes \xff\xfe end\n");
+    std::fs::write(r.root.join(PATH), &draft).unwrap();
+    rs[0].edit(|t| comment(t, "incoming comment"), "origin", T0 + 10);
+    let out = incoming(r, &rs[0]);
+    assert_eq!(std::fs::read(r.root.join(PATH)).unwrap(), draft);
+    assert!(
+        out.unplaced.iter().any(|(p, _)| p == Path::new(PATH)),
+        "{:?}",
+        out.unplaced
+    );
+    assert!(r.recorded(PATH).contains("incoming comment"));
+}
