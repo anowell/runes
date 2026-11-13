@@ -108,3 +108,92 @@ pub(crate) fn raw_is_alive(txn: &Txn, channel: &Channel, v0: Position<ChangeId>)
 
 /// The message of a store's root change.
 pub(crate) const ROOT: &str = ROOT_MESSAGE;
+
+impl Engine {
+    /// Hashes of the changes touching `path`'s file, oldest first (its own
+    /// history, across moves; see [`Engine::history`]).
+    pub(crate) fn raw_history(&self, path: &Path) -> Result<Vec<Hash>> {
+        Ok(self
+            .history_ids(path)?
+            .into_iter()
+            .map(|(_, h)| h)
+            .collect())
+    }
+
+    /// Record `text` as the content of the tracked file `path` against
+    /// `channel`, from memory (the working copy is not read), and save the
+    /// change file. Not applied anywhere. `None` when nothing differs.
+    pub(crate) fn raw_record_text(
+        &self,
+        txn: &Txn,
+        channel: &Channel,
+        path: &str,
+        text: &[u8],
+        meta: &ChangeMeta,
+    ) -> Result<Option<Hash>> {
+        let mem = pc::working_copy::memory::Memory::new();
+        let mut prefix = String::new();
+        let parts: Vec<&str> = path.split('/').collect();
+        for part in &parts[..parts.len() - 1] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            mem.add_dir(&prefix);
+        }
+        mem.add_file(path, text.to_vec());
+        let mut builder = pc::RecordBuilder::new();
+        builder.ignore_missing = true;
+        builder.force_rediff = true;
+        builder
+            .record(
+                txn.clone(),
+                pc::Algorithm::default(),
+                false,
+                &pc::DEFAULT_SEPARATOR,
+                channel.clone(),
+                &mem,
+                &self.changes,
+                path,
+                1,
+            )
+            .map_err(|err| Error::new(format!("record: {err}")))?;
+        let recorded = builder.finish();
+        if recorded.actions.is_empty() {
+            return Ok(None);
+        }
+        let actions = recorded
+            .actions
+            .into_iter()
+            .map(|a| {
+                a.globalize(&*txn.read())
+                    .map_err(|err| Error::new(format!("globalize: {err}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let contents = std::mem::take(&mut *recorded.contents.lock());
+        let header = ChangeHeader {
+            message: meta.message.clone(),
+            description: meta.batch.as_ref().map(|tag| format!("batch {tag}")),
+            timestamp: match meta.timestamp {
+                Some(secs) => timestamp(secs),
+                None => now(),
+            },
+            authors: meta.authors.iter().map(Author::to_pijul).collect(),
+        };
+        let mut change =
+            Change::make_change(&*txn.read(), channel, actions, contents, header, Vec::new())
+                .map_err(|err| Error::new(format!("make change: {err}")))?;
+        let hash = self
+            .changes
+            .save_change(&mut change, |_, _| {
+                Ok::<_, pc::changestore::filesystem::Error>(())
+            })
+            .map_err(|err| Error::new(format!("save change: {err}")))?;
+        Ok(Some(hash))
+    }
+}
+
+/// Test hook: `RUNES_TEST_CRASH_AT=<step>` kills the process at `step`.
+pub(crate) fn raw_crash_point(step: &str) {
+    crash_point(step)
+}

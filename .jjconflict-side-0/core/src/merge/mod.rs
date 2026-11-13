@@ -21,6 +21,7 @@ mod comments;
 mod fields;
 mod graph;
 mod history;
+mod save;
 #[doc(hidden)]
 pub mod testing;
 
@@ -37,6 +38,8 @@ use pc::{Hash, MutTxnT, MutTxnTExt};
 use pijul_core as pc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+pub use save::{save, Base, Edit, Saved};
 
 /// The merge protocol this build implements. A rule change is a version
 /// bump; a replica never overrides a resolution made by a newer version.
