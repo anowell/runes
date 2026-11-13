@@ -89,7 +89,13 @@ fn device(_: &Path) -> Option<u64> {
 }
 
 /// The plan as the dry run prints it (counts and ids, no rune content).
-pub fn describe(history: &History, plan: &Plan, wc: &[Change], params: &Params) -> String {
+pub fn describe(
+    history: &History,
+    plan: &Plan,
+    wc: &[Change],
+    params: &Params,
+    refused: &[String],
+) -> String {
     let mut out = String::new();
     let projects: std::collections::BTreeSet<&str> =
         plan.buckets.iter().map(|(p, _, _)| p.as_str()).collect();
@@ -200,6 +206,16 @@ pub fn describe(history: &History, plan: &Plan, wc: &[Change], params: &Params) 
             .config
             .map_or("no global config".into(), |p| p.display().to_string())
     );
+    if !refused.is_empty() {
+        let _ = writeln!(
+            out,
+            "paths a rune store may not hold: {} (the run refuses; rename or remove them in jj first)",
+            refused.len()
+        );
+        for path in refused {
+            let _ = writeln!(out, "  {}", crate::authorship::escape(path));
+        }
+    }
     out
 }
 
@@ -264,7 +280,21 @@ pub fn migrate(params: &Params, hooks: &mut Hooks) -> Result<Outcome> {
     } else {
         None
     };
-    let plan_text = describe(&history, &plan, &wc, params);
+    let refused = plan.refused_paths(wc_step.as_ref());
+    let plan_text = describe(&history, &plan, &wc, params, &refused);
+    if !refused.is_empty() && !params.dry_run {
+        let shown: Vec<String> = refused
+            .iter()
+            .take(10)
+            .map(|p| crate::authorship::escape(p))
+            .collect();
+        return Err(Error::new(format!(
+            "{} path(s) in the jj history are ones a rune store may not hold, so the new store could not be cloned or pushed: {}{}; rename or remove them in jj, then run again (--dry-run lists them all)",
+            refused.len(),
+            shown.join(", "),
+            if refused.len() > 10 { ", ..." } else { "" }
+        )));
+    }
     if params.dry_run {
         return Ok(Outcome {
             plan_text,

@@ -287,6 +287,150 @@ fn migrate_linear_history_roundtrip() {
     assert!(engine.changed_paths().unwrap().is_empty());
 }
 
+/// A migrated store passes the exchange's checks (rn-esd): a clone takes
+/// every path it holds under the store allow-rule and ends equal, and each
+/// change is either a replayed one (unsigned, by people) or one of Runes'
+/// own bookkeeping changes as Runes builds them now (path, message and
+/// timestamp included), never one that only claims to be.
+#[test]
+fn migrated_store_clones_under_the_allow_rule_and_its_bookkeeping_is_genuine() {
+    use runes_core::engine::{KnownKeys, Verdict};
+    use runes_core::exchange::{self, ReportConflicts, Server};
+    let home = Home::new("clone");
+    mixed_store(&home);
+    migrate(&home, Opts::default()).unwrap();
+    let engine = Engine::open(&home.store()).unwrap();
+    let epoch = engine.store_id().unwrap().epoch_year;
+    for path in files(&home).keys() {
+        assert!(
+            runes_core::engine::store_paths::allowed(path, epoch),
+            "{path}"
+        );
+    }
+
+    let dest = home.root.join("stores/copy");
+    let mut server = Server::new(engine.root(), false, Box::new(ReportConflicts));
+    exchange::clone(&dest, &mut server, "origin", &ReportConflicts).unwrap();
+    let copy = Engine::open(&dest).unwrap();
+    assert_eq!(copy.checkout().unwrap(), engine.checkout().unwrap());
+    let mut theirs = copy.change_set().unwrap();
+    let mut ours = engine.change_set().unwrap();
+    theirs.sort();
+    ours.sort();
+    assert_eq!(theirs, ours);
+
+    let shown: Vec<_> = engine.log(usize::MAX, false).unwrap();
+    let known = KnownKeys::new();
+    let mut bookkeeping = 0;
+    for hash in &ours {
+        let verdict = engine.verify(*hash, &known).unwrap();
+        if shown.iter().any(|c| c.hash == *hash) {
+            assert_eq!(verdict, Verdict::Unsigned, "{hash}");
+        } else {
+            assert_eq!(verdict, Verdict::Bookkeeping, "{hash}");
+            assert!(engine.is_bookkeeping(*hash).unwrap());
+            bookkeeping += 1;
+        }
+        // The clone judges each change the same way.
+        assert_eq!(copy.verify(*hash, &known).unwrap(), verdict, "{hash}");
+    }
+    // Root, `.mailmap`, projects `rn` and `how`, bucket `rn/031`.
+    assert_eq!(bookkeeping, 5);
+}
+
+/// `.mailmap` in a migrated store comes from the same fixed-content change
+/// a fresh store of that id makes for it (rn-esd review finding 8), so
+/// `runes commit` does not add a second one and two replicas that write it
+/// first edit one file. jj's text is an edit on top.
+#[test]
+fn migrated_mailmap_is_the_fixed_content_change() {
+    use runes_core::engine::store_paths::{bookkeeping_entry, CLAIMS_DIR_TIMESTAMP};
+    let home = Home::new("mailmap");
+    mixed_store(&home);
+    migrate(&home, Opts::default()).unwrap();
+    let engine = Engine::open(&home.store()).unwrap();
+    let mailmap = Path::new(".mailmap");
+    let history = engine.history(mailmap, usize::MAX).unwrap();
+    let first = history.last().unwrap();
+    assert_eq!(first.message, "runes: file .mailmap");
+    assert_eq!(first.timestamp, CLAIMS_DIR_TIMESTAMP);
+    assert!(engine.is_bookkeeping(first.hash).unwrap());
+    assert_eq!(history.len(), 2, "the fixed change, then jj's text");
+    assert_eq!(history[0].message, "new rn-abc");
+    assert_eq!(fs::read(home.store().join(".mailmap")).unwrap(), b"x <y>\n");
+
+    // What `runes commit` would do finds the change already there.
+    let id = engine.store_id().unwrap();
+    let (message, secs) = bookkeeping_entry(".mailmap", id.epoch_year).unwrap();
+    let before = engine.change_set().unwrap().len();
+    let lock = engine.lock_write().unwrap();
+    assert_eq!(
+        engine.ensure_file(&lock, mailmap, &message, secs).unwrap(),
+        first.hash
+    );
+    drop(lock);
+    assert_eq!(engine.change_set().unwrap().len(), before);
+
+    // A fresh store with the same id makes the identical change.
+    let fresh_root = home.root.join("stores/fresh");
+    fs::create_dir_all(&fresh_root).unwrap();
+    let fresh = Engine::init_with_id(&fresh_root, &id).unwrap();
+    let lock = fresh.lock_write().unwrap();
+    assert_eq!(
+        fresh.ensure_file(&lock, mailmap, &message, secs).unwrap(),
+        first.hash
+    );
+}
+
+/// Paths the store allow-rule refuses (a non-ASCII slug, a file a store
+/// may not hold, even one deleted later) stop the migration before
+/// anything is built, naming each; the dry run lists them.
+#[test]
+fn migrate_refuses_paths_a_store_may_not_hold() {
+    let home = Home::new("refused");
+    let mut jj = JjBuilder::init(&home.store()).unwrap();
+    jj.commit(
+        ANN,
+        T0,
+        "new",
+        &[
+            ("rn/abc--ok.md", Some(&rune("task", "rn-abc", "Ok", ""))),
+            ("rn/bcd--café.md", Some(&rune("task", "rn-bcd", "Café", ""))),
+            ("rn/notes.txt", Some(b"scratch\n")),
+            ("README.md", Some(b"hi\n")),
+        ],
+    )
+    .unwrap();
+    jj.commit(ANN, T0 + 60, "tidy", &[("rn/notes.txt", None)])
+        .unwrap();
+    jj.finish().unwrap();
+    let before = tree_checksum(&home.store()).unwrap();
+
+    let dry = migrate(
+        &home,
+        Opts {
+            dry_run: true,
+            ..Opts::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        dry.plan_text.contains("paths a rune store may not hold: 3"),
+        "{}",
+        dry.plan_text
+    );
+    for path in ["README.md", "rn/031/bcd--café.md", "rn/notes.txt"] {
+        assert!(dry.plan_text.contains(&format!("  {path}\n")), "{path}");
+    }
+
+    let err = migrate(&home, Opts::default()).err().unwrap().to_string();
+    assert!(err.contains("3 path(s)"), "{err}");
+    assert!(err.contains("rn/notes.txt"), "{err}");
+    assert_eq!(tree_checksum(&home.store()).unwrap(), before);
+    assert!(!cutover::migrating_path(&home.store()).exists());
+    assert!(!home.backups().exists());
+}
+
 #[test]
 fn migrate_moves_found_by_frontmatter_id() {
     let home = Home::new("moves");

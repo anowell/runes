@@ -29,6 +29,10 @@
 //!   rune (else the newer path); the other is dropped.
 //! - **Other files** keep their paths and bytes; `.DS_Store` files are
 //!   dropped.
+//! - **Paths a store may not hold** (the allow-rule of rn-esd, e.g. a
+//!   non-ASCII slug or a stray `notes.txt`) are listed by
+//!   [`Plan::refused_paths`]; the migration stops on any, naming them, so
+//!   they are renamed or removed in jj first.
 
 use super::refs;
 use super::{Blobs, Change, CommitIn};
@@ -108,6 +112,36 @@ impl Plan {
         self.state
             .as_ref()
             .map_or(0, |s| s.keys.iter().filter(|k| !k.paths.is_empty()).count())
+    }
+
+    /// Paths the replay would create (written or moved to, in any step,
+    /// with their directories) that a rune store may not hold
+    /// ([`crate::engine::store_paths::allowed`]). Any one makes the store
+    /// refuse a clone, and a push that sends the change creating it, so the
+    /// migration stops before building. Paths later deleted count too: a
+    /// push sends history in batches, each checked on its own.
+    pub fn refused_paths<'s>(&'s self, extra: impl IntoIterator<Item = &'s Step>) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        for step in self.steps.iter().chain(extra) {
+            for op in &step.ops {
+                let path = match op {
+                    Op::Write { path, .. } | Op::Move { to: path, .. } => path,
+                    Op::Delete(_) => continue,
+                };
+                let mut prefix = String::new();
+                for part in path.split('/') {
+                    if !prefix.is_empty() {
+                        prefix.push('/');
+                    }
+                    prefix.push_str(part);
+                    if !crate::engine::store_paths::allowed(&prefix, self.epoch_year) {
+                        out.insert(prefix);
+                        break;
+                    }
+                }
+            }
+        }
+        out.into_iter().collect()
     }
 
     /// jj paths in the final tree that are stale copies (dropped).

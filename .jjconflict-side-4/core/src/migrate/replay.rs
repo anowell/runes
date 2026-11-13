@@ -3,7 +3,7 @@
 use super::plan::{materialize, Op, Plan, Step};
 use super::{authors, Blobs, CommitIn};
 use crate::engine::{ChangeHash, ChangeMeta, Engine, StoreId, WriteLock};
-use crate::identity::Identity;
+use crate::identity::{Identity, MAILMAP_FILE};
 use crate::layout::{self, Bucket};
 use crate::{Error, Result};
 use std::collections::HashSet;
@@ -52,6 +52,23 @@ impl<'a> Replayer<'a> {
         }
         layout::prepare(self.engine, &self.lock, Path::new(path))?;
         self.prepared.insert(dir);
+        Ok(())
+    }
+
+    /// `.mailmap` comes from the fixed-content change Runes makes for it
+    /// (rn-esd review finding 8), as `runes commit` does, so a migrated
+    /// store and a fresh one create it the same way; jj's text is then
+    /// recorded as an edit of the empty file.
+    fn prepare_mailmap(&self) -> Result<()> {
+        let path = Path::new(MAILMAP_FILE);
+        if self.engine.is_tracked(path)? {
+            return Ok(());
+        }
+        if let Some((message, secs)) =
+            crate::engine::store_paths::bookkeeping_entry(MAILMAP_FILE, self.epoch_year)
+        {
+            self.engine.ensure_file(&self.lock, path, &message, secs)?;
+        }
         Ok(())
     }
 
@@ -104,6 +121,9 @@ impl<'a> Replayer<'a> {
                     paths.extend(self.prune(from)?);
                 }
                 Op::Write { path, content } => {
+                    if path == MAILMAP_FILE {
+                        self.prepare_mailmap()?;
+                    }
                     self.prepare(path)?;
                     let full = root.join(path);
                     if let Some(parent) = full.parent() {
