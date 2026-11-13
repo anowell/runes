@@ -396,9 +396,19 @@ fn concurrent_pushes_both_land() {
             m.new_rune(&format!("Replica {i} rune {k}"));
         }
     }
+    // Both pushes reach the hub's `put` before either takes its lock (one
+    // over a local path, one over ssh), so their applies overlap for certain.
+    let barrier = hub.env.join("put-barrier");
+    fs::create_dir_all(&barrier).unwrap();
     let children: Vec<_> = others
         .iter()
-        .map(|m| m.cmd(&["push"]).stdout(Stdio::piped()).spawn().unwrap())
+        .map(|m| {
+            m.cmd(&["push"])
+                .env("RUNES_TEST_PUT_BARRIER", &barrier)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
         .collect();
     for child in children {
         let out = child.wait_with_output().unwrap();
@@ -408,6 +418,7 @@ fn concurrent_pushes_both_land() {
             String::from_utf8_lossy(&out.stdout)
         );
     }
+    assert_eq!(fs::read_dir(&barrier).unwrap().count(), 2, "both met");
     for m in &others {
         assert_eq!(m.sync_json(&["pull"]).0, 0);
     }

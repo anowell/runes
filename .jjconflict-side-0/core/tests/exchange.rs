@@ -1187,3 +1187,166 @@ fn first_mailmap_writes_conflict_visibly() {
     };
     assert_eq!(sorted(a.read(&mailmap)), sorted(b.read(&mailmap)));
 }
+
+/// rn-esd review finding 7: a change file lost at a crash (truncated after
+/// its change was applied) gives clear errors, not panics; the next pull
+/// fetches it again, and everything reads again.
+#[test]
+fn a_truncated_change_file_is_repaired_by_pull() {
+    let (a, b) = pair("truncated");
+    let x = a.new_rune("ttttt", "body");
+    pull(&b, &a);
+    let h = *b.engine.change_set().unwrap().last().unwrap();
+    let file = b.engine.change_file(h);
+    let len = fs::metadata(&file).unwrap().len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(len / 2)
+        .unwrap();
+    let err = b.engine.log(10, true).unwrap_err().to_string();
+    assert!(!err.is_empty());
+    assert_eq!(b.engine.damaged().unwrap(), vec![h]);
+    // A clone from the damaged replica fails with an error, not a panic.
+    let target = b.root.with_file_name(format!(
+        "{}-clone",
+        b.root.file_name().unwrap().to_string_lossy()
+    ));
+    let cloned = exchange::clone(&target, &mut b.server(), "b", &ReportConflicts);
+    assert!(cloned.is_err());
+    assert!(!target.exists());
+    let report = pull(&b, &a);
+    assert_eq!(report.repaired, 1);
+    assert!(b.engine.damaged().unwrap().is_empty());
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        fs::read(a.engine.change_file(h)).unwrap()
+    );
+    assert_eq!(
+        b.engine.log(10, true).unwrap().len(),
+        a.engine.log(10, true).unwrap().len()
+    );
+    assert_eq!(b.read(&x), a.read(&x));
+}
+
+/// rn-esd review finding 6: what a receiver killed mid-transfer left (a
+/// temporary file, a change file saved but never applied, its incoming
+/// list) is swept by the next exchange; a held change's file is kept.
+#[test]
+fn a_killed_receivers_leftovers_are_swept() {
+    let (a, b) = pair("sweep");
+    a.new_rune("sssss", "one");
+    pull(&b, &a);
+    a.new_rune("uuuuu", "two");
+    let held = *b.engine.change_set().unwrap().last().unwrap();
+    let fresh = *a.engine.change_set().unwrap().last().unwrap();
+    assert!(!b.engine.change_set().unwrap().contains(&fresh));
+    // A dead receiver (pid 999999) had saved `fresh` and listed it and a
+    // held change; and left a temporary file.
+    let saved = b.engine.change_file(fresh);
+    fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    fs::copy(a.engine.change_file(fresh), &saved).unwrap();
+    let incoming = b.root.join(".pijul/runes-incoming");
+    fs::create_dir_all(&incoming).unwrap();
+    fs::write(
+        incoming.join("999999-1.pending"),
+        format!("{fresh}\n{held}\n"),
+    )
+    .unwrap();
+    fs::write(incoming.join("999999-x.tmp"), b"partial").unwrap();
+    b.engine.sweep_incoming().unwrap();
+    assert!(!saved.exists(), "the unapplied change file is removed");
+    assert!(b.engine.change_file(held).exists(), "a held change is kept");
+    assert_eq!(fs::read_dir(&incoming).unwrap().count(), 0);
+    // And the next pull fetches it as usual.
+    assert_eq!(pull(&b, &a).fetched, 1);
+}
+
+/// rn-esd review finding 8b: a seeded replica fuzz through the exchange
+/// (`receive` and `apply_received`, as pull and push run them): random new
+/// runes, edits (concurrent ones conflict) and pulls or pushes between
+/// random replicas, then full rounds of exchange. Every replica ends with
+/// the same change set; every file not in conflict has the same bytes on
+/// every replica, equal to its recorded text; every conflict is reported
+/// as standing on every replica.
+#[test]
+fn seeded_replica_fuzz_converges() {
+    for seed in [1u64, 2, 3] {
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = |n: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % n as u64) as usize
+        };
+        let id = store_id(9);
+        let reps: Vec<TempStore> = (0..3)
+            .map(|i| TempStore::new(&format!("fuzz{seed}-{i}"), &id))
+            .collect();
+        let mut runes: Vec<PathBuf> = Vec::new();
+        for step in 0..80 {
+            let r = next(3);
+            match next(4) {
+                0 => {
+                    let short = format!("f{seed}s{step}");
+                    runes.push(reps[r].new_rune(&short, "new"));
+                }
+                1 => {
+                    let held: Vec<&PathBuf> = runes
+                        .iter()
+                        .filter(|p| reps[r].root.join(p).exists())
+                        .collect();
+                    if !held.is_empty() {
+                        let p = held[next(held.len())].clone();
+                        reps[r].edit(&p, &format!("edit {step} on {r}"));
+                    }
+                }
+                2 => {
+                    let o = (r + 1 + next(2)) % 3;
+                    pull(&reps[r], &reps[o]);
+                }
+                _ => {
+                    let o = (r + 1 + next(2)) % 3;
+                    push(&reps[r], &reps[o]);
+                }
+            }
+        }
+        for _ in 0..2 {
+            for r in 0..3 {
+                for o in 0..3 {
+                    if r != o {
+                        pull(&reps[r], &reps[o]);
+                    }
+                }
+            }
+        }
+        let set = reps[0].changes();
+        let mut conflicted = reps[0].engine.standing_conflicts().unwrap();
+        conflicted.sort();
+        for s in &reps {
+            assert_eq!(s.changes(), set, "seed {seed}");
+            let mut c = s.engine.standing_conflicts().unwrap();
+            c.sort();
+            assert_eq!(c, conflicted, "seed {seed}");
+        }
+        for p in &runes {
+            if conflicted.contains(p) {
+                continue;
+            }
+            let text = reps[0].engine.recorded_text(p).unwrap();
+            for s in &reps {
+                assert_eq!(
+                    s.engine.recorded_text(p).unwrap(),
+                    text,
+                    "seed {seed} {p:?}"
+                );
+                assert_eq!(
+                    fs::read_to_string(s.root.join(p)).ok(),
+                    text,
+                    "seed {seed} {p:?}"
+                );
+            }
+        }
+    }
+}

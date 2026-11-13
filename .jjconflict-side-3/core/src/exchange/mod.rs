@@ -303,6 +303,7 @@ impl Server {
             return Err(Error::new("exchange: the push is larger than allowed"));
         }
         let engine = self.engine()?;
+        put_barrier();
         let out = receive_batch(engine, self.hook.as_ref(), changes)?;
         Ok(PutReport {
             applied: out.applied.applied,
@@ -312,6 +313,24 @@ impl Server {
             signatures: out.signatures,
             state: engine.channel_position()?.state,
         })
+    }
+}
+
+/// Test hook: with `RUNES_TEST_PUT_BARRIER=<dir>`, a `put` waits here,
+/// before taking the store's write lock, until two have arrived, so a test
+/// can make two pushes overlap for certain (at most 10 s).
+fn put_barrier() {
+    let Some(dir) = std::env::var_os("RUNES_TEST_PUT_BARRIER") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let _ = fs::write(dir.join(std::process::id().to_string()), "");
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(10) {
+        if fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0) >= 2 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
