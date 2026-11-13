@@ -38,8 +38,9 @@ pub fn cache_path(store: &Store) -> Result<PathBuf> {
 /// Bumped when the table layout changes; an older cache is rebuilt. v2: the
 /// search index shares `runes.rowid`, so one rune's rows update in place.
 /// v3: `archived` is a column (a frontmatter flag, rn-6at), and paths are
-/// bucketed.
-const SCHEMA_VERSION: i64 = 3;
+/// bucketed. v4: paths and short ids are indexed (resolving an id, and
+/// refreshing a rune, no longer scan the table).
+const SCHEMA_VERSION: i64 = 4;
 
 /// Whether a rune counts as archived: its frontmatter says so, or it sits
 /// under a pre-bucket `_archive/` directory.
@@ -89,6 +90,7 @@ pub fn rebuild_cache(store: &Store) -> Result<()> {
          CREATE INDEX idx_runes_assignee ON runes(assignee);
          CREATE INDEX idx_runes_blocked ON runes(blocked);
          CREATE INDEX idx_runes_short ON runes(short_id);
+         CREATE INDEX idx_runes_path ON runes(path);
          CREATE INDEX idx_rune_deps_rune ON rune_deps(rune_id);
          CREATE INDEX idx_rune_deps_dep ON rune_deps(dep_id);
          CREATE VIRTUAL TABLE rune_fts USING fts5(id UNINDEXED, title, body);",
@@ -333,10 +335,24 @@ fn update_blocked(conn: &Connection, id: &str) -> Result<()> {
 
 /// Whether a cache exists in this binary's layout, with all its tables.
 fn is_current(store: &Store) -> Result<bool> {
+    Ok(open_current(store)?.is_some())
+}
+
+/// The cache, when it exists in this binary's layout: one connection for
+/// the check and the lookup that follows.
+fn open_current(store: &Store) -> Result<Option<Connection>> {
     if !cache_path(store)?.exists() {
-        return Ok(false);
+        return Ok(None);
     }
     let conn = open_db(store)?;
+    if is_current_conn(&conn)? {
+        Ok(Some(conn))
+    } else {
+        Ok(None)
+    }
+}
+
+fn is_current_conn(conn: &Connection) -> Result<bool> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let tables: i64 = conn.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('runes', 'rune_fts', 'rune_deps')",
@@ -577,10 +593,9 @@ fn ensure_search_index(store: &Store) -> Result<()> {
 /// Where the cache last saw rune `id`, store-relative. Never rebuilds: no
 /// usable cache is `None`, and the caller checks the file still holds `id`.
 pub fn lookup_path(store: &Store, id: &str) -> Result<Option<PathBuf>> {
-    if !is_current(store)? {
+    let Some(conn) = open_current(store)? else {
         return Ok(None);
-    }
-    let conn = open_db(store)?;
+    };
     let result = conn.query_row(
         "SELECT path FROM runes WHERE id = ?1 LIMIT 1",
         params![id],
@@ -596,10 +611,9 @@ pub fn lookup_path(store: &Store, id: &str) -> Result<Option<PathBuf>> {
 /// Every (id, path) the cache holds for a bare short id, across projects.
 /// Never rebuilds: no usable cache is `None`.
 pub fn lookup_short(store: &Store, short: &str) -> Result<Option<Vec<(String, PathBuf)>>> {
-    if !is_current(store)? {
+    let Some(conn) = open_current(store)? else {
         return Ok(None);
-    }
-    let conn = open_db(store)?;
+    };
     let mut stmt = conn.prepare("SELECT id, path FROM runes WHERE short_id = ?1")?;
     let rows = stmt.query_map(params![short], |r| {
         Ok((
@@ -617,10 +631,9 @@ pub fn lookup_short(store: &Store, short: &str) -> Result<Option<Vec<(String, Pa
 /// How many runes the cache holds for `project`. Never rebuilds: no usable
 /// cache is `None`.
 pub fn project_count(store: &Store, project: &str) -> Result<Option<usize>> {
-    if !is_current(store)? {
+    let Some(conn) = open_current(store)? else {
         return Ok(None);
-    }
-    let conn = open_db(store)?;
+    };
     let n: i64 = conn.query_row(
         "SELECT count(*) FROM runes WHERE project = ?1",
         params![project],

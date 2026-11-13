@@ -355,3 +355,38 @@ fn concurrent_new_without_id_gets_distinct_ids() {
     }
     assert_eq!(ids.len(), 8, "{ids:?}");
 }
+
+/// `commit <id> <id>` records just those runes, one change each; edits of
+/// different shapes (insert mid-file, delete a line) land as written.
+#[test]
+fn commit_several_ids_records_one_change_each() {
+    let s = setup("layout-commit-many");
+    let a = s.new_rune("proj", "Alpha");
+    let b = s.new_rune("proj", "Beta");
+    let c = s.new_rune("proj", "Gamma");
+    let (pa, pb, pc) = (
+        s.path.join(s.rel(&a)),
+        s.path.join(s.rel(&b)),
+        s.path.join(s.rel(&c)),
+    );
+    let ta = fs::read_to_string(&pa)
+        .unwrap()
+        .replacen("# Alpha\n", "# Alpha\n\nInserted.\n", 1);
+    let tb: String = fs::read_to_string(&pb)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("## Acceptance"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let tc = fs::read_to_string(&pc).unwrap() + "draft\n";
+    fs::write(&pa, &ta).unwrap();
+    fs::write(&pb, &tb).unwrap();
+    fs::write(&pc, &tc).unwrap();
+    let before = s.engine().log(100, false).unwrap().len();
+    s.ok(&["commit", &format!("test:{a}"), &format!("test:{b}")]);
+    let e = s.engine();
+    assert_eq!(e.log(100, false).unwrap().len(), before + 2);
+    assert_eq!(e.recorded_text(&s.rel(&a)).unwrap().unwrap(), ta);
+    assert_eq!(e.recorded_text(&s.rel(&b)).unwrap().unwrap(), tb);
+    assert!(e.is_modified(&s.rel(&c)).unwrap(), "c was not named");
+}

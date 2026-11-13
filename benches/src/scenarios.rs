@@ -29,6 +29,7 @@ pub const NAMES: &[&str] = &[
     "comment.one",
     "commit.one",
     "commit.100",
+    "commit.store-100",
     "restore.one",
     "bulk.1000",
     "cache.cold-rebuild",
@@ -56,7 +57,13 @@ pub const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 pub fn mutates(name: &str) -> bool {
     matches!(
         name,
-        "new.one" | "comment.one" | "commit.one" | "commit.100" | "diff.one" | "restore.one"
+        "new.one"
+            | "comment.one"
+            | "commit.one"
+            | "commit.100"
+            | "commit.store-100"
+            | "diff.one"
+            | "restore.one"
     )
 }
 
@@ -180,7 +187,15 @@ fn plan(name: &str, spec: &Spec) -> Plan {
             args: vec!["commit".into(), full(c)],
             prep: Prep::Touch(vec![c]),
         },
+        // 100 named runes, one change each.
         "commit.100" => Plan::Run {
+            args: std::iter::once("commit".to_string())
+                .chain((100..200).map(full))
+                .collect(),
+            prep: Prep::Touch((100..200).collect()),
+        },
+        // The same edits found by scanning the store (`commit --store`).
+        "commit.store-100" => Plan::Run {
             args: vec!["commit".into(), "--store".into(), STORE_NAME.into()],
             prep: Prep::Touch((100..200).collect()),
         },

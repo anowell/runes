@@ -195,15 +195,24 @@ fn components(path: &Path) -> Vec<String> {
 /// directory a store-relative rune path sits in, when they are not tracked
 /// yet. Call before recording or moving a rune there.
 pub fn prepare(engine: &Engine, lock: &WriteLock, path: &Path) -> Result<()> {
-    let parts = components(path);
+    match path.parent() {
+        Some(dir) => prepare_dir(engine, lock, dir),
+        None => Ok(()),
+    }
+}
+
+/// [`prepare`] for a store-relative directory a rune goes in: its project
+/// and, when its second component is a bucket name, that bucket.
+pub fn prepare_dir(engine: &Engine, lock: &WriteLock, dir: &Path) -> Result<()> {
+    let parts = components(dir);
     let Some(project) = parts.first() else {
         return Ok(());
     };
-    if parts.len() < 2 || project.starts_with('.') {
+    if project.starts_with('.') {
         return Ok(());
     }
     ensure_project(engine, lock, project)?;
-    if parts.len() >= 3 {
+    if parts.len() >= 2 {
         ensure_bucket(engine, lock, project, &parts[1])?;
     }
     Ok(())
@@ -286,11 +295,8 @@ pub fn resolve(store: &Path, id: &str) -> Result<Vec<PathBuf>> {
         &store.join(&parsed.project),
         Path::new(&parsed.project),
         true,
-        &mut |rel, name| {
-            if name.starts_with(&needle) {
-                out.push(rel);
-            }
-        },
+        &|name| name.starts_with(needle.as_bytes()),
+        &mut |rel, _| out.push(rel),
     )?;
     out.sort();
     Ok(out)
@@ -303,6 +309,7 @@ pub fn project_ids(store: &Path, project: &str) -> Result<std::collections::Hash
         &store.join(project),
         Path::new(project),
         true,
+        &|_| true,
         &mut |_, name| {
             if let Some((short, _)) = name.split_once("--") {
                 out.insert(short.to_string());
@@ -335,40 +342,74 @@ pub fn duplicate_error(id: &str, paths: &[PathBuf]) -> Error {
 /// file (`<short>--*.md`), a milestone container (`<short>--*/`, reported as
 /// its `_milestone.md`, `name` the directory's) and each rune inside one;
 /// with `descend`, also inside every subdirectory that is not a container (a
-/// bucket, or a pre-bucket `_archive/`). Reads directory listings only.
+/// bucket, or a pre-bucket `_archive/`). Reads directory listings only, and
+/// copies no name it does not report.
 fn visit(
     dir: &Path,
     rel: &Path,
     descend: bool,
+    want: &dyn Fn(&[u8]) -> bool,
     found: &mut dyn FnMut(PathBuf, &str),
 ) -> Result<()> {
-    for entry in entries(dir)? {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let kind = entry.file_type()?;
-        if kind.is_file() {
-            if name.contains("--") && name.ends_with(".md") {
-                found(rel.join(&name), &name);
+    let iter = match fs::read_dir(dir) {
+        Ok(iter) => iter,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::new(format!("{}: {e}", dir.display()))),
+    };
+    for entry in iter {
+        let entry = entry?;
+        let os_name = entry.file_name();
+        let bytes = os_name.as_encoded_bytes();
+        if bytes.first() == Some(&b'.') {
+            continue;
+        }
+        let is_rune_name = contains_dashes(bytes);
+        // A rune file needs no file-type check: `.md` names are files here.
+        if bytes.ends_with(b".md") {
+            if is_rune_name && want(bytes) && entry.file_type()?.is_file() {
+                let name = os_name.to_string_lossy();
+                found(rel.join(&*name), &name);
             }
-        } else if kind.is_dir() {
-            if name.contains("--") {
-                if entry.path().join(MILESTONE_FILE).is_file() {
-                    found(rel.join(&name).join(MILESTONE_FILE), &name);
-                }
-                for child in entries(&entry.path())? {
-                    let child_name = child.file_name().to_string_lossy().to_string();
-                    if child_name.contains("--")
-                        && child_name.ends_with(".md")
-                        && child.file_type()?.is_file()
-                    {
-                        found(rel.join(&name).join(&child_name), &child_name);
-                    }
-                }
-            } else if descend {
-                visit(&entry.path(), &rel.join(&name), false, found)?;
+            continue;
+        }
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = os_name.to_string_lossy();
+        if is_rune_name {
+            if want(bytes) && entry.path().join(MILESTONE_FILE).is_file() {
+                found(rel.join(&*name).join(MILESTONE_FILE), &name);
             }
+            visit_container(&entry.path(), &rel.join(&*name), want, found)?;
+        } else if descend {
+            visit(&entry.path(), &rel.join(&*name), false, want, found)?;
         }
     }
     Ok(())
+}
+
+/// The runes inside a milestone container.
+fn visit_container(
+    dir: &Path,
+    rel: &Path,
+    want: &dyn Fn(&[u8]) -> bool,
+    found: &mut dyn FnMut(PathBuf, &str),
+) -> Result<()> {
+    for child in entries(dir)? {
+        let name = child.file_name().to_string_lossy().to_string();
+        if name.contains("--")
+            && name.ends_with(".md")
+            && want(name.as_bytes())
+            && child.file_type()?.is_file()
+        {
+            found(rel.join(&name), &name);
+        }
+    }
+    Ok(())
+}
+
+fn contains_dashes(bytes: &[u8]) -> bool {
+    bytes.windows(2).any(|w| w == b"--")
 }
 
 #[cfg(test)]

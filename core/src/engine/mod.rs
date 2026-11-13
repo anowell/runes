@@ -1149,6 +1149,14 @@ impl Engine {
     ) -> Result<ChangeHash> {
         let name = internal(path)?;
         fs::create_dir_all(self.root.join(path))?;
+        {
+            // The common case, an existing directory, needs no write txn.
+            let (txn, _) = self.read_txn()?;
+            if let Some(pos) = Self::file_vertex(&txn, &name)? {
+                let hash: Hash = e!("external", txn.read().get_external(&pos.change))?.into();
+                return Ok(ChangeHash(hash));
+            }
+        }
         let (txn, channel) = self.txn()?;
         if let Some(pos) = Self::file_vertex(&txn, &name)? {
             let hash: Hash = e!("external", txn.read().get_external(&pos.change))?.into();

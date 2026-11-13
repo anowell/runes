@@ -388,8 +388,8 @@ struct EditArgs {
 
 #[derive(Debug, Parser)]
 struct CommitArgs {
-    /// Rune ID to commit (commits just that rune)
-    target: Option<String>,
+    /// Rune IDs to commit (just those runes, one change each)
+    targets: Vec<String>,
     /// Commit all runes in a specific store
     #[arg(long = "store")]
     store: Option<String>,
@@ -1335,8 +1335,11 @@ fn commit_scope(
     }
     // Project and bucket directories come from fixed-content changes, made
     // before any rune inside them is recorded (rn-ypb).
-    for path in &paths {
-        layout::prepare(&engine, &lock, path)?;
+    let mut dirs: Vec<&Path> = paths.iter().filter_map(|p| p.parent()).collect();
+    dirs.sort();
+    dirs.dedup();
+    for dir in dirs {
+        layout::prepare_dir(&engine, &lock, dir)?;
     }
     let recorded = engine.record_each(&lock, &groups)?;
     drop(lock);
@@ -3965,7 +3968,7 @@ fn run_comment(args: CommentArgs) -> Result<()> {
 
 fn run_commit(args: CommitArgs) -> Result<()> {
     let CommitArgs {
-        target,
+        targets,
         store: store_flag,
         project: project_flag,
         message,
@@ -3974,14 +3977,29 @@ fn run_commit(args: CommitArgs) -> Result<()> {
     let (cfg, user_cfg, cwd) = load_context()?;
 
     // Determine scope: specific rune, project directory, or entire store
-    let (store, paths, scope_label) = if let Some(rune_id) = &target {
-        // `runes commit <rune_id>` → commit a specific rune file
-        let (s, doc_path) = resolve_rune_id(&cfg, &user_cfg, &cwd, rune_id)?;
-        let doc = parse_doc(&doc_path)?;
-        let rel = doc_path
-            .strip_prefix(&s.path)
-            .map_err(|e| Error::new(e.to_string()))?;
-        (s, vec![rel.to_path_buf()], doc.id)
+    let (store, paths, scope_label) = if !targets.is_empty() {
+        // `runes commit <id>...` → just those rune files, one change each
+        let mut store = None;
+        let mut paths = Vec::new();
+        let mut ids = Vec::new();
+        for rune_id in &targets {
+            let (s, doc_path) = resolve_rune_id(&cfg, &user_cfg, &cwd, rune_id)?;
+            if store
+                .as_ref()
+                .is_some_and(|first: &Store| first.name != s.name)
+            {
+                return Err(Error::new("Commit runes of one store at a time"));
+            }
+            let rel = doc_path
+                .strip_prefix(&s.path)
+                .map_err(|e| Error::new(e.to_string()))?
+                .to_path_buf();
+            ids.push(layout::path_id(&rel).unwrap_or_else(|| rune_id.clone()));
+            paths.push(rel);
+            store = Some(s);
+        }
+        let store = store.ok_or_else(|| Error::new("no rune to commit"))?;
+        (store, paths, ids.join(", "))
     } else if let Some(store_name) = &store_flag {
         // `runes commit --store <name>` → every changed rune in the store
         let s = resolve_store_with_context(&cfg, &user_cfg, &cwd, Some(store_name))?;
@@ -4017,8 +4035,8 @@ fn run_commit(args: CommitArgs) -> Result<()> {
     let (author_name, author_email) = resolve_commit_author(&user_cfg, author.as_deref())?;
     // A single rune names its file; a project or store scope records what
     // changed under it.
-    match (&target, paths.first()) {
-        (None, Some(dir)) => {
+    match (targets.is_empty(), paths.first()) {
+        (true, Some(dir)) => {
             let dir = dir.clone();
             commit_scope(&store, &[], Some(&dir), &msg, &author_name, &author_email)?
         }
