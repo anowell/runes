@@ -2,6 +2,7 @@ pub mod authorship;
 pub mod cache;
 pub mod config;
 pub mod engine;
+pub mod exchange;
 pub mod identity;
 pub mod layout;
 pub mod model;

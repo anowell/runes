@@ -1,0 +1,670 @@
+//! The exchange protocol (rn-esd) between replicas in process and over an
+//! in-memory byte stream: what a well-behaved peer gets, and what a hostile
+//! or broken one cannot do. Library only: no binary, no network.
+
+use pijul_core as pc;
+use runes_core::engine::{Author, ChangeHash, ChangeMeta, Engine, StoreId};
+use runes_core::exchange::wire::{self, read_frame, write_frame, Wire};
+use runes_core::exchange::{
+    self, Peer, PostApply, PutReport, ReportConflicts, Server, PROTOCOL_MAX,
+};
+use runes_core::layout;
+use std::cell::RefCell;
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct TempStore {
+    root: PathBuf,
+    engine: Engine,
+}
+
+impl TempStore {
+    fn new(name: &str, id: &StoreId) -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "runes-exchange-{name}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let engine = Engine::init_with_id(&root, id).unwrap();
+        Self { root, engine }
+    }
+
+    fn server(&self) -> Server {
+        Server::new(&self.root, false, Box::new(ReportConflicts))
+    }
+
+    /// A server past `hello`, as a client would find it.
+    fn greeted(&self) -> Server {
+        let mut s = self.server();
+        let id = self.engine.store_id().unwrap();
+        Peer::hello(&mut s, Some(&id)).unwrap();
+        s
+    }
+
+    /// A new rune file in today's bucket, recorded.
+    fn new_rune(&self, short: &str, body: &str) -> PathBuf {
+        let epoch = self.engine.store_id().unwrap().epoch_year;
+        let dir = layout::place(&self.root, "rn", epoch, layout::today_utc()).unwrap();
+        let rel = dir.join(format!("{short}--t.md"));
+        let lock = self.engine.lock_write().unwrap();
+        layout::prepare(&self.engine, &lock, &rel).unwrap();
+        fs::write(self.root.join(&rel), rune(short, body)).unwrap();
+        self.engine
+            .record(&lock, std::slice::from_ref(&rel), &meta("new"))
+            .unwrap();
+        rel
+    }
+
+    fn edit(&self, rel: &Path, body: &str) {
+        let short = rel.file_name().unwrap().to_string_lossy();
+        let short = short.split("--").next().unwrap().to_string();
+        fs::write(self.root.join(rel), rune(&short, body)).unwrap();
+        let lock = self.engine.lock_write().unwrap();
+        self.engine
+            .record(&lock, &[rel.to_path_buf()], &meta("edit"))
+            .unwrap();
+    }
+
+    fn read(&self, rel: &Path) -> String {
+        fs::read_to_string(self.root.join(rel)).unwrap()
+    }
+
+    fn changes(&self) -> Vec<ChangeHash> {
+        let mut v = self.engine.change_set().unwrap();
+        v.sort();
+        v
+    }
+}
+
+impl Drop for TempStore {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+fn meta(message: &str) -> ChangeMeta {
+    ChangeMeta::new(message, Author::new("Test User", "test@runes.dev"))
+}
+
+fn rune(short: &str, body: &str) -> String {
+    format!("---\ntask \"rn-{short}\" {{\n  status \"todo\"\n}}\n---\n\n# {short}\n\n{body}\n")
+}
+
+fn store_id(seed: u8) -> StoreId {
+    StoreId::new([seed; 32], 2026)
+}
+
+fn pair(name: &str) -> (TempStore, TempStore) {
+    let id = store_id(7);
+    (
+        TempStore::new(&format!("{name}-a"), &id),
+        TempStore::new(&format!("{name}-b"), &id),
+    )
+}
+
+fn pull(to: &TempStore, from: &TempStore) -> exchange::PullReport {
+    exchange::pull(&to.engine, &mut from.server(), "test", &ReportConflicts).unwrap()
+}
+
+fn push(from: &TempStore, to: &TempStore) -> exchange::PushReport {
+    exchange::push(&from.engine, &mut to.server(), "test", None).unwrap()
+}
+
+/// Run one wire session against `store` with `input` as everything the
+/// client sends; returns the server's result and the frames it wrote.
+fn session(store: &TempStore, input: Vec<u8>) -> (runes_core::Result<()>, Vec<serde_json::Value>) {
+    let mut server = store.server();
+    let mut out = Vec::new();
+    let res = wire::serve(&mut server, &mut Cursor::new(input), &mut out);
+    let mut frames = Vec::new();
+    let mut r = Cursor::new(out);
+    while let Some(f) = read_frame(&mut r, usize::MAX).unwrap() {
+        frames.push(serde_json::from_slice(&f).unwrap_or(serde_json::Value::Null));
+    }
+    (res, frames)
+}
+
+fn frame(v: serde_json::Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_frame(&mut out, v.to_string().as_bytes()).unwrap();
+    out
+}
+
+fn hello(id: &StoreId) -> Vec<u8> {
+    frame(serde_json::json!({"op": "hello", "versions": [1, PROTOCOL_MAX], "store": id.to_text()}))
+}
+
+#[test]
+fn pull_and_push_in_process() {
+    let (a, b) = pair("basic");
+    let x = a.new_rune("aaaaa", "one");
+    let r = pull(&b, &a);
+    assert!(
+        r.fetched >= 3,
+        "project, bucket and rune changes: {}",
+        r.fetched
+    );
+    assert_eq!(b.read(&x), a.read(&x));
+    assert_eq!(a.changes(), b.changes());
+    b.edit(&x, "two");
+    let p = push(&b, &a);
+    assert_eq!(p.sent.len(), 1);
+    assert_eq!(a.read(&x), b.read(&x));
+    assert_eq!(a.changes(), b.changes());
+    // Nothing new: both directions are no-ops.
+    assert_eq!(pull(&b, &a).fetched, 0);
+    assert!(push(&b, &a).sent.is_empty());
+}
+
+#[test]
+fn store_id_text_roundtrips() {
+    let id = StoreId::new([0xab; 32], 2031);
+    assert_eq!(StoreId::from_text(&id.to_text()), Some(id));
+    for bad in [
+        "",
+        "ab.2026",
+        &"g".repeat(64),
+        &format!("{}.x", "a".repeat(64)),
+    ] {
+        assert_eq!(StoreId::from_text(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn exchange_version_mismatch_errors() {
+    let (a, _) = pair("version");
+    let mut server = a.server();
+    let err = server.hello(2, 3, None).unwrap_err().to_string();
+    assert!(err.contains("version mismatch"), "{err}");
+    let input = frame(serde_json::json!({"op": "hello", "versions": [5, 9]}));
+    let (res, frames) = session(&a, input);
+    assert!(res.is_err());
+    let msg = frames[0]["error"].as_str().unwrap();
+    assert!(msg.contains("version mismatch"), "{msg}");
+    // A client refuses a version outside its range, even if offered.
+    let mut reply = Vec::new();
+    write_frame(&mut reply, br#"{"version": 9, "store": "x"}"#).unwrap();
+    let mut wire = Wire::new(Cursor::new(reply), Vec::new());
+    let err = wire.hello(None).unwrap_err().to_string();
+    assert!(err.contains("protocol version 9"), "{err}");
+}
+
+#[test]
+fn exchange_refuses_a_different_store() {
+    let (a, _) = pair("store-id");
+    let (res, frames) = session(&a, hello(&store_id(9)));
+    assert!(res.is_err());
+    let msg = frames[0]["error"].as_str().unwrap();
+    assert!(msg.contains("different stores"), "{msg}");
+    let other = TempStore::new("store-id-c", &store_id(9));
+    let err = exchange::pull(&other.engine, &mut a.server(), "t", &ReportConflicts)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("different stores"), "{err}");
+}
+
+#[test]
+fn exchange_rejects_garbage_frames() {
+    let (a, _) = pair("garbage");
+    for input in [
+        b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+        b"12345678901234567890\n".to_vec(),
+        b"\n".to_vec(),
+        b"5\nhello".to_vec(),
+        frame(serde_json::json!([1, 2])),
+        frame(serde_json::json!({"op": "state"})),
+        [
+            hello(&store_id(7)),
+            frame(serde_json::json!({"op": "launch"})),
+        ]
+        .concat(),
+        [hello(&store_id(7)), b"7\n{\"op\"".to_vec()].concat(),
+        [
+            hello(&store_id(7)),
+            frame(serde_json::json!({"op": "get", "hashes": ["../../etc/passwd"]})),
+        ]
+        .concat(),
+    ] {
+        let (res, frames) = session(&a, input.clone());
+        assert!(res.is_err(), "{:?}", String::from_utf8_lossy(&input));
+        assert!(
+            frames.last().unwrap().get("error").is_some(),
+            "{:?}",
+            String::from_utf8_lossy(&input)
+        );
+    }
+}
+
+#[test]
+fn exchange_rejects_oversized_frame() {
+    // A length past the limit is refused before anything is allocated.
+    let input = format!("{}\n", wire::MAX_FRAME + 1);
+    let err = read_frame(&mut Cursor::new(input.into_bytes()), wire::MAX_FRAME)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("limit"), "{err}");
+    let (a, _) = pair("oversize");
+    let input = format!("{}\n", wire::MAX_CONTROL_FRAME + 1).into_bytes();
+    let (res, _) = session(&a, input);
+    assert!(res.is_err());
+    // A frame that announces more than it sends ends at the stream's end.
+    let err = read_frame(&mut Cursor::new(b"100\nabc".to_vec()), 1000)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mid-frame"), "{err}");
+}
+
+#[test]
+fn exchange_times_out_on_a_silent_peer() {
+    struct Silent;
+    impl std::io::Read for Silent {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+            Ok(0)
+        }
+    }
+    let r = wire::TimeoutReader::new(Silent, std::time::Duration::from_millis(100));
+    let mut wire = Wire::new(r, Vec::new());
+    let start = std::time::Instant::now();
+    let err = wire.state().unwrap_err().to_string();
+    assert!(err.contains("timeout"), "{err}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// The change file bytes of every change `a` has that `b` lacks, in log order.
+fn missing_bytes(a: &TempStore, b: &TempStore) -> Vec<(ChangeHash, Vec<u8>)> {
+    let lacks = b.engine.lacks(&a.engine.change_set().unwrap()).unwrap();
+    lacks
+        .into_iter()
+        .map(|h| (h, a.engine.change_bytes(h).unwrap()))
+        .collect()
+}
+
+#[test]
+fn exchange_rejects_hash_mismatch() {
+    let (a, b) = pair("hash");
+    pull(&b, &a);
+    let x = a.new_rune("bbbbb", "hello");
+    let mut batch = missing_bytes(&a, &b);
+    assert!(!batch.is_empty());
+    let before = b.changes();
+    // A flipped byte in the compressed sections.
+    let (h, bytes) = batch.last_mut().unwrap();
+    let mut bad = bytes.clone();
+    let n = bad.len();
+    bad[n - 3] ^= 0x55;
+    let err = b.greeted().put(&[(*h, bad)]).err().map(|e| e.to_string());
+    assert!(err.is_some());
+    // Valid bytes under another change's name.
+    let other = batch[0].0;
+    let wrong = (other, batch.last().unwrap().1.clone());
+    if batch.len() > 1 {
+        let err = b.greeted().put(&[wrong]).unwrap_err().to_string();
+        assert!(err.contains("do not match its hash"), "{err}");
+    }
+    assert_eq!(b.changes(), before);
+    assert!(!b.root.join(&x).exists());
+    // Through the protocol: the session ends with an error.
+    let (h, bytes) = batch.last().unwrap().clone();
+    let mut bad = bytes.clone();
+    bad[60] ^= 1;
+    let mut input = hello(&store_id(7));
+    input.extend(frame(
+        serde_json::json!({"op": "put", "hashes": [h.to_string()]}),
+    ));
+    write_frame(&mut input, &bad).unwrap();
+    let (res, frames) = session(&b, input);
+    assert!(res.is_err());
+    assert!(frames.last().unwrap().get("error").is_some());
+    assert_eq!(b.changes(), before);
+}
+
+#[test]
+fn exchange_malicious_peer_cannot_apply_partial() {
+    let (a, b) = pair("partial");
+    pull(&b, &a);
+    a.new_rune("ccccc", "one");
+    let y = a.new_rune("ddddd", "two");
+    let batch = missing_bytes(&a, &b);
+    assert!(batch.len() >= 2);
+    let before = b.changes();
+    // The last change without its dependencies: refused whole.
+    let last = batch.last().unwrap().clone();
+    let err = b.greeted().put(&[last]).unwrap_err().to_string();
+    assert!(err.contains("depends on"), "{err}");
+    // Valid changes followed by a corrupt one: none of them applies.
+    let mut bad = batch.clone();
+    let n = bad.last().unwrap().1.len();
+    bad.last_mut().unwrap().1[n - 2] ^= 0xff;
+    assert!(b.greeted().put(&bad).is_err());
+    assert_eq!(b.changes(), before);
+    assert!(!b.root.join(&y).exists());
+    // The honest batch still applies afterwards.
+    let r = b.greeted().put(&batch).unwrap();
+    assert_eq!(r.applied.len(), batch.len());
+    assert_eq!(b.read(&y), a.read(&y));
+}
+
+#[test]
+fn exchange_idempotent_on_duplicate_put() {
+    let (a, b) = pair("dup");
+    pull(&b, &a);
+    let x = a.new_rune("eeeee", "one");
+    let batch = missing_bytes(&a, &b);
+    let first = b.greeted().put(&batch).unwrap();
+    assert_eq!(first.applied.len(), batch.len());
+    let state = b.engine.channel_position().unwrap();
+    let again: PutReport = b.greeted().put(&batch).unwrap();
+    assert!(again.applied.is_empty());
+    let doubled: Vec<_> = batch.iter().chain(batch.iter()).cloned().collect();
+    assert!(b.greeted().put(&doubled).unwrap().applied.is_empty());
+    assert_eq!(b.engine.channel_position().unwrap(), state);
+    assert_eq!(b.read(&x), a.read(&x));
+}
+
+#[test]
+fn exchange_interrupted_pull_resumes() {
+    let (a, b) = pair("resume");
+    pull(&b, &a);
+    let x = a.new_rune("fffff", "one");
+    a.edit(&x, "two");
+    // The client received and saved part of the changes, then died before
+    // applying: only change files are left behind.
+    let batch = missing_bytes(&a, &b);
+    b.engine.receive_change(batch[0].0, &batch[0].1).unwrap();
+    assert!(!b.root.join(&x).exists());
+    assert_eq!(b.engine.lacks(&[batch[0].0]).unwrap().len(), 1);
+    let r = pull(&b, &a);
+    assert_eq!(r.fetched, batch.len());
+    assert_eq!(a.changes(), b.changes());
+    assert_eq!(b.read(&x), a.read(&x));
+}
+
+/// Rewrite the change file of a recorded `victim` file so the name it
+/// gives the file becomes `evil` (same length), and its path field too if
+/// `rename_path`. Returns the forged change.
+fn forge_name(
+    store: &TempStore,
+    hash: ChangeHash,
+    victim: &str,
+    evil: &str,
+) -> (ChangeHash, Vec<u8>) {
+    assert_eq!(victim.len(), evil.len());
+    let path = store.engine.change_file(hash);
+    let mut change = pc::change::Change::deserialize(path.to_str().unwrap(), None).unwrap();
+    let at = change
+        .contents
+        .windows(victim.len())
+        .position(|w| w == victim.as_bytes())
+        .expect("name in contents");
+    change.contents[at..at + victim.len()].copy_from_slice(evil.as_bytes());
+    let mut hasher = pc::pristine::Hasher::default();
+    hasher.update(&change.contents);
+    change.hashed.contents_hash = hasher.finish();
+    let mut out = Vec::new();
+    let hash = change
+        .serialize(&mut out, |_, _| Ok::<_, pc::change::ChangeError>(()))
+        .unwrap();
+    (
+        ChangeHash::parse(&pc::Base32::to_base32(&hash)).unwrap(),
+        out,
+    )
+}
+
+#[test]
+fn exchange_refuses_path_traversal() {
+    let (a, b) = pair("traversal");
+    pull(&b, &a);
+    let x = a.new_rune("ggggg", "one");
+    let batch = missing_bytes(&a, &b);
+    let (rune_hash, _) = *batch.last().unwrap();
+    let name = x.file_name().unwrap().to_string_lossy().to_string();
+    let evil = format!("../{}", "x".repeat(name.len() - 3));
+    let forged = [
+        forge_name(&a, rune_hash, &name, &evil),
+        forge_name(
+            &a,
+            rune_hash,
+            &name,
+            &format!("..{}", "\0".repeat(name.len() - 2)),
+        ),
+        forge_name(
+            &a,
+            rune_hash,
+            &name,
+            &format!(".pijul{}", "y".repeat(name.len() - 6)),
+        ),
+    ];
+    let mut honest = batch.clone();
+    honest.pop();
+    b.greeted().put(&honest).unwrap();
+    for (h, bytes) in forged {
+        let err = b.greeted().put(&[(h, bytes)]).unwrap_err().to_string();
+        assert!(err.contains("unsafe"), "{err}");
+    }
+    let parent = b.root.parent().unwrap();
+    assert!(!parent.join("x".repeat(name.len() - 3)).exists());
+    assert!(b.engine.conflicted(None).unwrap().is_empty());
+}
+
+#[test]
+fn push_into_store_with_draft_keeps_draft() {
+    let (a, b) = pair("draft");
+    let x = b.new_rune("hhhhh", "base");
+    pull(&a, &b);
+    a.edit(&x, "theirs");
+    let draft = rune("hhhhh", "my unrecorded edit");
+    fs::write(b.root.join(&x), &draft).unwrap();
+    let p = push(&a, &b);
+    assert_eq!(p.report.drafts_kept, vec![x.clone()]);
+    assert_eq!(b.read(&x), draft, "the draft is untouched");
+    assert_eq!(b.engine.recorded_text(&x).unwrap().unwrap(), a.read(&x));
+    assert_eq!(a.changes(), b.changes());
+}
+
+#[test]
+fn pull_writes_moves_and_deletions() {
+    let (a, b) = pair("move");
+    let x = a.new_rune("iiiii", "one");
+    let y = a.new_rune("jjjjj", "two");
+    pull(&b, &a);
+    // Move x to another project's bucket, delete y.
+    let to = PathBuf::from("zz").join(x.strip_prefix("rn").unwrap());
+    {
+        let lock = a.engine.lock_write().unwrap();
+        layout::prepare(&a.engine, &lock, &to).unwrap();
+        a.engine.move_path(&lock, &x, &to).unwrap();
+        a.engine
+            .record(&lock, std::slice::from_ref(&to), &meta("move"))
+            .unwrap();
+        a.engine.delete_path(&lock, &y, &meta("delete")).unwrap();
+    }
+    pull(&b, &a);
+    assert!(!b.root.join(&x).exists());
+    assert!(!b.root.join(&y).exists());
+    assert_eq!(b.read(&to), a.read(&to));
+    assert_eq!(b.engine.checkout().unwrap(), a.engine.checkout().unwrap());
+}
+
+#[test]
+fn same_bucket_on_two_replicas_dedupes_over_exchange() {
+    let (a, b) = pair("bucket");
+    // Both replicas create today's bucket on their own, with a rune each.
+    let x = a.new_rune("kkkkk", "a");
+    let y = b.new_rune("lllll", "b");
+    assert_eq!(x.parent(), y.parent());
+    pull(&b, &a);
+    push(&b, &a);
+    assert_eq!(a.changes(), b.changes());
+    assert!(a.engine.conflicted(None).unwrap().is_empty());
+    assert!(b.engine.conflicted(None).unwrap().is_empty());
+    assert_eq!(a.engine.checkout().unwrap(), b.engine.checkout().unwrap());
+    assert_eq!(a.read(&y), b.read(&y));
+    // One change created the bucket on both.
+    let dirs: Vec<_> = a
+        .changes()
+        .into_iter()
+        .filter(|h| {
+            let s = a.engine.change_shape(*h).unwrap();
+            s.info.message.starts_with("runes: bucket")
+        })
+        .collect();
+    assert_eq!(dirs.len(), 1);
+}
+
+/// (changes applied, files touched, files in conflict) of one call.
+type Call = (Vec<ChangeHash>, Vec<PathBuf>, Vec<PathBuf>);
+
+/// A resolver stand-in: records what it was called with.
+struct StubResolver {
+    calls: RefCell<Vec<Call>>,
+}
+
+impl PostApply for StubResolver {
+    fn after_apply(
+        &self,
+        engine: &Engine,
+        _lock: &runes_core::engine::WriteLock,
+        applied: &runes_core::engine::Applied,
+    ) -> runes_core::Result<Vec<PathBuf>> {
+        // Runs with the batch committed and the lock held.
+        assert!(engine.lacks(&applied.applied).unwrap().is_empty());
+        self.calls.borrow_mut().push((
+            applied.applied.clone(),
+            applied.paths.clone(),
+            applied.conflicts.clone(),
+        ));
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn pull_runs_resolvers() {
+    let (a, b) = pair("resolver");
+    let x = a.new_rune("mmmmm", "base");
+    pull(&b, &a);
+    let c = TempStore::new("resolver-c", &store_id(7));
+    pull(&c, &a);
+    c.edit(&x, "third");
+    a.edit(&x, "theirs");
+    b.edit(&x, "mine");
+    let stub = StubResolver {
+        calls: RefCell::new(Vec::new()),
+    };
+    let r = exchange::pull(&b.engine, &mut a.server(), "test", &stub).unwrap();
+    let calls = stub.calls.borrow();
+    assert_eq!(calls.len(), 1);
+    let (applied, paths, conflicts) = &calls[0];
+    assert_eq!(applied, &r.outcome.applied.applied);
+    assert_eq!(applied.len(), 1);
+    assert_eq!(paths, &vec![x.clone()]);
+    assert_eq!(
+        conflicts,
+        &vec![x.clone()],
+        "a prose conflict on both sides"
+    );
+    // The stub resolved nothing but said so: no conflicts reported.
+    assert!(r.outcome.conflicts.is_empty());
+    // The default hook reports it.
+    let r = exchange::pull(&c.engine, &mut a.server(), "test", &ReportConflicts).unwrap();
+    assert_eq!(r.outcome.conflicts, vec![x.clone()]);
+}
+
+#[test]
+fn three_replicas_converge_in_process() {
+    // A smaller sibling of the CLI's three_replica_sync_converges.
+    let id = store_id(7);
+    let r: Vec<TempStore> = (0..3)
+        .map(|i| TempStore::new(&format!("conv-{i}"), &id))
+        .collect();
+    let mut files = Vec::new();
+    for (i, s) in r.iter().enumerate() {
+        files.push(s.new_rune(&format!("n{i}aaa"), "x"));
+    }
+    for round in 0..3 {
+        for (i, s) in r.iter().enumerate() {
+            let f = &files[(i + round) % files.len()];
+            if s.root.join(f).exists() {
+                s.edit(f, &format!("edit {round} by {i}\n\nmore"));
+            }
+        }
+        for (i, j) in [(0, 1), (1, 2), (2, 0), (0, 2)] {
+            pull(&r[i], &r[j]);
+        }
+    }
+    for _ in 0..2 {
+        for (i, j) in [(0, 1), (1, 2), (2, 0), (1, 0), (2, 1), (0, 2)] {
+            pull(&r[i], &r[j]);
+        }
+    }
+    let sets: Vec<_> = r.iter().map(|s| s.changes()).collect();
+    assert_eq!(sets[0], sets[1]);
+    assert_eq!(sets[1], sets[2]);
+    let conflicts: Vec<_> = r
+        .iter()
+        .map(|s| s.engine.conflicted(None).unwrap())
+        .collect();
+    assert_eq!(conflicts[0], conflicts[1]);
+    assert_eq!(conflicts[1], conflicts[2]);
+    let views: Vec<_> = r.iter().map(|s| s.engine.checkout().unwrap()).collect();
+    for f in &files {
+        let key = f.to_string_lossy().to_string();
+        if !conflicts[0].contains(f) {
+            assert_eq!(views[0].get(&key), views[1].get(&key));
+            assert_eq!(views[1].get(&key), views[2].get(&key));
+        }
+    }
+}
+
+#[test]
+fn hints_skip_what_was_seen() {
+    let (a, b) = pair("hints");
+    a.new_rune("ooooo", "one");
+    pull(&b, &a);
+    let hints = exchange::Hints::load(&b.root, "test");
+    assert_eq!(
+        hints.pulled,
+        Some(a.engine.channel_position().unwrap().state)
+    );
+    // A stale or foreign hint is ignored, not trusted.
+    exchange::Hints {
+        pulled: Some("garbage".into()),
+        pushed: Some((999, "garbage".into())),
+    }
+    .save(&b.root, "test")
+    .unwrap();
+    let x = a.new_rune("ppppp", "two");
+    let res = exchange::pull(&b.engine, &mut a.server(), "test", &ReportConflicts);
+    assert!(res.is_err() || b.root.join(&x).exists());
+}
+
+#[test]
+fn server_put_signature_policy_reports_invalid() {
+    use runes_core::authorship::sshsig::{self, SecretKey};
+    let (a, b) = pair("sigs");
+    pull(&b, &a);
+    let x = a.new_rune("qqqqq", "one");
+    let h = *a.engine.change_set().unwrap().last().unwrap();
+    // A signature by a key that is not the author's: accepted, reported.
+    let lock = a.engine.lock_write().unwrap();
+    let other = SecretKey::from_seed(&[3; 32]);
+    let sig = sshsig::sign(&other, sshsig::NAMESPACE, &h.to_bytes());
+    a.engine.set_signature(&lock, h, Some(&sig)).unwrap();
+    drop(lock);
+    let p = push(&a, &b);
+    assert_eq!(b.read(&x), a.read(&x));
+    assert_eq!(p.report.signatures.len(), 1);
+    assert_eq!(p.report.signatures[0].0, h);
+    assert!(
+        p.report.signatures[0].1.contains("not the first author"),
+        "{:?}",
+        p.report.signatures
+    );
+}
