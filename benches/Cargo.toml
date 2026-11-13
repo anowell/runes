@@ -2,6 +2,7 @@
 name = "runes-bench"
 version = "0.0.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
 publish = false
 description = "Latency benchmarks for the runes binary against generated stores"
 

@@ -26,8 +26,12 @@ const ALLOWED: &[&str] = &[
 const EXCEPTIONS: &[(&str, &str, &str)] = &[(
     "pijul-macros",
     "GPL-2.0",
-    "rn-4wp: proc-macro crate of pijul-core, GPL-2.0-only; runs at build time, not linked",
+    "rn-4wp, Licence: proc-macro crate that pijul-core depends on, published GPL-2.0-only. \
+     Open question, not resolved: whether its licence reaches a distributed binary",
 )];
+
+/// The licence every workspace member declares (LICENSE, rn-zl3).
+const OWN_LICENCE: &str = "GPL-3.0-or-later";
 
 fn allowed_term(term: &str) -> bool {
     ALLOWED.contains(&term.trim().trim_matches(|c| c == '(' || c == ')'))
@@ -57,7 +61,8 @@ fn forbidden(name: &str) -> bool {
         || name.starts_with("thrussh")
 }
 
-/// Problems in `cargo metadata --all-features` output: a resolved
+/// Problems in `cargo metadata --all-features` output: a workspace member
+/// not declaring [`OWN_LICENCE`], a resolved
 /// third-party package under a licence not allowed, a forbidden crate in
 /// the resolve graph, or one a workspace member declares in any form
 /// (optional, behind a feature, any kind, any target), resolved or not.
@@ -85,6 +90,9 @@ fn problems(meta: &serde_json::Value) -> (Vec<String>, usize) {
         let id = package["id"].as_str().unwrap();
         let name = package["name"].as_str().unwrap();
         if members.contains(&id) {
+            if package["license"].as_str() != Some(OWN_LICENCE) {
+                bad.push(format!("{name} must declare license = \"{OWN_LICENCE}\""));
+            }
             for dep in package["dependencies"].as_array().into_iter().flatten() {
                 let dep_name = dep["name"].as_str().unwrap_or("");
                 if forbidden(dep_name) {
@@ -153,6 +161,7 @@ fn a_feature_gated_forbidden_dependency_is_caught() {
         "packages": [{
             "id": "path+file:///w/core#runes-core@0.1.0",
             "name": "runes-core",
+            "license": "GPL-3.0-or-later",
             "dependencies": [
                 {"name": "pijul-core", "optional": false, "kind": null},
                 {"name": "pijul-remote", "optional": true, "kind": null}
@@ -162,6 +171,24 @@ fn a_feature_gated_forbidden_dependency_is_caught() {
     let (bad, _) = problems(&meta);
     assert_eq!(bad.len(), 1, "{bad:?}");
     assert!(bad[0].contains("pijul-remote"), "{bad:?}");
+}
+
+/// A workspace member without the project's licence is reported.
+#[test]
+fn a_member_without_the_project_licence_is_caught() {
+    let meta = serde_json::json!({
+        "workspace_members": ["path+file:///w/cli#runes@0.1.0"],
+        "resolve": {"nodes": [{"id": "path+file:///w/cli#runes@0.1.0"}]},
+        "packages": [{
+            "id": "path+file:///w/cli#runes@0.1.0",
+            "name": "runes",
+            "license": null,
+            "dependencies": []
+        }]
+    });
+    let (bad, _) = problems(&meta);
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert!(bad[0].contains("GPL-3.0-or-later"), "{bad:?}");
 }
 
 #[test]

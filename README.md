@@ -213,3 +213,26 @@ runes store init mystore
 runes store doctor mystore
 ```
 
+
+## Licence
+
+Runes is licensed under the GNU General Public License, version 3 or (at your
+option) any later version (`GPL-3.0-or-later`); the full text is in
+[LICENSE](LICENSE). Every crate in this workspace declares it, and
+`core/tests/licences.rs` fails when one does not.
+
+Runes links `pijul-core` (GPL-2.0-or-later) and no other Pijul crate. The
+same test fails if a dependency's licence cannot be combined with
+GPL-3.0-or-later, or if another `pijul-*` or `thrussh*` crate enters the
+build.
+
+**Open question** (not resolved, and not legal advice): `pijul-core` depends
+on `pijul-macros`, a proc-macro crate published as GPL-2.0-only, and also on
+`imara-diff`, published as Apache-2.0 only. GPL-2.0-only and Apache-2.0 are
+generally held to be incompatible. Whether the licence of a proc-macro used
+at build time reaches the distributed binary has not been settled with the
+Pijul maintainer. Until it is, `pijul-macros` is the one listed exception in
+the licence test.
+
+Outside contributions to the crates in this repository need a contributor
+agreement (Decided, 2026-11-12).
