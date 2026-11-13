@@ -39,7 +39,7 @@ use crate::engine::{self, Engine, FedChange};
 use crate::layout;
 use crate::{Error, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use scan::Scanned;
+use scan::{Entry, Scanned};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -49,20 +49,38 @@ use std::time::Duration;
 /// Bumped when the layout changes; any other version is rebuilt. v5: the
 /// index of rn-xzr (checkpoint, drift columns, history, identities,
 /// conflict rows). v6: `rune_links` (relations and milestone targets, for
-/// backlinks and reference rewrites, rn-eg2). v7: `changes.authors` keeps
-/// every field of each author entry (key, agent role, session; rn-zoy).
-pub const SCHEMA_VERSION: i64 = 7;
+/// backlinks and reference rewrites, rn-eg2). v7 had two forms, one per
+/// line of work; v8 joins them: `changes.authors` keeps every field of each
+/// author entry (key, agent role, session; rn-zoy), and `archived = 2` marks
+/// a deleted rune's tombstone (rn-zzo).
+pub const SCHEMA_VERSION: i64 = 8;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `recorded` value of a row whose recorded content is not known yet.
 const UNKNOWN: &str = "?";
 
+/// `runes.archived`: 0 live, 1 archived, 2 a deleted rune's tombstone.
+const ARCHIVED_DELETED: i32 = 2;
+
+fn archived_code(e: &Entry) -> i32 {
+    if e.deleted {
+        ARCHIVED_DELETED
+    } else {
+        i32::from(e.archived)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchivedMode {
+    /// Live runes only.
     Exclude,
+    /// Archived runes only (tombstones excluded).
     Only,
+    /// Live and archived runes (tombstones excluded).
     Include,
+    /// Everything, tombstones of deleted runes included (`--with-deleted`).
+    IncludeDeleted,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -187,6 +205,8 @@ pub struct CacheRow {
     pub created: Option<i64>,
     pub blocked: bool,
     pub archived: bool,
+    /// A tombstone of a deleted rune (also `archived`).
+    pub deleted: bool,
     /// Never recorded.
     pub draft: bool,
     /// Its file differs from what was last recorded.
@@ -792,7 +812,7 @@ impl<'c> Inserter<'c> {
                 e.assignee,
                 e.title,
                 e.labels.join(","),
-                e.archived,
+                archived_code(e),
                 e.conflict,
                 vertex,
                 created,
@@ -1357,7 +1377,8 @@ fn filter_sql(filter: &CacheFilter) -> FilterSql {
     match filter.archived {
         Some(ArchivedMode::Exclude) => conditions.push("runes.archived = 0".to_string()),
         Some(ArchivedMode::Only) => conditions.push("runes.archived = 1".to_string()),
-        Some(ArchivedMode::Include) | None => {}
+        Some(ArchivedMode::Include) => conditions.push("runes.archived <= 1".to_string()),
+        Some(ArchivedMode::IncludeDeleted) | None => {}
     }
 
     if let Some(blocked) = filter.blocked {
@@ -1419,6 +1440,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
             updated: row.get(8)?,
             blocked: row.get::<_, i32>(9)? != 0,
             archived: row.get::<_, i32>(10)? != 0,
+            deleted: row.get::<_, i32>(10)? == ARCHIVED_DELETED,
             created: row.get(11)?,
             draft: row.get(12)?,
             modified: row.get(13)?,
@@ -1531,7 +1553,8 @@ fn list_in(store: &Store, filter: &CacheFilter, page: &Page) -> Result<Listing> 
     let page_from = from
         .replace("runes.project = ?", "+runes.project = ?")
         .replace("runes.state = ?", "+runes.state = ?")
-        .replace("runes.archived = ", "+runes.archived = ");
+        .replace("runes.archived = ", "+runes.archived = ")
+        .replace("runes.archived <= ", "+runes.archived <= ");
     let sql = format!(
         "SELECT {ROW_COLUMNS} {page_from} ORDER BY {}{}",
         sort.order_sql(),
@@ -1671,6 +1694,28 @@ fn lookup_path_in(store: &Store, id: &str) -> Result<Option<PathBuf>> {
         .query_row([id], |r| r.get(0))
         .optional()?;
     Ok(path.map(PathBuf::from))
+}
+
+/// Every path the index holds for rune `id`, after catching it up with the
+/// channel, so every recorded rune is in it (rn-ghj: a draft's id taken by
+/// a rune that arrived meanwhile). `None` when the store has no index yet:
+/// the caller lists the buckets instead.
+pub fn paths_of(store: &Store, id: &str) -> Result<Option<Vec<PathBuf>>> {
+    if !cache_path(store)?.exists() {
+        return Ok(None);
+    }
+    healing(store, || {
+        let index = get(store)?;
+        let mut stmt = index
+            .conn
+            .prepare_cached("SELECT path FROM runes WHERE id = ?1 ORDER BY path")?;
+        let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(PathBuf::from(row?));
+        }
+        Ok(Some(out))
+    })
 }
 
 /// Every (id, path) the index holds for a bare short id, across projects.

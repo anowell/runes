@@ -386,7 +386,12 @@ included.
   `no-remote` (exit 8), `unreachable` (4), `no-remote-runes` (5),
   `protocol` (6), `closed` (7), `error` (1); conflicts left are exit 3 with
   no `error` ([exchange-protocol.md](exchange-protocol.md#commands-and-exit-codes);
-  `cli/tests/json_ux.rs::json_sync`, `cli/tests/remotes.rs`).
+  `cli/tests/json_ux.rs::json_sync`, `cli/tests/remotes.rs`). A write
+  command whose save merged with changes recorded meanwhile and left a
+  conflict exits 0: its edit was saved and nothing was lost; the conflict is
+  in `merge.conflicts` and on stderr
+  ([merge-protocol.md](merge-protocol.md#on-save-rn-ghj);
+  `cli/tests/merge_on_save.rs::json_reports_a_folded_draft_conflict`).
 - Times are RFC 3339 in UTC (`"2026-11-13T02:19:12Z"`), or null. Human
   output shows times in the local time zone (`TZ`), in every command.
 - A status is `{"state": "wip", "substate": "review"}` (`substate` null when
@@ -414,10 +419,11 @@ included.
 | Command | Shape |
 |---------|-------|
 | `show` | RuneSummary + `milestone`, `deps` (`[{id, status}]`), `relations` (`[{kind, id, status}]`), `incoming` (`[{kind, id, status}]`, kinds as in [References](#references)), `fields` (other frontmatter lines, as written), `revision` (with `--revision`, else null), `createdBy` and `updatedBy` (the rune's first and last change, as of `--revision`: `{revision, time, authors, verification}` as in `log`; null for a draft), `body`. A file that does not parse: its summary + `body` (the raw text). |
-| `new`, `edit`, `comment`, `archive`, `restore` | RuneSummary + `committed` |
+| `new` | RuneSummary + `committed` |
+| `edit`, `comment`, `archive`, `restore` | RuneSummary + `committed`, `merge` (null, or `{merged, draftKept, resolutions, conflicts: [{area, reason, prompt}]}` when the save merged with changes recorded meanwhile or kept another writer's draft; `docs/merge-protocol.md`, "On save") |
 | `move` | RuneSummary of the moved rune + `committed`, `previousId`, `rewritten` (ids of the runes whose references were rewritten) |
 | `delete` | `id`, `store`, `path`, `relPath`, `deleted` (true), `tombstone` (true for a committed rune, whose file stays; false for a discarded draft), `committed` |
-| `commit` | `store`, `scope`, `committed` |
+| `commit` | `store`, `scope`, `committed`, `reassigned` (`[{from, to}]`: drafts given a fresh id because a recorded rune took theirs meanwhile) |
 | `list --kind milestones` | collection of `id`, `kind`, `status`, `title`, `assignee`, `labels`, `store`, `project`, `path`, `relPath`, `archived`, `children` (`{total, closed, wip, todo, completePct}`) |
 | `log` | collection of `revision`, `time`, `authors`, `verification`, `message`, `runes` (ids); with `--section`: `revision`, `time`, `message`, `diff` (lines). `authors`: `[{name, email}]`, the person as the store's key claims attribute them, then `{name, role: "agent"}` when an agent acted for them. `verification`: `{state}`, `state` one of `signed` (with `person`), `unsigned`, `invalid` (with `reason`), `bookkeeping` |
 | `diff` | `id`, `store`, `path`, `relPath`, `revision`, `from`, `to`, `changed`, `diff` (unified text) |

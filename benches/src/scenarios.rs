@@ -39,7 +39,11 @@ pub const NAMES: &[&str] = &[
     "list.fresh.after-touch",
     "cache.catch-up-1000",
     "fold.one",
+    "apply.place-new",
     "merge.comment-resolve",
+    "merge.field-resolve",
+    "commit.merge-clean",
+    "commit.merge-conflict",
     "pull.100",
     "pull.500",
     "push.100",
@@ -72,6 +76,9 @@ pub fn mutates(name: &str) -> bool {
             | "diff.one"
             | "restore.one"
             | "move.rewrite-refs"
+            | "bulk.1000"
+            | "fold.one"
+            | "apply.place-new"
             | "list.all.after-rebuild"
             | "list.fresh.after-touch"
             | "pull.100"
@@ -115,6 +122,8 @@ pub const MOVE_PROJECT: &str = "mv";
 /// and the project it goes to.
 const MOVED_ID: &str = "{moved-id}";
 const MOVE_TO: &str = "{move-to}";
+/// A label of the round's own (`bulk.1000`), so every run changes each rune.
+const ROUND_LABEL: &str = "{round-label}";
 
 /// An argument that `REVISION` stands in for: the deep rune's change this
 /// many changes back in its own history.
@@ -137,6 +146,10 @@ enum Plan {
     /// `layout::resolve` of a steady rune from the bucket listings alone (no
     /// cache), timed in this process.
     Resolve,
+    /// `merge::resolve` after concurrent edits, timed in this process.
+    Merge(crate::merge::Kind),
+    /// `merge::apply_incoming` on the tier's store, timed in this process.
+    Incoming(crate::incoming::Kind),
     /// Not runnable against today's binary; the reason names the package.
     Unsupported(&'static str),
 }
@@ -276,14 +289,27 @@ fn plan(name: &str, spec: &Spec) -> Plan {
             args: args(&["list", "--fresh"]),
             prep: Prep::TouchAll,
         },
-        "bulk.1000" => Plan::Unsupported("no bulk edit command yet (rn-ghj)"),
+        // One field on 1000 runes in one invocation: one change per rune,
+        // one transaction (rn-ghj). Each round adds a label of its own.
+        "bulk.1000" => Plan::Run {
+            args: ["edit".to_string()]
+                .into_iter()
+                .chain((1000..2000).map(full))
+                .chain(["--label".to_string(), ROUND_LABEL.to_string()])
+                .collect(),
+            prep: Prep::None,
+        },
         // The last 1000 changes, ingested again by the next `list`.
         "cache.catch-up-1000" => Plan::Run {
             args: args(&["list"]),
             prep: Prep::RewindIndex(1000),
         },
-        "fold.one" => Plan::Unsupported("no draft fold yet (rn-ghj)"),
-        "merge.comment-resolve" => Plan::Unsupported("no comment resolver yet (rn-zzo)"),
+        "fold.one" => Plan::Incoming(crate::incoming::Kind::Fold),
+        "apply.place-new" => Plan::Incoming(crate::incoming::Kind::PlaceNew),
+        "commit.merge-clean" => Plan::Merge(crate::merge::Kind::SaveClean),
+        "commit.merge-conflict" => Plan::Merge(crate::merge::Kind::SaveConflict),
+        "merge.comment-resolve" => Plan::Merge(crate::merge::Kind::Comments),
+        "merge.field-resolve" => Plan::Merge(crate::merge::Kind::Fields),
         // Local-path remote `origin`, a copy of the store (rn-esd).
         "pull.100" => Plan::Run {
             args: args(&["pull"]),
@@ -487,6 +513,8 @@ impl Bench {
             Plan::Unsupported(why) => return Outcome::Unsupported(why.to_string()),
             Plan::Open => return self.run_open(),
             Plan::Resolve => return self.run_resolve(),
+            Plan::Merge(kind) => return crate::merge::run(&self.work, kind),
+            Plan::Incoming(kind) => return crate::incoming::run(&self.store, &self.spec, kind),
             Plan::Run { args, prep } => (args, prep),
         };
         let args: Vec<String> = args
@@ -528,6 +556,7 @@ impl Bench {
                     REVISION => revision.clone(),
                     MOVED_ID => format!("{STORE_NAME}:{from}-{}", fixture::short_id(MOVED_RUNE)),
                     MOVE_TO => format!("{STORE_NAME}:{to}"),
+                    ROUND_LABEL => format!("bulk-{round}"),
                     _ => a.clone(),
                 })
                 .collect()

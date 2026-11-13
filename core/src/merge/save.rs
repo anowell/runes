@@ -129,6 +129,10 @@ pub fn save(engine: &Engine, lock: &WriteLock, edit: &Edit) -> Result<Saved> {
         Some((text, base, meta)) => record_from(engine, base, edit.path, &name, text, meta)?,
         None => None,
     };
+    if let Some(h) = ours {
+        // Made here, by the command's author: push signs it.
+        engine.raw_note_recorded_here(h)?;
+    }
     let merged = edit
         .result
         .is_some_and(|(_, base, _)| base.changes != history);

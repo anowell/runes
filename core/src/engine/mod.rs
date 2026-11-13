@@ -48,10 +48,13 @@ mod feed;
 pub use feed::{history_walks, FedChange, Feed};
 pub mod change_file;
 mod exchange;
+pub(crate) mod raw;
 mod signatures;
 pub mod store_paths;
 pub use change_file::MAX_CHANGE_BYTES;
 pub use exchange::{is_state, process_alive, Applied, LogPage, Received, Saving};
+#[doc(hidden)]
+pub use raw::set_test_clock;
 pub use signatures::{change_file_authors, verify_change_file, Invalid, KnownKeys, Verdict};
 
 /// The engine pinned by this build (rn-j5m). Benchmark fixtures are cached
@@ -856,7 +859,12 @@ impl Engine {
         pause_point("locked");
         let file = Arc::new(file);
         *held = Arc::downgrade(&file);
-        Ok(WriteLock { _file: file })
+        drop(held);
+        let lock = WriteLock { _file: file };
+        // An apply of changes from elsewhere cut short (rn-ghj) is finished
+        // before anything else writes.
+        crate::merge::repair(self, &lock)?;
+        Ok(lock)
     }
 
     fn txn(&self) -> Result<(Txn, Channel)> {
@@ -1140,7 +1148,7 @@ impl Engine {
             description: meta.batch.as_ref().map(|tag| format!("batch {tag}")),
             timestamp: match meta.timestamp {
                 Some(secs) => timestamp(secs),
-                None => jiff::Timestamp::now(),
+                None => raw::now(),
             },
             authors: meta.authors.iter().map(Author::to_pijul).collect(),
         };

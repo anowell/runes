@@ -7,8 +7,8 @@ use crate::user_config::UserConfig;
 use crate::{commit_scope, engine_for, output, record_identity, resolve_commit_author};
 use runes_core::cache;
 use runes_core::config::Store;
-use runes_core::engine::{Author, ChangeMeta, WriteLock};
-use runes_core::identity::{Identity, MAILMAP_FILE};
+use runes_core::engine::{ChangeMeta, WriteLock};
+use runes_core::identity::MAILMAP_FILE;
 use runes_core::merge::{self, Area, Base, Edit, Saved};
 use runes_core::Result;
 use serde_json::{json, Value};
@@ -57,9 +57,19 @@ pub fn save(
     message: &str,
 ) -> Result<Saved> {
     let engine = engine_for(store)?;
-    let (name, email) = resolve_commit_author(user_cfg, None)?;
-    record_identity(store, &Identity::from_parts(&name, &email))?;
-    let meta = ChangeMeta::new(message, Author::new(&name, &email));
+    let author = resolve_commit_author(user_cfg, None)?;
+    record_identity(store, &author.person())?;
+    let (authors, claim) = crate::authors::change_authors(store, &engine, lock, &author)?;
+    // A key's first claim in this store is its own change, recorded first.
+    if let Some(claim) = claim {
+        engine.record_each(lock, &[claim])?;
+    }
+    let meta = ChangeMeta {
+        message: message.to_string(),
+        authors,
+        batch: None,
+        timestamp: None,
+    };
     let rel = path.strip_prefix(&store.path).unwrap_or(path).to_path_buf();
     let saved = merge::save(
         &engine,
@@ -73,7 +83,7 @@ pub fn save(
     // A new name in the mailmap is recorded on its own.
     let mailmap = PathBuf::from(MAILMAP_FILE);
     if store.path.join(&mailmap).exists() && engine.is_modified(&mailmap).unwrap_or(false) {
-        commit_scope(store, &[mailmap], None, message, &name, &email)?;
+        commit_scope(store, &[mailmap], None, message, &author)?;
     }
     // A kept draft is not what was recorded: the row stays modified.
     let when = (saved.change.is_some() && !saved.draft_kept).then(crate::now_epoch_secs);

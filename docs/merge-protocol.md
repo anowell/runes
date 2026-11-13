@@ -137,9 +137,9 @@ second call on the same batch folds drafts again.
   the draft only) and listed in `Incoming::folded`. A draft of a file the
   batch deletes is kept on disk, untracked, in `Incoming::orphaned`. Files
   the batch did not touch are not read or written.
-- **Crashes.** Before applying, a marker (`.pijul/runes-incoming`) records
+- **Crashes.** Before applying, a marker (`.pijul/runes-applying`) records
   the log position; every file write is planned into
-  `.pijul/runes-incoming.plan` before any is made. The next write lock
+  `.pijul/runes-applying.plan` before any is made. The next write lock
   finishes or rolls back a batch a crash interrupted
   (`fold_kill9_leaves_draft_unrecorded`, `fold_is_atomic_on_error`).
 - **Amended changes are refused.** A change that replaces earlier changes

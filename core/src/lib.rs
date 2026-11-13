@@ -7,6 +7,7 @@ pub mod engine;
 pub mod exchange;
 pub mod identity;
 pub mod layout;
+pub mod merge;
 #[cfg(feature = "migrate-jj")]
 pub mod migrate;
 pub mod model;
@@ -84,6 +85,28 @@ impl From<rusqlite::Error> for Error {
 /// rename (on macOS that orders the write but does not flush the drive's
 /// cache, unlike `F_FULLFSYNC`); the directory is not fsynced, so a power
 /// loss may undo the rename and leave the previous complete version.
+/// [`write_atomic`] without the fsync: readers see the old or the new
+/// bytes, never a mix, but a crash may lose the write. For files about to
+/// be recorded in the same command (a bulk edit), where losing the write
+/// before the record loses nothing recorded.
+pub fn write_replace(path: &std::path::Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| Error::new(format!("{} has no directory", path.display())))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let written =
+        std::fs::write(&tmp, contents.as_ref()).and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::new(format!("write {}: {err}", path.display())));
+    }
+    Ok(())
+}
+
 pub fn write_atomic(path: &std::path::Path, contents: impl AsRef<[u8]>) -> Result<()> {
     use std::io::Write;
     let dir = path

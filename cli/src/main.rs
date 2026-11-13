@@ -6,6 +6,7 @@ mod links;
 mod moves;
 mod output;
 mod remote;
+mod saving;
 mod sync;
 mod table;
 mod user_config;
@@ -463,8 +464,10 @@ struct ShowArgs {
 
 #[derive(Debug, Parser)]
 struct EditArgs {
-    /// Rune doc ID (or store:id)
-    id: String,
+    /// Rune doc ID (or store:id); several apply the field flags to each,
+    /// recorded as one change per rune in one transaction
+    #[arg(required = true, num_args = 1..)]
+    ids: Vec<String>,
     /// Set the title
     #[arg(long)]
     title: Option<String>,
@@ -1674,16 +1677,19 @@ fn commit_store_changes(
     message: &str,
     author: &CommitAuthor,
 ) -> Result<()> {
-    commit_scope(store, paths, None, message, author)
+    commit_scope(store, paths, None, message, author).map(|_| ())
 }
 
+/// Record `paths` (or what changed `under` a directory), one change per
+/// rune. Returns the drafts given a new id because theirs was taken
+/// meanwhile, as (old id, new id).
 fn commit_scope(
     store: &Store,
     paths: &[PathBuf],
     under: Option<&Path>,
     message: &str,
     commit_author: &CommitAuthor,
-) -> Result<()> {
+) -> Result<Vec<(String, String)>> {
     let engine = engine_for(store)?;
     let lock = engine.lock_write()?;
     record_identity(store, &commit_author.person())?;
@@ -1723,6 +1729,14 @@ fn commit_scope(
             paths.push(mv.to);
         }
         paths.retain(|p| p != &mv.from);
+    }
+    let mut reassigned = Vec::new();
+    for path in paths.iter_mut() {
+        if let Some((old, new, rel)) = reassign_taken_draft(store, &engine, path)? {
+            eprintln!("note: {old} was taken meanwhile by another rune; this draft is now {new}");
+            reassigned.push((old, new));
+            *path = rel;
+        }
     }
     let (change_authors, claim) = authors::change_authors(store, &engine, &lock, commit_author)?;
     let meta = || ChangeMeta {
@@ -1764,7 +1778,66 @@ fn commit_scope(
     drop(lock);
     let when = (recorded.iter().any(Option::is_some)).then(now_epoch_secs);
     cache::refresh(store, &paths, when)?;
-    Ok(())
+    Ok(reassigned)
+}
+
+/// A draft (a rune file never recorded) whose id a recorded rune took
+/// meanwhile, for example one that arrived from another replica, gets a
+/// fresh id before it is recorded (rn-ghj): nothing refers to an
+/// unrecorded draft, so this loses nothing, while recording it would make a
+/// duplicate id. Returns (old id, new id, new store-relative path).
+fn reassign_taken_draft(
+    store: &Store,
+    engine: &Engine,
+    rel: &Path,
+) -> Result<Option<(String, String, PathBuf)>> {
+    let full = store.path.join(rel);
+    if !full.is_file()
+        || rel.file_name().and_then(|n| n.to_str()) == Some(layout::MILESTONE_FILE)
+        || engine.is_tracked(rel)?
+    {
+        return Ok(None);
+    }
+    let Some(id) = layout::path_id(rel) else {
+        return Ok(None);
+    };
+    // Every file holding the id: the index, caught up with the channel
+    // first, holds every recorded rune; without an index, the project's
+    // bucket listings (rn-6at). Plus the draft's own bucket, for a rune
+    // placed there and not indexed yet.
+    let parent = rel.parent().unwrap_or(Path::new(""));
+    let prefix = format!("{}--", parse_full_id(&id)?.short);
+    let mut candidates = match cache::paths_of(store, &id)? {
+        Some(paths) => paths,
+        None => layout::resolve(&store.path, &id)?,
+    };
+    for entry in fs::read_dir(store.path.join(parent))?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(&prefix) {
+            candidates.push(parent.join(name));
+        }
+    }
+    let taken = candidates.iter().any(|other| {
+        other != rel
+            && layout::path_matches(other, &id)
+            && engine.is_tracked(other).unwrap_or(false)
+    });
+    if !taken {
+        return Ok(None);
+    }
+    let mut doc = parse_doc(&full)?;
+    let parsed = parse_full_id(&id)?;
+    let dir = full
+        .parent()
+        .ok_or_else(|| Error::new("Invalid rune path"))?
+        .to_path_buf();
+    let short = new_short_id(store, &parsed.project, &dir)?;
+    let new_id = format!("{}-{short}", parsed.project);
+    doc.id = new_id.clone();
+    let new_full = dir.join(layout::rune_file_name(&short, &doc.title));
+    write_atomic(&new_full, render_doc(&doc))?;
+    fs::remove_file(&full)?;
+    Ok(Some((id, new_id, store_rel(store, &new_full))))
 }
 
 /// Whether `.mailmap` has an edit to record with the next change. Its
@@ -2061,9 +2134,24 @@ fn maybe_commit(
 }
 
 /// `--json` result of a command that wrote the rune at `path` (absolute).
-fn print_written(store: &Store, path: &Path, committed: bool) -> Result<()> {
+fn print_written(
+    store: &Store,
+    path: &Path,
+    committed: bool,
+    saved: Option<&runes_core::merge::Saved>,
+) -> Result<()> {
     let rel = path.strip_prefix(&store.path).unwrap_or(path);
-    output::written(store, rel, committed, serde_json::json!({}))
+    output::written(
+        store,
+        rel,
+        committed,
+        serde_json::json!({ "merge": saving::json(saved) }),
+    )
+}
+
+/// `path` (absolute) relative to the store.
+fn store_rel(store: &Store, path: &Path) -> PathBuf {
+    path.strip_prefix(&store.path).unwrap_or(path).to_path_buf()
 }
 
 fn store_relative(store: &Store, paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -4238,9 +4326,118 @@ fn list_container_children(container: &Path) -> Result<Vec<String>> {
     }
     Ok(rows)
 }
+/// The field flags of `runes edit`.
+struct FieldEdits {
+    title: Option<String>,
+    status: Option<String>,
+    assignee: Option<String>,
+    add_labels: Vec<String>,
+    remove_labels: Vec<String>,
+    milestone: Option<String>,
+    add_relations: Vec<String>,
+    remove_relations: Vec<String>,
+    add_deps: Vec<String>,
+    remove_deps: Vec<String>,
+}
+
+impl FieldEdits {
+    fn any(&self) -> bool {
+        self.title.is_some()
+            || self.status.is_some()
+            || self.assignee.is_some()
+            || !self.add_labels.is_empty()
+            || !self.remove_labels.is_empty()
+            || self.milestone.is_some()
+            || !self.add_relations.is_empty()
+            || !self.remove_relations.is_empty()
+            || !self.add_deps.is_empty()
+            || !self.remove_deps.is_empty()
+    }
+
+    fn apply(
+        &self,
+        doc: &mut RuneDoc,
+        store: &Store,
+        user_cfg: &UserConfig,
+        states: &StateConfig,
+    ) -> Result<()> {
+        let FieldEdits {
+            title,
+            status,
+            assignee,
+            add_labels,
+            remove_labels,
+            milestone,
+            add_relations,
+            remove_relations,
+            add_deps,
+            remove_deps,
+        } = self;
+        let doc = &mut *doc;
+        if let Some(status_value) = status.clone() {
+            doc.status = status_value;
+            normalize_status(doc, states)?;
+        }
+        if let Some(assignee_value) = assignee.clone() {
+            if assignee_value.eq_ignore_ascii_case("none") {
+                doc.assignee = None;
+            } else {
+                let resolved = user_cfg
+                    .resolve_user_alias(&assignee_value)
+                    .unwrap_or(assignee_value);
+                doc.assignee = Some(canonical_user_value(store, &resolved)?);
+            }
+        }
+        for label in add_labels {
+            if !doc.labels.iter().any(|l| l == label) {
+                doc.labels.push(label.clone());
+            }
+        }
+        for label in remove_labels {
+            doc.labels.retain(|l| l != label);
+        }
+        if let Some(milestone_value) = milestone {
+            if milestone_value == "none" {
+                doc.milestone = None;
+            } else {
+                doc.milestone = Some(milestone_value.clone());
+            }
+        }
+        let added = parse_relations(add_relations)?;
+        for (kind, target) in added {
+            if !doc.relations.iter().any(|(existing_kind, existing_id)| {
+                existing_kind == &kind && existing_id == &target
+            }) {
+                doc.relations.push((kind, target));
+            }
+        }
+        let removed = parse_relations(remove_relations)?;
+        for (kind, target) in removed {
+            doc.relations.retain(|(existing_kind, existing_id)| {
+                existing_kind != &kind || existing_id != &target
+            });
+        }
+        for dep in add_deps {
+            if !doc.deps.iter().any(|d| d == dep) {
+                doc.deps.push(dep.clone());
+            }
+        }
+        for dep in remove_deps {
+            doc.deps.retain(|d| d != dep);
+        }
+        if let Some(title_value) = title {
+            if !title_value.is_empty() {
+                doc.title = title_value.clone();
+                doc.body = replace_title(&doc.body, title_value);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn run_edit(args: EditArgs) -> Result<()> {
     let EditArgs {
-        id,
+        ids,
         title,
         status,
         assignee,
@@ -4256,6 +4453,30 @@ fn run_edit(args: EditArgs) -> Result<()> {
         no_commit,
         message,
     } = args;
+    let fields = FieldEdits {
+        title,
+        status,
+        assignee,
+        add_labels,
+        remove_labels,
+        milestone,
+        add_relations,
+        remove_relations,
+        add_deps,
+        remove_deps,
+    };
+    if ids.len() > 1 {
+        if file.is_some() || edit || !fields.any() {
+            return Err(Error::new(
+                "several ids take field flags only (no -e, no -f)",
+            ));
+        }
+        if fields.title.is_some() {
+            return Err(Error::new("--title takes one id"));
+        }
+        return run_bulk_edit(&ids, &fields, no_commit, message.as_deref());
+    }
+    let id = ids.into_iter().next().expect("one id");
     let (cfg, user_cfg, cwd) = load_context()?;
     // Flag and file edits read, rewrite and record under the write lock; an
     // editor session must not hold it, and takes it to save (below).
@@ -4266,22 +4487,27 @@ fn run_edit(args: EditArgs) -> Result<()> {
         let (store, path, lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
         (store, path, Some(lock))
     };
-    // The text the edit starts from: an editor session refuses to save
-    // over anything else.
+    // The text the edit starts from, and the recorded state it was made
+    // from (rn-ghj). A flag or file edit of a rune whose file holds a draft
+    // that is not this command's is made on the recorded text, and the
+    // draft stays a draft on top.
     let original_text = fs::read_to_string(&path)?;
-    let mut doc = parse_doc_text(&original_text, &path)?;
+    let started = if no_commit {
+        None
+    } else {
+        saving::start(&store, &path)?
+    };
+    let draft_mode = !edit
+        && started
+            .as_ref()
+            .is_some_and(|(base, disk)| *disk != base.text);
+    let mut doc = match &started {
+        Some((base, _)) if draft_mode => parse_doc_text(&base.text, &path)?,
+        _ => parse_doc_text(&original_text, &path)?,
+    };
     let original_doc = doc.clone();
     let original_title = doc.title.clone();
-    let has_field_edits = title.is_some()
-        || status.is_some()
-        || assignee.is_some()
-        || !add_labels.is_empty()
-        || !remove_labels.is_empty()
-        || milestone.is_some()
-        || !add_relations.is_empty()
-        || !remove_relations.is_empty()
-        || !add_deps.is_empty()
-        || !remove_deps.is_empty();
+    let has_field_edits = fields.any();
     if file.is_some() && edit {
         return Err(Error::new("Cannot use both --file and --edit"));
     }
@@ -4321,71 +4547,15 @@ fn run_edit(args: EditArgs) -> Result<()> {
     }
 
     if has_field_edits {
-        if let Some(status_value) = status {
-            doc.status = status_value;
-            normalize_status(&mut doc, &states)?;
-        }
-        if let Some(assignee_value) = assignee {
-            if assignee_value.eq_ignore_ascii_case("none") {
-                doc.assignee = None;
-            } else {
-                let resolved = user_cfg
-                    .resolve_user_alias(&assignee_value)
-                    .unwrap_or(assignee_value);
-                doc.assignee = Some(canonical_user_value(&store, &resolved)?);
-            }
-        }
-        for label in add_labels {
-            if !doc.labels.iter().any(|l| l == &label) {
-                doc.labels.push(label);
-            }
-        }
-        for label in remove_labels {
-            doc.labels.retain(|l| l != &label);
-        }
-        if let Some(milestone_value) = milestone {
-            if milestone_value == "none" {
-                doc.milestone = None;
-            } else {
-                doc.milestone = Some(milestone_value);
-            }
-        }
-        let added = parse_relations(&add_relations)?;
-        for (kind, target) in added {
-            if !doc.relations.iter().any(|(existing_kind, existing_id)| {
-                existing_kind == &kind && existing_id == &target
-            }) {
-                doc.relations.push((kind, target));
-            }
-        }
-        let removed = parse_relations(&remove_relations)?;
-        for (kind, target) in removed {
-            doc.relations.retain(|(existing_kind, existing_id)| {
-                existing_kind != &kind || existing_id != &target
-            });
-        }
-        for dep in add_deps {
-            if !doc.deps.iter().any(|d| d == &dep) {
-                doc.deps.push(dep);
-            }
-        }
-        for dep in remove_deps {
-            doc.deps.retain(|d| d != &dep);
-        }
-        if let Some(title_value) = &title {
-            if title_value.is_empty() {
-                // Empty --title means keep the original title
-            } else {
-                doc.title = title_value.clone();
-                doc.body = replace_title(&doc.body, title_value);
-            }
-        }
+        fields.apply(&mut doc, &store, &user_cfg, &states)?;
     }
 
     if has_field_edits || has_file {
         links::normalize_refs(&store, &mut doc);
         links::check_added(&store, Some(&original_doc), &doc)?;
-        write_atomic(&path, render_doc(&doc))?;
+        if !draft_mode {
+            write_atomic(&path, render_doc(&doc))?;
+        }
     } else if output::json() {
         return Err(Error::new(
             "an editor session cannot share --json output; pass field flags or -f",
@@ -4437,35 +4607,122 @@ fn run_edit(args: EditArgs) -> Result<()> {
         let (body, effective_title) = ensure_title(&doc.body, &original_title);
         doc.body = body;
         doc.title = effective_title;
-        // Save under the lock, and only over the text the editor started
-        // from: a change recorded or written meanwhile is never reverted.
-        // Merging it in is rn-ghj; until then the edit is refused and kept.
+        // Save under the lock. A change recorded meanwhile is merged in
+        // (rn-ghj, merge protocol v1), never reverted; a draft written to the
+        // file meanwhile stays a draft on top.
         lock = Some(engine_for(&store)?.lock_write()?);
         let current = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)
             .ok()
-            .filter(|(_, current)| *current == path)
-            .and_then(|(_, current)| fs::read_to_string(current).ok());
-        if current.as_deref() != Some(original_text.as_str()) {
-            eprintln!("error: {id} changed while the editor was open; your edits were not applied");
-            eprintln!("Your edits are saved in: {}", tmp_path.display());
-            eprintln!(
-                "Compare with `runes show {id}`, bring its changes into the draft, then apply with: runes edit {id} -f {}",
-                tmp_path.display()
-            );
-            return Err(Error::new("Rune changed while the editor was open"));
+            .map(|(_, current)| current);
+        let disk_now = current
+            .as_ref()
+            .and_then(|current| fs::read_to_string(current).ok());
+        let unchanged = current.as_deref() == Some(path.as_path())
+            && disk_now.as_deref() == Some(original_text.as_str())
+            && match &started {
+                Some((base, _)) => {
+                    base.is_current(&*engine_for(&store)?, &store_rel(&store, &path))?
+                }
+                None => true,
+            };
+        if unchanged {
+            write_atomic(&path, render_doc(&doc))?;
+        } else {
+            // Mergeable when the session started on the recorded text, or
+            // its starting draft is still what the file holds.
+            let mergeable = match (&started, &current, &disk_now) {
+                (Some((base, _)), Some(_), Some(disk_now)) => {
+                    !no_commit && (original_text == base.text || *disk_now == original_text)
+                }
+                _ => false,
+            };
+            if !mergeable {
+                eprintln!(
+                    "error: {id} changed while the editor was open; your edits were not applied"
+                );
+                eprintln!("Your edits are saved in: {}", tmp_path.display());
+                eprintln!(
+                    "Compare with `runes show {id}`, bring its changes into the draft, then apply with: runes edit {id} -f {}",
+                    tmp_path.display()
+                );
+                return Err(Error::new("Rune changed while the editor was open"));
+            }
+            let (base, _) = started.as_ref().expect("mergeable");
+            let current = current.expect("mergeable");
+            let disk_now = disk_now.expect("mergeable");
+            let base_now = runes_core::merge::Base::of(
+                &*engine_for(&store)?,
+                &store_rel(&store, &current),
+            )?
+            .ok_or_else(|| Error::new(format!("{id} is no longer recorded in this store")))?;
+            let draft = (disk_now != base_now.text && disk_now != original_text)
+                .then_some((disk_now.as_str(), &base_now));
+            let snippets = edit_change_snippets(&original_doc, &doc);
+            let msg = message
+                .clone()
+                .unwrap_or_else(|| build_commit_message("Update", &doc.id, &snippets));
+            let saved = saving::save(
+                &store,
+                lock.as_ref().expect("held"),
+                &user_cfg,
+                &current,
+                base,
+                &render_doc(&doc),
+                draft,
+                &msg,
+            )?;
+            drop(session);
+            let _ = fs::remove_file(&tmp_path);
+            saving::report(&doc.id, &saved);
+            prune_drafts_for_rune(&store.name, &doc.id);
+            // A title the merge settled cleanly renames the file now.
+            if !saved.draft_kept && saved.conflicts.is_empty() {
+                let final_path = reconcile_filename(&store, &current, &doc.id)?;
+                if final_path != current {
+                    maybe_commit(
+                        &store,
+                        false,
+                        Some(&msg),
+                        &msg,
+                        &user_cfg,
+                        std::slice::from_ref(&final_path),
+                    )?;
+                }
+            }
+            return Ok(());
         }
-        write_atomic(&path, render_doc(&doc))?;
         // Clean up tmp file on success
         drop(session);
         let _ = fs::remove_file(&tmp_path);
     } else {
         return Err(Error::new("No edits specified and no editor available"));
     }
+    let snippets = edit_change_snippets(&original_doc, &doc);
+    let default_msg = build_commit_message("Update", &doc.id, &snippets);
+    if draft_mode {
+        // The file keeps its draft, so it keeps its name until the draft
+        // is committed.
+        let (base, disk) = started.as_ref().expect("draft mode");
+        let saved = saving::save(
+            &store,
+            lock.as_ref().expect("held"),
+            &user_cfg,
+            &path,
+            base,
+            &render_doc(&doc),
+            Some((disk, base)),
+            message.as_deref().unwrap_or(&default_msg),
+        )?;
+        saving::report(&doc.id, &saved);
+        prune_drafts_for_rune(&store.name, &doc.id);
+        if output::json() {
+            return print_written(&store, &path, saved.change.is_some(), Some(&saved));
+        }
+        return Ok(());
+    }
     let _lock = lock;
     let final_path = reconcile_filename(&store, &path, &doc.id)?;
     prune_drafts_for_rune(&store.name, &doc.id);
-    let snippets = edit_change_snippets(&original_doc, &doc);
-    let default_msg = build_commit_message("Update", &doc.id, &snippets);
     let committed = maybe_commit(
         &store,
         no_commit,
@@ -4475,7 +4732,99 @@ fn run_edit(args: EditArgs) -> Result<()> {
         std::slice::from_ref(&final_path),
     )?;
     if output::json() {
-        return print_written(&store, &final_path, committed);
+        return print_written(&store, &final_path, committed, None);
+    }
+    Ok(())
+}
+
+/// `runes edit a b c --label x`: the field flags on each rune, recorded as
+/// one change per rune, all in one transaction with one commit (rn-ghj).
+/// A rune holding a draft that is not this command's is saved alone
+/// through merge on save, so the draft stays a draft.
+fn run_bulk_edit(
+    ids: &[String],
+    fields: &FieldEdits,
+    no_commit: bool,
+    message: Option<&str>,
+) -> Result<()> {
+    let (cfg, user_cfg, cwd) = load_context()?;
+    let states = user_cfg.state_config()?;
+    let mut by_store: Vec<(Store, Vec<String>)> = Vec::new();
+    for id in ids {
+        let (store, _) = resolve_rune_id(&cfg, &user_cfg, &cwd, id)?;
+        match by_store.iter_mut().find(|(s, _)| s.path == store.path) {
+            Some((_, list)) => list.push(id.clone()),
+            None => by_store.push((store, vec![id.clone()])),
+        }
+    }
+    let mut items = Vec::new();
+    for (store, ids) in by_store {
+        let lock = engine_for(&store)?.lock_write()?;
+        let mut plain = Vec::new();
+        let mut saved_paths = Vec::new();
+        for id in &ids {
+            let (_, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, id)?;
+            let draft = if no_commit && message.is_none() {
+                None
+            } else {
+                saving::draft(&store, &path)?
+            };
+            let text = match &draft {
+                Some((base, _)) => base.text.clone(),
+                None => fs::read_to_string(&path)?,
+            };
+            let mut doc = parse_doc_text(&text, &path)?;
+            let original = doc.clone();
+            fields.apply(&mut doc, &store, &user_cfg, &states)?;
+            links::normalize_refs(&store, &mut doc);
+            links::check_added(&store, Some(&original), &doc)?;
+            let rendered = render_doc(&doc);
+            let default_msg = build_commit_message("Update", &doc.id, &[]);
+            match draft {
+                Some((base, disk)) => {
+                    let saved = saving::save(
+                        &store,
+                        &lock,
+                        &user_cfg,
+                        &path,
+                        &base,
+                        &rendered,
+                        Some((&disk, &base)),
+                        message.unwrap_or(&default_msg),
+                    )?;
+                    saving::report(&doc.id, &saved);
+                    saved_paths.push((path, saved.change.is_some()));
+                }
+                None => {
+                    if rendered != text {
+                        // Recorded below, in this command: no fsync each.
+                        runes_core::write_replace(&path, &rendered)?;
+                    }
+                    plain.push(path);
+                }
+            }
+        }
+        let default_msg = format!("Update {} runes", plain.len());
+        // (No paths would mean every changed rune to `maybe_commit`.)
+        let committed = !plain.is_empty()
+            && maybe_commit(&store, no_commit, message, &default_msg, &user_cfg, &plain)?;
+        drop(lock);
+        for path in plain {
+            items.push((store.clone(), path, committed));
+        }
+        for (path, committed) in saved_paths {
+            items.push((store.clone(), path, committed));
+        }
+    }
+    if output::json() {
+        let mut list = Vec::new();
+        for (store, path, committed) in items {
+            let rel = store_rel(&store, &path);
+            let mut row = output::summary_at(&store, &rel)?.unwrap_or(serde_json::json!({}));
+            row["committed"] = serde_json::json!(committed);
+            list.push(row);
+        }
+        output::all_items(list);
     }
     Ok(())
 }
@@ -4523,8 +4872,18 @@ fn run_comment(args: CommentArgs) -> Result<()> {
 
     // Read, rewrite and record the rune under the write lock (never across
     // the editor above), so a concurrent writer's comment is not lost.
-    let (store, path, _lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
-    let mut doc = parse_doc(&path)?;
+    let (store, path, lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
+    // A draft on disk that is not this command's stays a draft (rn-ghj):
+    // the comment is made on the recorded text and the draft folded on top.
+    let started = if no_commit {
+        None
+    } else {
+        saving::start(&store, &path)?.filter(|(base, disk)| *disk != base.text)
+    };
+    let mut doc = match &started {
+        Some((base, _)) => parse_doc_text(&base.text, &path)?,
+        None => parse_doc(&path)?,
+    };
 
     // Find or create the Comments section in the body
     let body = &doc.body;
@@ -4608,19 +4967,38 @@ fn run_comment(args: CommentArgs) -> Result<()> {
     }
 
     doc.body = new_body;
-    write_atomic(&path, render_doc(&doc))?;
-    prune_drafts_for_rune(&store.name, &doc.id);
     let default_msg = build_commit_message("Comment on", &doc.id, &[]);
-    let committed = maybe_commit(
-        &store,
-        no_commit,
-        None,
-        &default_msg,
-        &user_cfg,
-        std::slice::from_ref(&path),
-    )?;
+    let (committed, saved) = match &started {
+        Some((base, disk)) => {
+            let saved = saving::save(
+                &store,
+                &lock,
+                &user_cfg,
+                &path,
+                base,
+                &render_doc(&doc),
+                Some((disk, base)),
+                &default_msg,
+            )?;
+            saving::report(&doc.id, &saved);
+            (saved.change.is_some(), Some(saved))
+        }
+        None => {
+            write_atomic(&path, render_doc(&doc))?;
+            let committed = maybe_commit(
+                &store,
+                no_commit,
+                None,
+                &default_msg,
+                &user_cfg,
+                std::slice::from_ref(&path),
+            )?;
+            (committed, None)
+        }
+    };
+    prune_drafts_for_rune(&store.name, &doc.id);
     if output::json() {
-        return print_written(&store, &path, committed);
+        return print_written(&store, &path, committed, saved.as_ref());
     }
     Ok(())
 }
@@ -4707,18 +5085,22 @@ fn run_commit(args: CommitArgs) -> Result<()> {
     }
     // A single rune names its file; a project or store scope records what
     // changed under it.
-    match (targets.is_empty(), paths.first()) {
+    let reassigned = match (targets.is_empty(), paths.first()) {
         (true, Some(dir)) => {
             let dir = dir.clone();
             commit_scope(&store, &[], Some(&dir), &msg, &author)?
         }
-        _ => commit_store_changes(&store, &paths, &msg, &author)?,
-    }
+        _ => commit_scope(&store, &paths, None, &msg, &author)?,
+    };
     if output::json() {
         output::object(serde_json::json!({
             "store": store.name,
             "scope": scope_label,
             "committed": true,
+            "reassigned": reassigned
+                .iter()
+                .map(|(from, to)| serde_json::json!({ "from": from, "to": to }))
+                .collect::<Vec<_>>(),
         }));
     } else {
         println!("Committed changes in {}", store.name);
@@ -4819,6 +5201,24 @@ fn run_move(args: MoveArgs) -> Result<()> {
             source_doc.id
         )));
     }
+    // A draft that is not this command's follows the file (rn-ghj): the
+    // move records the recorded text, then the draft is folded on top at
+    // the new path, unrecorded. Until then a copy waits in the drafts
+    // directory, so a crash cannot lose it.
+    let draft = if no_commit && message.is_none() {
+        None
+    } else {
+        saving::draft(&from_store, &source_path)?
+    };
+    let backup = match &draft {
+        Some((base, disk)) => {
+            let backup = draft_path(&from_store.name, &source_doc.id, &source_doc.title, disk)?;
+            write_atomic(&backup, disk)?;
+            write_atomic(&source_path, &base.text)?;
+            Some(backup)
+        }
+        None => None,
+    };
     let target_path = move_rune(
         &from_store,
         &to_store,
@@ -4869,6 +5269,23 @@ fn run_move(args: MoveArgs) -> Result<()> {
         )?;
         (committed, rewritten)
     };
+    let mut saved = None;
+    if let (Some((base, disk)), Some(backup)) = (draft, backup) {
+        if from_store.name == to_store.name {
+            let lock = engine_for(&to_store)?.lock_write()?;
+            let folded = saving::fold(&to_store, &lock, &target_path, &disk, &base)?;
+            saving::report(&new_id, &folded);
+            saved = Some(folded);
+        } else {
+            // A new file in the other store: the draft, under its new id,
+            // is an unrecorded edit of what the move recorded there.
+            let mut doc = parse_doc_text(&disk, &target_path)?;
+            doc.id = new_id.clone();
+            write_atomic(&target_path, render_doc(&doc))?;
+            cache::refresh(&to_store, &[store_rel(&to_store, &target_path)], None)?;
+        }
+        let _ = fs::remove_file(backup);
+    }
     if output::json() {
         let rel = target_path
             .strip_prefix(&to_store.path)
@@ -4880,6 +5297,7 @@ fn run_move(args: MoveArgs) -> Result<()> {
             serde_json::json!({
                 "previousId": source_doc.id,
                 "rewritten": rewritten.ids(),
+                "merge": saving::json(saved.as_ref()),
             }),
         );
     }
@@ -4896,28 +5314,29 @@ fn run_archive(args: ArchiveArgs) -> Result<()> {
         message,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
-    let (store, path, _lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
-    let (doc, paths) = archive_rune(&path)?;
+    let (store, path, lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
+    let doc = parse_doc(&path)?;
     let default_msg = format!("Archive {}", doc.id);
-    let committed = maybe_commit(
+    let (committed, saved) = rewrite_runes(
         &store,
+        &lock,
+        &user_cfg,
+        &family(&path)?,
         no_commit,
         message.as_deref(),
         &default_msg,
-        &user_cfg,
-        &paths,
+        &|each| !std::mem::replace(&mut each.archived, true),
     )?;
     if output::json() {
-        return print_written(&store, &path, committed);
+        return print_written(&store, &path, committed, saved.as_ref());
     }
     Ok(())
 }
 
-/// Archive a rune by its frontmatter flag, in place (a rune never changes
-/// directory, rn-ypb). A milestone takes its children with it. Returns the
-/// doc and the files written.
-fn archive_rune(source_path: &Path) -> Result<(RuneDoc, Vec<PathBuf>)> {
-    let doc = parse_doc(source_path)?;
+/// The rune at `source_path` and, for a milestone, its children: what
+/// archive and delete act on together (a rune never changes directory,
+/// rn-ypb).
+fn family(source_path: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = vec![source_path.to_path_buf()];
     if source_path.file_name().and_then(|s| s.to_str()) == Some(layout::MILESTONE_FILE) {
         let container = source_path
@@ -4930,14 +5349,71 @@ fn archive_rune(source_path: &Path) -> Result<(RuneDoc, Vec<PathBuf>)> {
             }
         }
     }
-    for path in &paths {
-        let mut each = parse_doc(path)?;
-        if !each.archived {
-            each.archived = true;
-            write_atomic(path, render_doc(&each))?;
+    Ok(paths)
+}
+
+/// Rewrite the runes at `paths` (absolute) with `change` (which says
+/// whether it changed the doc) and record them as one change, or leave them
+/// unrecorded with `--no-commit`. A file holding a draft that is not this
+/// command's (rn-ghj) is changed from its recorded text and saved alone
+/// through merge on save: the command's edit is recorded, the draft folded
+/// on top and left unrecorded. Returns whether anything was recorded, and
+/// the save of the first file if it went through merge on save.
+#[allow(clippy::too_many_arguments)]
+fn rewrite_runes(
+    store: &Store,
+    lock: &engine::WriteLock,
+    user_cfg: &UserConfig,
+    paths: &[PathBuf],
+    no_commit: bool,
+    message: Option<&str>,
+    default_msg: &str,
+    change: &dyn Fn(&mut RuneDoc) -> bool,
+) -> Result<(bool, Option<runes_core::merge::Saved>)> {
+    let mut plain = Vec::new();
+    let mut first_saved = None;
+    let mut recorded = false;
+    for (i, path) in paths.iter().enumerate() {
+        let draft = if no_commit && message.is_none() {
+            None
+        } else {
+            saving::draft(store, path)?
+        };
+        match draft {
+            Some((base, disk)) => {
+                let mut doc = parse_doc_text(&base.text, path)?;
+                if !change(&mut doc) {
+                    continue;
+                }
+                let saved = saving::save(
+                    store,
+                    lock,
+                    user_cfg,
+                    path,
+                    &base,
+                    &render_doc(&doc),
+                    Some((&disk, &base)),
+                    message.unwrap_or(default_msg),
+                )?;
+                saving::report(&doc.id, &saved);
+                recorded |= saved.change.is_some();
+                if i == 0 {
+                    first_saved = Some(saved);
+                }
+            }
+            None => {
+                let mut doc = parse_doc(path)?;
+                if change(&mut doc) {
+                    write_atomic(path, render_doc(&doc))?;
+                }
+                plain.push(path.clone());
+            }
         }
     }
-    Ok((doc, paths))
+    if !plain.is_empty() {
+        recorded |= maybe_commit(store, no_commit, message, default_msg, user_cfg, &plain)?;
+    }
+    Ok((recorded, first_saved))
 }
 fn run_delete(args: DeleteArgs) -> Result<()> {
     let DeleteArgs {
@@ -4947,7 +5423,7 @@ fn run_delete(args: DeleteArgs) -> Result<()> {
         message,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
-    let (store, path, _lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
+    let (store, path, lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
     let rel_path = path
         .strip_prefix(&store.path)
         .map_err(|e| Error::new(e.to_string()))?;
@@ -4958,18 +5434,30 @@ fn run_delete(args: DeleteArgs) -> Result<()> {
         return Err(Error::new("Use --force to delete runes"));
     }
     let (doc, recorded) = if committed {
-        let (doc, written) = tombstone_rune(&path)?;
+        // A tombstone (rn-zzo, merge protocol v1): the archived flag plus
+        // `deleted #true`, recorded as an edit. Deleting the file instead
+        // would conflict with concurrent edits in a way Pijul renders by
+        // apply order (docs/merge-protocol.md). Scoped to what this delete
+        // wrote; a draft that is not its own stays a draft (rn-ghj).
+        let doc = parse_doc(&path)?;
         let default_msg = format!("Delete {}", doc.id);
-        // Scoped to what this delete wrote: other pending drafts stay pending
-        // instead of riding along in the "Delete <id>" commit.
-        let recorded = maybe_commit(
+        let (recorded, _) = rewrite_runes(
             &store,
+            &lock,
+            &user_cfg,
+            &family(&path)?,
             no_commit,
             message.as_deref(),
             &default_msg,
-            &user_cfg,
-            &written,
+            &|each| {
+                let archived = !std::mem::replace(&mut each.archived, true);
+                let deleted = !std::mem::replace(&mut each.deleted, true);
+                archived || deleted
+            },
         )?;
+        if !output::json() {
+            println!("Deleted {}", doc.id);
+        }
         (doc, recorded)
     } else {
         let (doc, removed) = delete_rune(&store, &path)?;
@@ -4988,26 +5476,6 @@ fn run_delete(args: DeleteArgs) -> Result<()> {
         }));
     }
     Ok(())
-}
-
-/// Delete a committed rune by tombstone (rn-zzo, merge protocol v1): the
-/// archived flag plus `deleted #true` in its frontmatter, recorded as an
-/// edit. Deleting the file instead would conflict with concurrent edits in
-/// a way Pijul renders by apply order (docs/merge-protocol.md). A milestone
-/// takes its children with it. Returns the doc and the files written.
-fn tombstone_rune(source_path: &Path) -> Result<(RuneDoc, Vec<PathBuf>)> {
-    let (doc, paths) = archive_rune(source_path)?;
-    for path in &paths {
-        let mut each = parse_doc(path)?;
-        if !each.deleted {
-            each.deleted = true;
-            write_atomic(path, render_doc(&each))?;
-        }
-    }
-    if !output::json() {
-        println!("Deleted {}", doc.id);
-    }
-    Ok((doc, paths))
 }
 
 /// Delete a rune, returning its doc and the path removed — a milestone takes
@@ -5531,7 +5999,7 @@ fn run_restore(args: RestoreArgs) -> Result<()> {
         message,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
-    let (store, path, _lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
+    let (store, path, lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
     let rel_path = path
         .strip_prefix(&store.path)
         .map_err(|e| Error::new(e.to_string()))?;
@@ -5544,10 +6012,39 @@ fn run_restore(args: RestoreArgs) -> Result<()> {
                 rel_path.display()
             ))
         })?;
+    let short_rev = &revision[..revision.len().min(12)];
+    // A draft that is not this command's stays a draft on top of the
+    // restored text (rn-ghj); the file keeps its name until it is recorded.
+    let draft = if no_commit && message.is_none() {
+        None
+    } else {
+        saving::draft(&store, &path)?
+    };
+    if let Some((base, disk)) = draft {
+        let doc = parse_doc_text(&contents, &path)?;
+        if !output::json() {
+            println!("Restored {} to revision {short_rev}", doc.id);
+        }
+        let default_msg = format!("Restore {} to revision {short_rev}", doc.id);
+        let saved = saving::save(
+            &store,
+            &lock,
+            &user_cfg,
+            &path,
+            &base,
+            &contents,
+            Some((&disk, &base)),
+            message.as_deref().unwrap_or(&default_msg),
+        )?;
+        saving::report(&doc.id, &saved);
+        if output::json() {
+            return print_written(&store, &path, saved.change.is_some(), Some(&saved));
+        }
+        return Ok(());
+    }
     write_atomic(&path, &contents)?;
     let doc = parse_doc(&path)?;
     let final_path = reconcile_filename(&store, &path, &doc.id)?;
-    let short_rev = &revision[..revision.len().min(12)];
     if !output::json() {
         println!("Restored {} to revision {short_rev}", doc.id);
     }
@@ -5560,8 +6057,9 @@ fn run_restore(args: RestoreArgs) -> Result<()> {
         &user_cfg,
         std::slice::from_ref(&final_path),
     )?;
+    drop(lock);
     if output::json() {
-        return print_written(&store, &final_path, committed);
+        return print_written(&store, &final_path, committed, None);
     }
     Ok(())
 }

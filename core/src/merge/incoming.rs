@@ -19,9 +19,9 @@
 //!    edit, now made from the new state. Nothing is overwritten or skipped.
 //! 4. Every content is computed before anything is written. The plan (files
 //!    to write and remove, tree entries to add, move and drop) is saved to
-//!    `.pijul/runes-incoming.plan`, then carried out, then removed.
+//!    `.pijul/runes-applying.plan`, then carried out, then removed.
 //!
-//! Crash safety: `.pijul/runes-incoming` names the log position before the
+//! Crash safety: `.pijul/runes-applying` names the log position before the
 //! changes; it is written before they are applied and removed last. The
 //! next command that takes the store's write lock finds it and finishes the
 //! work ([`repair`]): it carries out a saved plan again (every step can be
@@ -47,9 +47,9 @@ use pijul_core as pc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-const MARKER: &str = "runes-incoming";
-const PLAN: &str = "runes-incoming.plan";
-const PLAN_HEADER: &str = "runes-incoming-plan 1";
+const MARKER: &str = "runes-applying";
+const PLAN: &str = "runes-applying.plan";
+const PLAN_HEADER: &str = "runes-applying-plan 1";
 
 /// What applying changes did to the working copy.
 #[derive(Clone, Debug, Default)]

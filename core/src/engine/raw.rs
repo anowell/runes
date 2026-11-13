@@ -51,7 +51,7 @@ pub(crate) fn rebuild_dir(
     message: &str,
     secs: i64,
 ) -> Change {
-    dir_change(parent, name, path, fixed_header(message, secs))
+    entry_change(parent, name, path, fixed_header(message, secs), None)
 }
 
 /// Where a fixed directory change puts its inode vertex.
@@ -127,6 +127,12 @@ impl Engine {
 
     /// The pristine directory (`.pijul`), where Runes keeps its own
     /// bookkeeping files next to the pristine.
+    /// Note a change made here (a person's edit saved through merge on
+    /// save) so that push signs it (rn-zoy).
+    pub(crate) fn raw_note_recorded_here(&self, hash: Hash) -> Result<()> {
+        self.note_recorded_here(std::iter::once(&ChangeHash(hash)))
+    }
+
     pub(crate) fn raw_dot_dir(&self) -> PathBuf {
         dot_dir(&self.root)
     }
