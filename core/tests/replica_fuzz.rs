@@ -2159,7 +2159,9 @@ fn known_c3w_bug3_resolution_as_cycle() {
 /// fuzz's default); with file deletion these four trials of the rn-zzo soak
 /// (seed 0xc0ffee00) diverge, with the tombstone they pass. Replayed by
 /// seed: their minimised change sets (12-21 changes, see
-/// `RUNES_FUZZ_MINIMIZE`) are too large to port by hand.
+/// `RUNES_FUZZ_MINIMIZE`) are too large to port by hand. Since rn-c3w case
+/// 7 (each replica's rendering reproduced by replaying its log alone) these
+/// divergences classify as that case: the same apply-order drawing.
 #[test]
 fn known_file_deletes_diverge() {
     const SEEDS: &[u64] = &[0xc0ffef7b, 0xc0fff340, 0xc0fff5d7, 0xc0fff66b];
@@ -2168,7 +2170,9 @@ fn known_file_deletes_diverge() {
     for &seed in SEEDS {
         let k = 3 + (seed % 2) as usize;
         if let Ok(Some((f, _))) = trial(seed, k, 40, true, &mut stats) {
-            if f.kind == FailureKind::Divergence && classify(&f).is_none() {
+            // Rendered by apply order alone: rn-c3w case 7 names it now.
+            if f.kind == FailureKind::Divergence && classify(&f).is_none_or(|b| b.id == "rn-c3w/7")
+            {
                 diverged.push(seed);
             }
         }
