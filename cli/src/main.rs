@@ -889,32 +889,19 @@ impl LogEntry {
         )
     }
 
-    /// `authors` for `--json`: the person as the store's key claims
-    /// attribute them, then the agent that acted for them, if any.
-    fn authors_json(&self) -> serde_json::Value {
-        authors_json(&self.author, &self.author_email, self.agent.as_deref())
-    }
-
     /// A change in `show --json` (`createdBy`, `updatedBy`).
     fn change_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "revision": self.revision,
-            "time": output::time(Some(self.timestamp)),
-            "authors": self.authors_json(),
-            "verification": self.verification.get().json(),
-        })
+        runes_core::view::change(
+            &self.revision,
+            self.timestamp,
+            &runes_core::authorship::Attribution {
+                name: self.author.clone(),
+                email: self.author_email.clone(),
+                agent: self.agent.clone(),
+            },
+            self.verification.get(),
+        )
     }
-}
-
-/// The `authors` array of a change in `--json` (docs/schema.md): the
-/// attributed person `{name, email}`, then `{name, role: "agent"}` when an
-/// agent acted for them.
-fn authors_json(name: &str, email: &str, agent: Option<&str>) -> serde_json::Value {
-    let mut out = vec![serde_json::json!({ "name": name, "email": email })];
-    if let Some(agent) = agent {
-        out.push(serde_json::json!({ "name": agent, "role": "agent" }));
-    }
-    serde_json::Value::Array(out)
 }
 
 /// The store's engine, opened once per process and shared by every step.
@@ -3846,38 +3833,35 @@ fn run_show(args: ShowArgs) -> Result<()> {
 /// outgoing and incoming references and body (docs/schema.md). At a
 /// revision, the fields and body are that revision's.
 fn print_show_json(store: &Store, rel: &Path, doc: &RuneDoc, at: Option<ChangeHash>) -> Result<()> {
-    let mut fields = output::summary_at(store, rel)?.unwrap_or_else(|| serde_json::json!({}));
+    let summary = output::summary_at(store, rel)?;
     let (created_by, updated_by) = first_and_last_change(store, rel, at)?;
-    let revision = at.map(|hash| hash.to_string());
-    let (deps, relations) = links::outgoing_json(store, doc);
-    let incoming = links::incoming(store, &doc.id)?;
-    let detail = serde_json::json!({
-        "id": doc.id,
-        "kind": doc.kind,
-        "status": output::status(&doc.status),
-        "title": doc.title,
-        "assignee": doc.assignee,
-        "labels": doc.labels,
-        "store": store.name,
-        "path": store.path.join(rel).display().to_string(),
-        "relPath": rel.display().to_string(),
-        "archived": doc.archived,
-        "deleted": doc.deleted,
-        "milestone": doc.milestone,
-        "deps": deps,
-        "relations": relations,
-        "incoming": links::incoming_json(store, &incoming),
-        "fields": doc.frontmatter_extra,
-        "revision": revision,
-        "createdBy": created_by.as_ref().map(LogEntry::change_json),
-        "updatedBy": updated_by.as_ref().map(LogEntry::change_json),
-        "body": doc.body.trim_start_matches('\n'),
-    });
-    if let (serde_json::Value::Object(out), serde_json::Value::Object(more)) = (&mut fields, detail)
-    {
-        out.extend(more);
-    }
-    output::object(fields);
+    // Comments as shown: those of the text shown, credited from the
+    // current history (none at a revision: its text is not today's).
+    let comments = match at {
+        Some(_) => runes_core::model::comments(&doc.body)
+            .into_iter()
+            .map(|c| runes_core::view::Comment {
+                text: c.text,
+                change: None,
+            })
+            .collect(),
+        None => runes_core::view::comments(store, &*engine_for(store)?, rel, &doc.body)?,
+    };
+    let claims = Claims::new(&store.path);
+    let detail = runes_core::view::show(
+        summary,
+        runes_core::view::ShowParts {
+            store,
+            rel,
+            doc,
+            revision: at.map(|hash| hash.to_string()),
+            created_by: created_by.as_ref().map(LogEntry::change_json),
+            updated_by: updated_by.as_ref().map(LogEntry::change_json),
+            comments: runes_core::view::comments_json(&comments, &|k| claims.person(k)),
+            paths: runes_core::view::Paths::Absolute,
+        },
+    )?;
+    output::object(detail);
     Ok(())
 }
 
@@ -5885,14 +5869,18 @@ fn print_log_entries_json(entries: &[MatchedEntry], limit: usize) {
     let items: Vec<_> = entries
         .iter()
         .map(|entry| {
-            serde_json::json!({
-                "revision": entry.revision,
-                "time": output::time(Some(entry.timestamp)),
-                "authors": authors_json(&entry.author, &entry.author_email, entry.agent.as_deref()),
-                "verification": entry.verification.get().json(),
-                "message": entry.description.trim_end(),
-                "runes": entry.rune_ids,
-            })
+            runes_core::view::log_entry(
+                &entry.revision,
+                entry.timestamp,
+                &runes_core::authorship::Attribution {
+                    name: entry.author.clone(),
+                    email: entry.author_email.clone(),
+                    agent: entry.agent.clone(),
+                },
+                entry.verification.get(),
+                &entry.description,
+                &entry.rune_ids,
+            )
         })
         .collect();
     let total = items.len();

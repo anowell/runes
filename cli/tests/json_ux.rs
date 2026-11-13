@@ -132,6 +132,7 @@ const SHOW_EXTRA: &[&str] = &[
     "revision",
     "createdBy",
     "updatedBy",
+    "comments",
     "body",
 ];
 /// What pull, push and sync print (one object; a failure adds `error`).
@@ -274,6 +275,38 @@ fn json_show() {
     let old = s.json_ok(&["show", &b, "--revision", &first]);
     assert_eq!(old["title"], "Source");
     assert_eq!(old["revision"].as_str().unwrap().len(), first.len());
+    assert_eq!(v["comments"], serde_json::json!([]));
+    // Comments, parsed by core, each credited to the change that wrote it.
+    s.ok(&["comment", &b, "-m", "first note"]);
+    s.ok(&["comment", &b, "-m", "second\n\n```\n---\n```"]);
+    s.ok(&["comment", &b, "-m", "not yet", "--no-commit"]);
+    let v = s.json_ok(&["show", &b]);
+    let comments = v["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 3, "{v}");
+    assert_eq!(comments[0]["text"], "first note");
+    assert_eq!(comments[1]["text"], "second\n\n```\n---\n```");
+    assert_eq!(comments[2]["text"], "not yet");
+    let log = s.json_ok(&["log", &b]);
+    let revisions: Vec<&str> = log["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["revision"].as_str().unwrap())
+        .collect();
+    for c in &comments[..2] {
+        assert_eq!(
+            keys(c),
+            set(&["text", "revision", "time", "authors"]),
+            "{c}"
+        );
+        assert!(revisions.contains(&c["revision"].as_str().unwrap()), "{c}");
+        assert_eq!(
+            c["authors"],
+            serde_json::json!([{"name": "Test User", "email": "test@runes.dev"}])
+        );
+    }
+    assert_ne!(comments[0]["revision"], comments[1]["revision"]);
+    assert!(comments[2]["revision"].is_null() && comments[2]["authors"].is_null());
 }
 
 #[test]

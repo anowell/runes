@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The version of every JSON shape this build prints.
-pub const SCHEMA: u64 = 1;
+pub use runes_core::view::SCHEMA;
 
 static JSON: AtomicBool = AtomicBool::new(false);
 
@@ -81,21 +81,7 @@ pub fn error(code: &str, message: &str) {
     }));
 }
 
-/// A status as `{state, substate}` (`wip:review` → `{"wip", "review"}`).
-pub fn status(status: &str) -> Value {
-    match status.split_once(':') {
-        Some((state, sub)) => json!({ "state": state, "substate": sub }),
-        None => json!({ "state": status, "substate": null }),
-    }
-}
-
-/// An epoch second as RFC 3339 UTC, or null.
-pub fn time(epoch_secs: Option<i64>) -> Value {
-    epoch_secs
-        .and_then(|s| jiff::Timestamp::from_second(s).ok())
-        .map(|ts| Value::String(ts.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()))
-        .unwrap_or(Value::Null)
-}
+pub use runes_core::view::{status, time};
 
 /// An epoch second in the local time zone, `2026-11-12 22:04`: how every
 /// human-facing table and log line shows a time.
@@ -109,45 +95,10 @@ pub fn local_time(epoch_secs: i64) -> String {
         .unwrap_or_default()
 }
 
-/// What a conflicted row is: null, `markers`, `unparsable` or `fragment`.
-pub fn conflict(code: i64) -> Value {
-    match code {
-        0 => Value::Null,
-        1 => json!("markers"),
-        3 => json!("fragment"),
-        _ => json!("unparsable"),
-    }
-}
-
 /// The `RuneSummary` of an index row: what `list` and `search` items are,
-/// and what `show` starts from.
+/// and what `show` starts from (`runes_core::view::summary`, with `path`).
 pub fn summary(store: &Store, row: &CacheRow) -> Value {
-    // An unparsable file has no status of its own.
-    let status_value = if row.conflict >= 2 {
-        Value::Null
-    } else {
-        status(&row.status)
-    };
-    json!({
-        "id": row.id,
-        "kind": if row.kind.is_empty() { Value::Null } else { json!(row.kind) },
-        "status": status_value,
-        "title": row.title,
-        "assignee": if row.assignee.is_empty() { None } else { Some(&row.assignee) },
-        "labels": row.labels,
-        "store": store.name,
-        "project": row.project,
-        "path": store.path.join(&row.path).display().to_string(),
-        "relPath": row.path,
-        "created": time(row.created),
-        "updated": time(row.updated),
-        "draft": row.draft,
-        "modified": row.modified,
-        "archived": row.archived,
-        "deleted": row.deleted,
-        "blocked": row.blocked,
-        "conflict": conflict(row.conflict),
-    })
+    runes_core::view::summary(store, row, runes_core::view::Paths::Absolute)
 }
 
 /// The summary of the rune at store-relative `rel`, from its (settled)
@@ -182,25 +133,4 @@ pub fn written(
     }
     object(Value::Object(fields));
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn status_splits_state_and_substate() {
-        assert_eq!(
-            status("wip:review"),
-            json!({"state": "wip", "substate": "review"})
-        );
-        assert_eq!(status("todo"), json!({"state": "todo", "substate": null}));
-    }
-
-    #[test]
-    fn times_are_rfc3339_utc() {
-        assert_eq!(time(Some(0)), json!("1970-01-01T00:00:00Z"));
-        assert_eq!(time(Some(1_763_000_352)), json!("2025-11-13T02:19:12Z"));
-        assert_eq!(time(None), Value::Null);
-    }
 }

@@ -885,3 +885,87 @@ Body
         fs::remove_file(&path).unwrap();
     }
 }
+
+/// One comment of a rune, where [`comments`] found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommentSpan {
+    /// The comment, without surrounding blank lines.
+    pub text: String,
+    /// Indices of its non-blank lines in the text given to [`comments`].
+    pub lines: Vec<usize>,
+}
+
+/// The comments of a rune's text (its body, or the whole file): the
+/// entries of its `## Comments` section, found as `runes comment` finds it
+/// ([`crate::merge::comments_heading`]: exactly `## Comments`, outside a
+/// code fence), ending at the next `#` or `##` heading outside a fence,
+/// split on the `---` lines `runes comment` puts between entries (outside
+/// fences). Use this rather than splitting the section by hand.
+pub fn comments(text: &str) -> Vec<CommentSpan> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(start) = crate::merge::comments_heading(lines.iter().copied()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut fence: Option<&str> = None;
+    let flush = |current: &mut Vec<usize>, out: &mut Vec<CommentSpan>| {
+        let text = current
+            .iter()
+            .map(|&i| lines[i])
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string();
+        if !text.is_empty() {
+            out.push(CommentSpan {
+                text,
+                lines: current
+                    .iter()
+                    .copied()
+                    .filter(|&i| !lines[i].trim().is_empty())
+                    .collect(),
+            });
+        }
+        current.clear();
+    };
+    for (i, line) in lines.iter().enumerate().skip(start + 1) {
+        let trimmed = line.trim_start();
+        let marker = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m));
+        match (fence, marker) {
+            (None, Some(m)) => fence = Some(m),
+            (Some(open), Some(m)) if open == m => fence = None,
+            _ => {}
+        }
+        if fence.is_none() && marker.is_none() {
+            if line.starts_with("# ") || line.starts_with("## ") {
+                break;
+            }
+            if line.trim_end() == "---" {
+                flush(&mut current, &mut out);
+                continue;
+            }
+        }
+        current.push(i);
+    }
+    flush(&mut current, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use super::comments;
+
+    #[test]
+    fn comments_split_on_rules_outside_fences() {
+        let body = "# T\n\n## Description\n\nx\n\n## Comments\n\nfirst\n\n---\n\nsecond\n```\n---\n```\n\n---\n\nthird\n\n## After\n\nnot a comment\n";
+        let got = comments(body);
+        let texts: Vec<_> = got.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["first", "second\n```\n---\n```", "third"]);
+        assert_eq!(got[0].lines, vec![8]);
+        assert_eq!(got[1].lines, vec![12, 13, 14, 15]);
+        assert!(comments("# T\n\nno comments\n").is_empty());
+        // A `## Comments` inside a fence is not the section.
+        assert!(comments("```\n## Comments\nx\n```\n").is_empty());
+    }
+}

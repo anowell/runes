@@ -6,7 +6,6 @@ use runes_core::config::Store;
 use runes_core::model::RuneDoc;
 use runes_core::refs;
 use runes_core::{Error, Result};
-use serde_json::{json, Value};
 
 /// Check the references `after` adds over `before` (all of them for a new
 /// rune): relation kinds must be known, and bare targets must be runes of
@@ -119,87 +118,7 @@ pub fn normalize_refs(store: &Store, doc: &mut RuneDoc) {
     });
 }
 
-/// The current status of a referenced rune, when it is in this store.
-fn target_status(store: &Store, id: &str) -> Option<String> {
-    if refs::is_foreign(id) {
-        return None;
-    }
-    cache::lookup_status(store, id).ok().flatten()
-}
-
-/// Whether a referenced rune of this store was deleted (its tombstone
-/// still holds the last status it had).
-fn target_deleted(store: &Store, id: &str) -> bool {
-    if refs::is_foreign(id) {
-        return false;
-    }
-    cache::lookup_path(store, id)
-        .ok()
-        .flatten()
-        .and_then(|rel| runes_core::model::parse_doc(&store.path.join(rel)).ok())
-        .is_some_and(|doc| doc.deleted)
-}
-
-/// One reference as JSON: `{kind, id, status, deleted}` (status null when
-/// the target is unknown or in another store).
-fn reference(store: &Store, kind: &str, id: &str) -> Value {
-    json!({
-        "kind": kind,
-        "id": id,
-        "status": target_status(store, id).map(|s| crate::output::status(&s)),
-        "deleted": target_deleted(store, id),
-    })
-}
-
-/// The outgoing references of `doc`: deps, then the milestone, then
-/// relations, as JSON.
-pub fn outgoing_json(store: &Store, doc: &RuneDoc) -> (Value, Value) {
-    let deps: Vec<Value> = doc
-        .deps
-        .iter()
-        .map(|id| {
-            json!({
-                "id": id,
-                "status": target_status(store, id).map(|s| crate::output::status(&s)),
-                "deleted": target_deleted(store, id),
-            })
-        })
-        .collect();
-    let relations: Vec<Value> = doc
-        .relations
-        .iter()
-        .map(|(kind, id)| reference(store, kind, id))
-        .collect();
-    (Value::Array(deps), Value::Array(relations))
-}
-
-/// What points at `id` from the store's other runes, as `(incoming name,
-/// referrer id)`: `required-by` (a dep), `contains` (a milestone),
-/// `superseded-by`, `informed-by`, `blocked-by`, `relates` ...
-pub fn incoming(store: &Store, id: &str) -> Result<Vec<(String, String)>> {
-    let mut out: Vec<(String, String)> = cache::referrers(store, id)?
-        .into_iter()
-        .filter(|r| r.id != id)
-        .map(|r| {
-            let name = refs::incoming_name(&r.kind)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{}-of", r.kind));
-            (name, r.id)
-        })
-        .collect();
-    out.sort();
-    out.dedup();
-    Ok(out)
-}
-
-pub fn incoming_json(store: &Store, incoming: &[(String, String)]) -> Value {
-    Value::Array(
-        incoming
-            .iter()
-            .map(|(kind, id)| reference(store, kind, id))
-            .collect(),
-    )
-}
+pub use runes_core::view::{incoming, target_deleted, target_status};
 
 /// `show`'s trailer for incoming references: one `<name>:` block per kind,
 /// each entry `  <id> (<status>)`.

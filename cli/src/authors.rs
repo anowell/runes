@@ -4,9 +4,7 @@
 use runes_core::authorship::keys::{load_claims, machine_label, KeyClaim, PersonKeys, CLAIMS_DIR};
 use runes_core::authorship::{self, session, sshsig::PublicKey};
 use runes_core::config::Store;
-use runes_core::engine::{
-    self, ChangeHash, ChangeMeta, Engine, Invalid, KnownKeys, Verdict, WriteLock,
-};
+use runes_core::engine::{self, ChangeHash, ChangeMeta, Engine, KnownKeys, WriteLock};
 use runes_core::identity::{Identity, UserDisplay};
 use runes_core::paths::runes_home;
 use runes_core::Result;
@@ -107,44 +105,7 @@ fn claim_group(
 }
 
 /// What a change's signature shows, as `log` and `show` report it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Verification {
-    Unsigned,
-    /// Signed by the first author's key, which the store's claims give to
-    /// `person`.
-    Signed {
-        person: String,
-    },
-    Invalid(String),
-    /// Runes' own fixed-content change.
-    Bookkeeping,
-    /// The change file is missing or does not match its hash: the change is
-    /// not trusted until a pull fetches it again (e2e finding H4).
-    Unreadable(String),
-}
-
-impl Verification {
-    /// What follows the author in text output: nothing for an unsigned
-    /// change, so only a signed one reads as verified.
-    pub fn marker(&self) -> &'static str {
-        match self {
-            Self::Signed { .. } => " (signed)",
-            Self::Invalid(_) => " (invalid signature)",
-            Self::Unreadable(_) => " (change file unreadable)",
-            Self::Unsigned | Self::Bookkeeping => "",
-        }
-    }
-
-    pub fn json(&self) -> serde_json::Value {
-        match self {
-            Self::Unsigned => serde_json::json!({"state": "unsigned"}),
-            Self::Bookkeeping => serde_json::json!({"state": "bookkeeping"}),
-            Self::Signed { person } => serde_json::json!({"state": "signed", "person": person}),
-            Self::Invalid(why) => serde_json::json!({"state": "invalid", "reason": why}),
-            Self::Unreadable(why) => serde_json::json!({"state": "unreadable", "reason": why}),
-        }
-    }
-}
+pub use runes_core::view::Verification;
 
 /// A change's signature state, checked the first time it is asked for:
 /// `show` attributes many changes and shows the state of a few.
@@ -242,12 +203,7 @@ impl Claims {
         let mut verdict = engine.verify(hash, known);
         // The file itself is in doubt: mend a damaged signature section, or
         // note a damaged change for the next pull (e2e finding H4).
-        let in_doubt = match &verdict {
-            Err(_) | Ok(Verdict::Invalid(Invalid::Tampered)) => true,
-            Ok(Verdict::Invalid(Invalid::Malformed(why))) => why.starts_with("change file"),
-            _ => false,
-        };
-        if in_doubt {
+        if Verification::in_doubt(&verdict) {
             match engine.heal_change(hash) {
                 engine::ChangeHealth::Damaged(why) => {
                     return Verification::Unreadable(format!(
@@ -258,13 +214,7 @@ impl Claims {
                 engine::ChangeHealth::Sound => {}
             }
         }
-        match verdict {
-            Ok(Verdict::Unsigned) => Verification::Unsigned,
-            Ok(Verdict::Bookkeeping) => Verification::Bookkeeping,
-            Ok(Verdict::Signed { person, .. }) => Verification::Signed { person },
-            Ok(Verdict::Invalid(why)) => Verification::Invalid(why.to_string()),
-            Err(e) => Verification::Invalid(format!("unreadable: {e}")),
-        }
+        Verification::of(verdict)
     }
 }
 

@@ -365,21 +365,10 @@ fn exchange_with(
     Ok(())
 }
 
-/// Store names and URLs are names in config: plain characters only.
+/// Store names and URLs are names in config: plain characters only
+/// (`runes_core::config::check_store_name`).
 fn check_name(what: &str, name: &str) -> Result<()> {
-    let ok = !name.is_empty()
-        && !name.starts_with('.')
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-    if ok {
-        Ok(())
-    } else {
-        Err(Error::new(format!(
-            "{what} '{name}' must be 1 to 64 characters from [A-Za-z0-9._-], not starting with '.'"
-        )))
-    }
+    runes_core::config::check_store_name(what, name)
 }
 
 pub fn remote_add(store: Option<&str>, name: &str, url: &str) -> Result<()> {

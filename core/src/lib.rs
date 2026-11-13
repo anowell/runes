@@ -16,6 +16,7 @@ pub mod profile;
 pub mod refs;
 pub mod schema;
 pub mod state;
+pub mod view;
 
 use std::fmt::{Display, Formatter};
 use std::io;

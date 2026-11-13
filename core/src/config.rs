@@ -57,3 +57,39 @@ pub fn ensure_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
     Ok(())
 }
+
+/// The store-name rule: what a store (and a remote) may be called in config
+/// and on a server. 1 to 64 characters from `[A-Za-z0-9._-]`, not starting
+/// with `.` (hidden names are builds in progress). `what` names the thing
+/// in the error (`store name`, `remote name`).
+pub fn check_store_name(what: &str, name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && !name.starts_with('.')
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::new(format!(
+            "{what} '{name}' must be 1 to 64 characters from [A-Za-z0-9._-], not starting with '.'"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_store_name;
+
+    #[test]
+    fn store_names() {
+        for ok in ["a", "proj", "a.b", "A-9_z", &"x".repeat(64)] {
+            assert!(check_store_name("store name", ok).is_ok(), "{ok}");
+        }
+        for bad in ["", ".hidden", "a/b", "a b", "../x", "é", &"x".repeat(65)] {
+            let err = check_store_name("store name", bad).unwrap_err().to_string();
+            assert!(err.starts_with("store name '"), "{err}");
+        }
+    }
+}
