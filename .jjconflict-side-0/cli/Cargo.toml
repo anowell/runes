@@ -1,0 +1,26 @@
+[package]
+name = "runes"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+runes-core = { path = "../core" }
+kdl = "6.5"
+atty = "0.2"
+clap = { version = "4.4", features = ["derive"] }
+similar = "2.7.0"
+syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+jiff = "0.2.23"
+terminal_size = "0.4"
+unicode-width = "0.2"
+
+[dev-dependencies]
+# Lets tests inspect and downgrade the sqlite cache directly.
+rusqlite = { version = "0.35", features = ["bundled"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -1,0 +1,7 @@
+// Known-failure baseline rates for the replica fuzz gate (replica_fuzz.rs).
+// A run fails when a bug's known-failure count exceeds
+// max(1, 2 × rate × trials). The toy model never hits the rn-c3w bugs, so
+// every rate is 0 until rn-zzo's engine-backed model measures them.
+known "rn-c3w/1" rate=0.0
+known "rn-c3w/2" rate=0.0
+known "rn-c3w/3" rate=0.0
