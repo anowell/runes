@@ -838,9 +838,29 @@ fn full_failure(kind: FailureKind, files: BTreeSet<String>, detail: String) -> F
     }
 }
 
+/// The text of rune `id` on `m`, following a move to the other project
+/// (the short id stays).
+fn text_following_moves(m: &Machine, id: &str) -> String {
+    let short = id.rsplit('-').next().unwrap_or(id);
+    for cand in [
+        id.to_string(),
+        format!("proj-{short}"),
+        format!("other-{short}"),
+    ] {
+        let out = m.run(&["show", &format!("s:{cand}"), "--json"]);
+        if out.status.success() {
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            if let Some(rel) = v["relPath"].as_str() {
+                return fs::read_to_string(m.store().join(rel)).unwrap_or_default();
+            }
+        }
+    }
+    String::new()
+}
+
 fn check_drafts(ms: &[Machine], drafts: &[Draft]) -> Result<(), Failure> {
     for (r, id, lines) in drafts {
-        let text = ms[*r].read(id);
+        let text = text_following_moves(&ms[*r], id);
         for l in lines {
             if !text.lines().any(|x| x == l) {
                 return Err(full_failure(
@@ -896,14 +916,36 @@ fn sync_trial_full(seed: u64, rounds: usize, log: &mut Vec<String>) -> Result<()
         if mine.is_empty() {
             continue;
         }
+        if let Some(bad) = mine.iter().find(|i| !i.contains('-')) {
+            let files: String = m
+                .files()
+                .into_iter()
+                .filter(|(p, _)| p.ends_with(".md"))
+                .map(|(p, b)| format!("--- {p}\n{}", String::from_utf8_lossy(&b)))
+                .collect();
+            return Err(full_failure(
+                FailureKind::CommandFailed,
+                BTreeSet::new(),
+                format!("r{r} lists a rune with id {bad:?}:\n{files}"),
+            ));
+        }
         let id = mine[rng.below(mine.len())].clone();
         let sid = format!("s:{id}");
         let text = m.read(&id);
         let has_conflict = has_markers(&text);
         let drafted = drafts.iter().any(|(dr, d, _)| *dr == r && *d == id);
         let tag = format!("{round}r{r}");
-        let op = rng.below(17);
+        let mut op = rng.below(17);
         log.push(format!("{round}: r{r} op {op} on {id}"));
+        if has_conflict
+            && fm_close(&text)
+                .is_none_or(|c| text.lines().take(c).any(|l| l.starts_with(">>>>>>>")))
+        {
+            // An escalated frontmatter conflict: commands refuse the rune
+            // until a person resolves it (done at the end); sync instead.
+            log.push("  [escalated frontmatter]".into());
+            op = 16;
+        }
         match op {
             0 => {
                 let new = m.new_rune(&format!("Rune {round}"));
@@ -999,6 +1041,9 @@ fn sync_trial_full(seed: u64, rounds: usize, log: &mut Vec<String>) -> Result<()
                 // but the final sweep reads each rune once.
                 ids.retain(|x| *x != id);
                 log.push("  [move]".into());
+                if std::env::var("RUNES_SYNC_FUZZ_TRACE").is_ok() {
+                    log.push(format!("    move json {v}"));
+                }
             }
             11 if !drafted => {
                 if rng.below(3) == 0 {
@@ -1070,12 +1115,24 @@ fn sync_trial_full(seed: u64, rounds: usize, log: &mut Vec<String>) -> Result<()
         }
     }
     if !differ.is_empty() {
-        return Err(failure(
+        let mut f = failure(
             FailureKind::Divergence,
-            differ,
+            differ.clone(),
             &prose_resolved,
             &ms,
-        ));
+        );
+        for m in std::iter::once(&hub).chain(&ms) {
+            for (k, v) in m.files() {
+                if layout::path_id(Path::new(&k)).is_some_and(|i| differ.contains(&i)) {
+                    f.detail.push_str(&format!(
+                        "--- {} {k}\n{}",
+                        m.name,
+                        String::from_utf8_lossy(&v)
+                    ));
+                }
+            }
+        }
+        return Err(f);
     }
     // Every line a person wrote is in the recorded rune, on every replica.
     for i in 0..ms.len() {
@@ -1411,6 +1468,36 @@ fn hand_edited_fields_survive_pulled_field_edits() {
             );
             ms[1].ok(&["commit", &sid, "-m", "hand"]);
             sync_until_quiet(&ms, &[1, 0]);
+        }
+    }
+}
+
+/// Found by `seeded_sync_fuzz_full`: a move (which rewrites the root
+/// line) on one replica and a recorded non-canonical frontmatter line on
+/// another merge without a conflict, keeping the line.
+#[test]
+fn move_and_a_recorded_odd_field_line_merge() {
+    for odd in [
+        "  prio high",
+        "  note    \"odd spacing\"",
+        "  zz \"unknown\" 3",
+    ] {
+        let (_hub, ms, id) = network("sm-move-odd", 2);
+        let text = ms[1].read(&id);
+        let new = with_field_lines(&text, &[odd.to_string()]).unwrap();
+        fs::write(ms[1].file(&id), new).unwrap();
+        ms[1].ok(&["commit", &format!("s:{id}"), "-m", "odd"]);
+        ms[0].json(&["move", &format!("s:{id}"), "--project", "s:other"]);
+        sync_until_quiet(&ms, &[0, 1]);
+        let short = id.rsplit('-').next().unwrap();
+        let moved = format!("other-{short}");
+        for m in &ms {
+            let t = m.read(&moved);
+            assert!(
+                !has_markers(&t) && t.contains(odd),
+                "{odd:?}: {}:\n{t}",
+                m.name
+            );
         }
     }
 }
