@@ -1,0 +1,61 @@
+// Latency targets from rn-4wp: p95 wall time of the release binary as a fresh
+// process, warm OS cache, 30 runs, at the tier's store size.
+//
+// Every target lands ungated (gate=#false); the owning package flips its own
+// targets to gate=#true when it lands, after which a miss fails
+// `cargo bench -p runes-bench`. A target without p95-ms is measured first and
+// then set at measured + 50%.
+//
+// Tiers: small = 5k runes; standard = 100k runes + 20k edits;
+// smoke-1m = 1M runes + 1k edits (opt-in).
+//
+// A gated p95 needs 30 measured runs; a run whose tier has no targets fails.
+
+// small: regression targets for `just ci`, at the worse of two baseline
+// runs (rn-roa, rn-cjn) + 50%; list.page p95 ranged 35-55ms between runs.
+target "list.page" tier="small" p95-ms=80 gate=#true owner="rn-roa"
+target "list.all" tier="small" p95-ms=51 gate=#true owner="rn-roa"
+target "search.one-match" tier="small" p95-ms=17 gate=#true owner="rn-roa"
+target "log.one" tier="small" p95-ms=45 gate=#true owner="rn-roa"
+// rn-esd, local-path remote, at the worse of two runs + 50% (2026-11-13:
+// sync.noop p95 9.1/9.4ms, pull.100 458/426ms, push.100 569/565ms).
+target "sync.noop" tier="small" p95-ms=14 gate=#true owner="rn-esd"
+target "pull.100" tier="small" p95-ms=690 gate=#true owner="rn-esd"
+target "push.100" tier="small" p95-ms=855 gate=#true owner="rn-esd"
+// rn-esd review finding 12 (2026-11-13, noisy machine): pull.500 p95 15.6s
+// (3 runs), clone p95 21.3s (2 runs). Ungated until the cost no longer
+// grows with the bucket (docs/exchange-protocol.md, Performance).
+target "pull.500" tier="small" gate=#false owner="rn-esd"
+target "clone" tier="small" gate=#false owner="rn-esd"
+
+// standard. rn-cjn rows: the worse of two runs + 50%, within the rn-cjn caps (commit.one
+// stays at its 50ms cap; measured 42-52ms; startup ranged 3.8-7.2ms). Steady
+// state: cache built, runes aged.
+target "startup" tier="standard" p95-ms=11 gate=#true owner="rn-cjn"
+target "engine.open" tier="standard" p95-ms=0.15 gate=#true owner="rn-cjn"
+target "restore.one" tier="standard" p95-ms=95 gate=#true owner="rn-cjn"
+target "diff.revision" tier="standard" p95-ms=37 gate=#true owner="rn-cjn"
+target "show.revision" tier="standard" p95-ms=54 gate=#true owner="rn-cjn"
+target "diff.one" tier="standard" p95-ms=21 gate=#true owner="rn-cjn"
+target "list.fresh" tier="standard" p95-ms=500 gate=#false owner="rn-xzr"
+
+target "list.page" tier="standard" p95-ms=20 gate=#false owner="rn-xzr"
+target "show.one" tier="standard" p95-ms=20 gate=#false owner="rn-xzr"
+target "log.one" tier="standard" p95-ms=20 gate=#false owner="rn-xzr"
+target "search.one-match" tier="standard" p95-ms=25 gate=#false owner="rn-xzr"
+target "search.page-all-match" tier="standard" gate=#false owner="rn-xzr"
+target "list.all" tier="standard" p95-ms=500 gate=#false owner="rn-xzr"
+target "cache.cold-rebuild" tier="standard" p95-ms=6000 gate=#false owner="rn-xzr"
+target "cache.catch-up-1000" tier="standard" p95-ms=250 gate=#false owner="rn-xzr"
+target "new.one" tier="standard" p95-ms=50 gate=#false owner="rn-6at"
+target "commit.one" tier="standard" p95-ms=50 gate=#true owner="rn-cjn"
+target "commit.100" tier="standard" gate=#false owner="rn-6at"
+target "diff.one" tier="standard" p95-ms=20 gate=#false owner="rn-6at"
+target "commit.one" tier="smoke-1m" p95-ms=80 gate=#false owner="rn-6at"
+target "comment.one" tier="standard" gate=#false owner="rn-ghj"
+target "fold.one" tier="standard" p95-ms=20 gate=#false owner="rn-ghj"
+target "bulk.1000" tier="standard" p95-ms=1000 gate=#false owner="rn-ghj"
+target "merge.comment-resolve" tier="standard" p95-ms=20 gate=#false owner="rn-zzo"
+target "sync.noop" tier="standard" p95-ms=50 gate=#false owner="rn-esd"
+target "pull.100" tier="standard" gate=#false owner="rn-esd"
+target "push.100" tier="standard" gate=#false owner="rn-esd"
