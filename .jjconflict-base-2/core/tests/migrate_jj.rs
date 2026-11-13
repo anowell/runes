@@ -863,6 +863,63 @@ fn migrate_lists_off_main_line_commits() {
     assert!(!files(&home).keys().any(|p| p.contains("cde--")));
 }
 
+/// rn-uf6 review M4: a side branch merged into the main line is listed
+/// (its content arrives with the merge commit; its own commit is not
+/// replayed).
+#[test]
+fn migrate_lists_merged_side_branch_commits() {
+    let home = Home::new("merged");
+    let mut jj = JjBuilder::init(&home.store()).unwrap();
+    jj.commit(
+        ANN,
+        T0,
+        "one",
+        &[("rn/abc--a.md", Some(&rune("task", "rn-abc", "A", "")))],
+    )
+    .unwrap();
+    let c = rune("task", "rn-cde", "C", "");
+    jj.commit(
+        ANN,
+        T0 + 1,
+        "two",
+        &[("rn/bcd--b.md", Some(&rune("task", "rn-bcd", "B", "")))],
+    )
+    .unwrap();
+    let side = jj
+        .side_commit(CLAUDE, T0 + 2, "side", &[("rn/cde--c.md", Some(&c))])
+        .unwrap();
+    jj.merge(&side, ANN, T0 + 3, "merge", &[("rn/cde--c.md", Some(&c))])
+        .unwrap();
+    jj.finish().unwrap();
+    let dry = migrate(
+        &home,
+        Opts {
+            dry_run: true,
+            ..Opts::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        dry.plan_text
+            .contains("commits off the main line, left in the backup: 1"),
+        "{}",
+        dry.plan_text
+    );
+    assert!(
+        dry.plan_text.contains(&format!("{} (change", &side[..12])),
+        "{}",
+        dry.plan_text
+    );
+    assert!(dry
+        .plan_text
+        .contains("merged: its content comes with the merge commit"));
+    let outcome = migrate(&home, Opts::default()).unwrap();
+    let report =
+        fs::read_to_string(outcome.swap.unwrap().backup.join("MIGRATION-REPORT.txt")).unwrap();
+    assert!(report.contains(&side[..12]), "{report}");
+    assert!(files(&home).keys().any(|p| p.ends_with("cde--c.md")));
+}
+
 #[test]
 fn migrate_dry_run_writes_nothing() {
     let home = Home::new("dry");

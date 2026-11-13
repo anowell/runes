@@ -42,6 +42,9 @@ pub struct OffLine {
     pub author: String,
     pub secs: i64,
     pub summary: String,
+    /// Reached through a main-line merge: its content arrives with that
+    /// merge commit, but its own author, date and message do not.
+    pub merged: bool,
 }
 
 /// What the migration reads from a jj store.
@@ -181,16 +184,24 @@ impl JjStore {
             main.push(self.commit_in(commit, &parent_tree, &tree)?);
             parent_tree = tree;
         }
-        // Off the main line: visible heads and their ancestors not on it.
+        // Off the main line: the other parents of main-line merges (review
+        // M4), then visible heads, and their ancestors not on it.
         let mut off_line = Vec::new();
         let mut seen: HashSet<CommitId> = HashSet::new();
-        let mut queue = heads;
-        while let Some(id) = queue.pop() {
+        let merged_parents: Vec<(CommitId, bool)> = chain
+            .iter()
+            .flat_map(|c| c.parent_ids().iter().skip(1).cloned())
+            .map(|id| (id, true))
+            .collect();
+        // Popped from the end: merged parents first.
+        let mut queue: Vec<(CommitId, bool)> = heads.into_iter().map(|id| (id, false)).collect();
+        queue.extend(merged_parents);
+        while let Some((id, merged)) = queue.pop() {
             if main_ids.contains(&id) || !seen.insert(id.clone()) {
                 continue;
             }
             let commit = self.commit(&id)?;
-            queue.extend(commit.parent_ids().iter().cloned());
+            queue.extend(commit.parent_ids().iter().cloned().map(|p| (p, merged)));
             off_line.push(OffLine {
                 commit: id.hex(),
                 change: commit.change_id().reverse_hex(),
@@ -202,6 +213,7 @@ impl JjStore {
                     .next()
                     .unwrap_or("")
                     .to_string(),
+                merged,
             });
         }
         off_line.sort_by(|a, b| (a.secs, &a.commit).cmp(&(b.secs, &b.commit)));

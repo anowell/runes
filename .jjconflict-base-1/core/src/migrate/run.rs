@@ -181,9 +181,14 @@ pub fn describe(
     for c in &history.off_line {
         let _ = writeln!(
             out,
-            "  {} (change {})",
+            "  {} (change {}){}",
             &c.commit[..12.min(c.commit.len())],
-            &c.change[..12.min(c.change.len())]
+            &c.change[..12.min(c.change.len())],
+            if c.merged {
+                ", merged: its content comes with the merge commit, its author, date and message do not"
+            } else {
+                ""
+            }
         );
     }
     let _ = writeln!(

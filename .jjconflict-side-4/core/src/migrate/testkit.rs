@@ -178,6 +178,34 @@ impl JjBuilder {
         Ok(jj_lib::object_id::ObjectId::hex(commit.id()))
     }
 
+    /// A main-line merge of the last commit and `side` (a commit id in
+    /// hex); its tree is the last commit's with `edits` applied.
+    pub fn merge(
+        &mut self,
+        side: &str,
+        author: (&str, &str),
+        secs: i64,
+        message: &str,
+        edits: &[Edit],
+    ) -> Result<String> {
+        let side = jj_lib::backend::CommitId::try_from_hex(side)
+            .ok_or_else(|| Error::new(format!("bad commit id {side}")))?;
+        let parent = self.head.clone();
+        let tree = self.write(&parent, edits)?;
+        let sig = signature(author.0, author.1, secs);
+        let mut tx = self.repo.start_transaction();
+        let commit = t!(tx
+            .repo_mut()
+            .new_commit(vec![parent.id().clone(), side], tree)
+            .set_author(sig.clone())
+            .set_committer(sig)
+            .set_description(message)
+            .write())?;
+        self.repo = t!(tx.commit("test merge"))?;
+        self.head = commit.clone();
+        Ok(jj_lib::object_id::ObjectId::hex(commit.id()))
+    }
+
     /// Put `@` (empty) on top of the main line and write its files to disk.
     pub fn finish(self) -> Result<()> {
         let mut tx = self.repo.start_transaction();
