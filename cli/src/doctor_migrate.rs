@@ -132,10 +132,8 @@ pub fn run(
         .and_then(|(_, cfg, _)| super::resolve_commit_author(&cfg, None).ok())
         .map(|a| a.person());
     let index_count = |path: &Path| -> Result<usize> {
-        let check = runes_core::config::Store {
-            name: format!("{name}.migrating-check"),
-            path: path.to_path_buf(),
-        };
+        let check =
+            runes_core::config::Store::new(format!("{name}.migrating-check"), path.to_path_buf());
         let db = runes_core::cache::cache_path(&check)?;
         let result = (|| {
             runes_core::cache::rebuild_cache(&check)?;

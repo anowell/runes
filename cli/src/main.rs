@@ -905,7 +905,7 @@ impl LogEntry {
 }
 
 /// The store's engine, opened once per process and shared by every step.
-fn engine_for(store: &Store) -> Result<Rc<Engine>> {
+fn engine_for(store: &Store) -> Result<std::sync::Arc<Engine>> {
     engine::shared(&store.path)
 }
 
@@ -1163,10 +1163,7 @@ fn known_stores(user_cfg: &UserConfig) -> Result<Vec<Store>> {
         // Stores are Pijul-only. A jj store (`backend "jj"` in older
         // configs) is still listed, and refused with the conversion hint
         // when a command resolves it, so other stores keep working.
-        let store = Store {
-            name: store_def.name.clone(),
-            path: PathBuf::from(&store_def.path),
-        };
+        let store = Store::new(store_def.name.clone(), PathBuf::from(&store_def.path));
         if let Some(existing) = stores.iter_mut().find(|s| s.name == store.name) {
             *existing = store;
         } else {
@@ -3852,6 +3849,7 @@ fn print_show_json(store: &Store, rel: &Path, doc: &RuneDoc, at: Option<ChangeHa
         summary,
         runes_core::view::ShowParts {
             store,
+            lookup: store,
             rel,
             doc,
             revision: at.map(|hash| hash.to_string()),

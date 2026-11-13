@@ -44,6 +44,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Bumped when the layout changes; any other version is rebuilt. v5: the
@@ -56,8 +57,9 @@ use std::time::Duration;
 /// recorded content unknown (`'?'`; rn-xzr); a rebuild drops the rows that
 /// were. v10: content hashes count a conflict-marker line by its marker
 /// alone, not its label (`scan::hash`), so a rebuild rehashes conflicted
-/// files.
-pub const SCHEMA_VERSION: i64 = 10;
+/// files. v11: `history(seq)` indexed, for the store's recent activity
+/// ([`Index::recent`]).
+pub const SCHEMA_VERSION: i64 = 11;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -233,25 +235,52 @@ pub struct HistoryEntry {
     pub batch: Option<String>,
 }
 
+/// The store's index file: [`Store::index`] when the caller set it, else
 /// `<runes home>/cache/<store>.index.sqlite`. Not `<store>.sqlite`: that
 /// name is the jj-era binary's cache, which it rewrites in its own schema
 /// whenever it runs (e2e-migration H2), so the two never share a file.
 pub fn cache_path(store: &Store) -> Result<PathBuf> {
+    if let Some(path) = &store.index {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        return Ok(path.clone());
+    }
     let root = crate::paths::runes_home()?.join("cache");
     std::fs::create_dir_all(&root)?;
     Ok(root.join(format!("{}.index.sqlite", store.name)))
 }
 
-/// An open, current index for one store.
-struct Index {
+/// An open index of one store: a sqlite connection to its index file and
+/// the store's engine.
+///
+/// Thread-safety: an `Index` is `Send` and not `Sync`, so it is used by one
+/// thread at a time and may move between threads (a server keeps a pool,
+/// or opens one per request with [`Index::open`]). Any number of `Index`es,
+/// in any threads and processes, may share one index file: sqlite (WAL)
+/// serves concurrent readers, and writers (a catch-up, a settle) are
+/// serialised by the file's lock (`<index>.lock`). Each method first brings
+/// the index up to the store's channel.
+///
+/// The module's free functions (`list`, `search`, ...) are the CLI's
+/// convenience: they keep one `Index` per store per thread, sharing the
+/// thread's engine ([`engine::shared`]); a multi-threaded server should
+/// own `Index`es instead.
+pub struct Index {
     conn: Connection,
     db_path: PathBuf,
     root: PathBuf,
-    engine: Rc<Engine>,
+    engine: Arc<Engine>,
 }
 
 thread_local! {
     static OPEN: RefCell<HashMap<PathBuf, Rc<Index>>> = RefCell::new(HashMap::new());
+}
+
+/// The key of a store's index in this thread's cache: its index file when
+/// the caller named one, else the store's root.
+fn open_key(store: &Store) -> PathBuf {
+    store.index.clone().unwrap_or_else(|| store.path.clone())
 }
 
 /// Exclusive lock on `<index>.lock`, serializing index writers across
@@ -343,11 +372,22 @@ fn validity(conn: &Connection, root: &Path) -> Validity {
 }
 
 impl Index {
-    /// Open the store's index, rebuilding it when it cannot be used, and
-    /// bring it up to the channel.
-    fn open(store: &Store) -> Result<Index> {
+    /// Open the index of `store` (its file at [`cache_path`]), rebuilding
+    /// it when it cannot be used, with an engine of its own: the handle
+    /// shares nothing with other threads. An error on a later call for
+    /// which [`Error::is_corrupt_db`] is true means sqlite found the file
+    /// damaged: drop the handle and call [`rebuild_cache`], then open
+    /// again.
+    pub fn open(store: &Store) -> Result<Index> {
+        let index = Self::open_with(store, Arc::new(Engine::open(&store.path)?))?;
+        index.catch_up()?;
+        Ok(index)
+    }
+
+    /// Open the store's index with `engine`, rebuilding it when it cannot
+    /// be used.
+    fn open_with(store: &Store, engine: Arc<Engine>) -> Result<Index> {
         let db_path = cache_path(store)?;
-        let engine = engine::shared(&store.path)?;
         let root = store.path.clone();
         if db_path.exists() {
             if let Ok(conn) = connect(&db_path) {
@@ -479,12 +519,12 @@ fn read_recorded(reader: &engine::RecordedReader<'_>, rel: &str, disk: &str) -> 
 
 /// The store's index, opened once per process and caught up on each call.
 fn get(store: &Store) -> Result<Rc<Index>> {
-    let key = store.path.clone();
+    let key = open_key(store);
     if let Some(index) = OPEN.with(|m| m.borrow().get(&key).cloned()) {
         index.catch_up()?;
         return Ok(index);
     }
-    let index = Rc::new(Index::open(store)?);
+    let index = Rc::new(Index::open_with(store, engine::shared(&store.path)?)?);
     index.catch_up()?;
     OPEN.with(|m| m.borrow_mut().insert(key, index.clone()));
     Ok(index)
@@ -493,7 +533,7 @@ fn get(store: &Store) -> Result<Rc<Index>> {
 /// The index only when one is already open or current on disk: no
 /// rebuild, no catch-up (id lookups verify what they get).
 fn peek(store: &Store) -> Option<Rc<Index>> {
-    if let Some(index) = OPEN.with(|m| m.borrow().get(&store.path).cloned()) {
+    if let Some(index) = OPEN.with(|m| m.borrow().get(&open_key(store)).cloned()) {
         return Some(index);
     }
     let db_path = cache_path(store).ok()?;
@@ -511,7 +551,7 @@ fn peek(store: &Store) -> Option<Rc<Index>> {
         root: store.path.clone(),
         engine,
     });
-    OPEN.with(|m| m.borrow_mut().insert(store.path.clone(), index.clone()));
+    OPEN.with(|m| m.borrow_mut().insert(open_key(store), index.clone()));
     Some(index)
 }
 
@@ -567,6 +607,7 @@ CREATE INDEX idx_runes_scope ON runes(project, archived, state, conflict);
 CREATE INDEX idx_runes_assignee ON runes(assignee);
 CREATE INDEX idx_rune_deps_dep ON rune_deps(dep_id);
 CREATE INDEX idx_rune_links_target ON rune_links(target);
+CREATE INDEX idx_history_seq ON history(seq);
 ";
 
 const DROP: &str = "
@@ -1138,11 +1179,10 @@ fn rel_string(rel: &Path) -> String {
 /// store-relative paths. `updated` is `Some` when they were just recorded
 /// (their content is the recorded content), `None` for a draft save.
 pub fn refresh(store: &Store, paths: &[PathBuf], updated: Option<i64>) -> Result<()> {
-    healing(store, || refresh_in(store, paths, updated))
+    healing(store, || refresh_on(&*get(store)?, paths, updated))
 }
 
-fn refresh_in(store: &Store, paths: &[PathBuf], updated: Option<i64>) -> Result<()> {
-    let index = get(store)?;
+fn refresh_on(index: &Index, paths: &[PathBuf], updated: Option<i64>) -> Result<()> {
     let rule = if updated.is_some() {
         Recorded::Now
     } else {
@@ -1166,11 +1206,10 @@ fn refresh_in(store: &Store, paths: &[PathBuf], updated: Option<i64>) -> Result<
 /// Re-ingest one rune file if it drifted (what `show`, `diff` and `commit`
 /// of it do). Returns its row.
 pub fn settle_path(store: &Store, rel: &Path) -> Result<Option<CacheRow>> {
-    healing(store, || settle_path_in(store, rel))
+    healing(store, || settle_path_on(&*get(store)?, rel))
 }
 
-fn settle_path_in(store: &Store, rel: &Path) -> Result<Option<CacheRow>> {
-    let index = get(store)?;
+fn settle_path_on(index: &Index, rel: &Path) -> Result<Option<CacheRow>> {
     let rel = rel_string(rel);
     let rows = query(
         &index.conn,
@@ -1183,7 +1222,7 @@ fn settle_path_in(store: &Store, rel: &Path) -> Result<Option<CacheRow>> {
             let ids = ingest_path(tx, &index.engine, &index.root, &rel, Recorded::Keep)?;
             update_blocked(tx, &ids)
         })?;
-    } else if !settle(&index, &rows)? {
+    } else if !settle(index, &rows)? {
         return Ok(rows.into_iter().next().map(|r| r.row));
     }
     Ok(query(
@@ -1390,7 +1429,7 @@ fn fresh_scan(index: &Index, project: Option<&str>) -> Result<()> {
 fn healing<R>(store: &Store, f: impl Fn() -> Result<R>) -> Result<R> {
     match f() {
         Err(e) if e.is_corrupt_db() => {
-            OPEN.with(|m| m.borrow_mut().remove(&store.path));
+            OPEN.with(|m| m.borrow_mut().remove(&open_key(store)));
             let db_path = cache_path(store)?;
             {
                 let _guard = write_guard(&db_path)?;
@@ -1405,7 +1444,7 @@ fn healing<R>(store: &Store, f: impl Fn() -> Result<R>) -> Result<R> {
 /// A cold rebuild, now (what `store doctor` does).
 pub fn rebuild_cache(store: &Store) -> Result<()> {
     let db_path = cache_path(store)?;
-    OPEN.with(|m| m.borrow_mut().remove(&store.path));
+    OPEN.with(|m| m.borrow_mut().remove(&open_key(store)));
     let _guard = write_guard(&db_path)?;
     let engine = engine::shared(&store.path)?;
     let conn = match connect(&db_path) {
@@ -1649,14 +1688,13 @@ fn settled_rows(
 
 /// One page of runes matching `filter`.
 pub fn list(store: &Store, filter: &CacheFilter, page: &Page) -> Result<Listing> {
-    healing(store, || list_in(store, filter, page))
+    healing(store, || list_on(&*get(store)?, filter, page))
 }
 
-fn list_in(store: &Store, filter: &CacheFilter, page: &Page) -> Result<Listing> {
-    let index = get(store)?;
+fn list_on(index: &Index, filter: &CacheFilter, page: &Page) -> Result<Listing> {
     let fresh = page.fresh || page.limit.is_none();
     if fresh {
-        fresh_scan(&index, filter.project.as_deref())?;
+        fresh_scan(index, filter.project.as_deref())?;
     }
     let parts = filter_sql(filter);
     let from = format!(
@@ -1678,7 +1716,7 @@ fn list_in(store: &Store, filter: &CacheFilter, page: &Page) -> Result<Listing> 
         limit_sql(page)
     );
     let rows = settled_rows(
-        &index,
+        index,
         &sql,
         &parts.params,
         !fresh,
@@ -1741,20 +1779,19 @@ fn fts_match_expr(term: &str) -> Option<String> {
 /// status is searched unless `filter` narrows it. The default order is
 /// relevance, title matches weighted above body matches.
 pub fn search(store: &Store, term: &str, filter: &CacheFilter, page: &Page) -> Result<Listing> {
-    healing(store, || search_in(store, term, filter, page))
+    healing(store, || search_on(&*get(store)?, term, filter, page))
 }
 
-fn search_in(store: &Store, term: &str, filter: &CacheFilter, page: &Page) -> Result<Listing> {
+fn search_on(index: &Index, term: &str, filter: &CacheFilter, page: &Page) -> Result<Listing> {
     let Some(match_expr) = fts_match_expr(term) else {
         return Ok(Listing {
             rows: Vec::new(),
             total: 0,
         });
     };
-    let index = get(store)?;
     let fresh = page.fresh || page.limit.is_none();
     if fresh {
-        fresh_scan(&index, filter.project.as_deref())?;
+        fresh_scan(index, filter.project.as_deref())?;
     }
     let parts = filter_sql(filter);
     let from = format!(
@@ -1772,7 +1809,7 @@ fn search_in(store: &Store, term: &str, filter: &CacheFilter, page: &Page) -> Re
     );
     let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(match_expr)];
     params.extend(parts.params);
-    let rows = settled_rows(&index, &sql, &params, !fresh, filter.project.as_deref())?;
+    let rows = settled_rows(index, &sql, &params, !fresh, filter.project.as_deref())?;
     let total = if page.limit.is_none() && page.offset == 0 {
         rows.len()
     } else {
@@ -1876,11 +1913,10 @@ fn project_count_in(store: &Store, project: &str) -> Result<Option<usize>> {
 }
 
 pub fn lookup_status(store: &Store, id: &str) -> Result<Option<String>> {
-    healing(store, || lookup_status_in(store, id))
+    healing(store, || lookup_status_on(&*get(store)?, id))
 }
 
-fn lookup_status_in(store: &Store, id: &str) -> Result<Option<String>> {
-    let index = get(store)?;
+fn lookup_status_on(index: &Index, id: &str) -> Result<Option<String>> {
     let status = index
         .conn
         .prepare_cached("SELECT status FROM runes WHERE id = ?1 ORDER BY conflict LIMIT 1")?
@@ -1892,11 +1928,10 @@ fn lookup_status_in(store: &Store, id: &str) -> Result<Option<String>> {
 /// What an old id is now called, and where: from the identity table
 /// (renames and project moves the index has ingested).
 pub fn renamed(store: &Store, old_id: &str) -> Result<Option<(String, PathBuf)>> {
-    healing(store, || renamed_in(store, old_id))
+    healing(store, || renamed_on(&*get(store)?, old_id))
 }
 
-fn renamed_in(store: &Store, old_id: &str) -> Result<Option<(String, PathBuf)>> {
-    let index = get(store)?;
+fn renamed_on(index: &Index, old_id: &str) -> Result<Option<(String, PathBuf)>> {
     let mut id = old_id.to_string();
     let mut seen = HashSet::new();
     while let Some(next) = index
@@ -1921,6 +1956,189 @@ fn renamed_in(store: &Store, old_id: &str) -> Result<Option<(String, PathBuf)>> 
     Ok(path.map(|p| (id, PathBuf::from(p))))
 }
 
+/// One entry of a store's recent activity: a commit (the changes of one
+/// multi-rune commit share a batch tag and read as one, as in `runes log`).
+#[derive(Debug, Clone)]
+pub struct Activity {
+    /// The commit's first change (newest first): its hash, time, authors
+    /// and message.
+    pub change: HistoryEntry,
+    /// Every change of the commit, newest first.
+    pub hashes: Vec<String>,
+    /// The runes it touched that the index holds, in the order touched.
+    pub runes: Vec<ActivityRune>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityRune {
+    pub id: String,
+    pub title: String,
+    /// Store-relative path.
+    pub path: String,
+}
+
+/// The store's latest `limit` commits, newest first, with the runes each
+/// touched (from the history index: no walk of the change log).
+pub fn recent(store: &Store, limit: usize) -> Result<Vec<Activity>> {
+    healing(store, || recent_on(&*get(store)?, limit))
+}
+
+fn recent_on(index: &Index, limit: usize) -> Result<Vec<Activity>> {
+    let mut walk = limit.max(1);
+    loop {
+        let mut stmt = index.conn.prepare_cached(
+            "SELECT seq, hash, timestamp, authors, message, batch FROM changes
+             ORDER BY seq DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([walk.min(i64::MAX as usize) as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    HistoryEntry {
+                        hash: r.get(1)?,
+                        timestamp: r.get(2)?,
+                        authors: authors_from(&r.get::<_, String>(3)?),
+                        message: r.get(4)?,
+                        batch: r.get(5)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let exhausted = rows.len() < walk;
+        let mut groups: Vec<(Vec<i64>, Activity)> = Vec::new();
+        for (seq, entry) in rows {
+            match groups.last_mut() {
+                Some((seqs, a)) if a.change.batch.is_some() && a.change.batch == entry.batch => {
+                    seqs.push(seq);
+                    a.hashes.push(entry.hash);
+                }
+                _ => groups.push((
+                    vec![seq],
+                    Activity {
+                        hashes: vec![entry.hash.clone()],
+                        change: entry,
+                        runes: Vec::new(),
+                    },
+                )),
+            }
+        }
+        // The last group may go on past the walk, unless the log ended or
+        // it is beyond the limit.
+        if exhausted || groups.len() > limit {
+            groups.truncate(limit);
+            let mut touched = index.conn.prepare_cached(
+                "SELECT r.id, r.title, r.path FROM history h JOIN runes r ON r.vertex = h.vertex
+                 WHERE h.seq = ?1 ORDER BY r.path",
+            )?;
+            let mut out = Vec::with_capacity(groups.len());
+            for (seqs, mut a) in groups {
+                for seq in seqs {
+                    let runes = touched
+                        .query_map([seq], |r| {
+                            Ok(ActivityRune {
+                                id: r.get(0)?,
+                                title: r.get(1)?,
+                                path: r.get(2)?,
+                            })
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    for r in runes {
+                        if !a.runes.contains(&r) {
+                            a.runes.push(r);
+                        }
+                    }
+                }
+                out.push(a);
+            }
+            return Ok(out);
+        }
+        walk = walk.saturating_mul(2);
+    }
+}
+
+/// The store's projects with their number of runes that are not archived,
+/// by name (from the index).
+pub fn projects(store: &Store) -> Result<Vec<(String, usize)>> {
+    healing(store, || projects_on(&*get(store)?))
+}
+
+fn projects_on(index: &Index) -> Result<Vec<(String, usize)>> {
+    let mut stmt = index.conn.prepare_cached(
+        "SELECT project, sum(archived = 0) FROM runes GROUP BY project ORDER BY project",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// What a caller that owns an [`Index`] asks of it; each call first brings
+/// the index up to the store's channel. The same queries as the module's
+/// functions of the same names.
+impl Index {
+    pub fn list(&self, filter: &CacheFilter, page: &Page) -> Result<Listing> {
+        self.catch_up()?;
+        list_on(self, filter, page)
+    }
+
+    pub fn search(&self, term: &str, filter: &CacheFilter, page: &Page) -> Result<Listing> {
+        self.catch_up()?;
+        search_on(self, term, filter, page)
+    }
+
+    /// The row of the rune file at `rel`, re-ingested if it drifted.
+    pub fn settle_path(&self, rel: &Path) -> Result<Option<CacheRow>> {
+        self.catch_up()?;
+        settle_path_on(self, rel)
+    }
+
+    /// Where rune `id` is, store-relative.
+    pub fn lookup_path(&self, id: &str) -> Result<Option<PathBuf>> {
+        self.catch_up()?;
+        Ok(self
+            .conn
+            .prepare_cached("SELECT path FROM runes WHERE id = ?1 ORDER BY conflict, path LIMIT 1")?
+            .query_row([id], |r| r.get::<_, String>(0))
+            .optional()?
+            .map(PathBuf::from))
+    }
+
+    pub fn lookup_status(&self, id: &str) -> Result<Option<String>> {
+        self.catch_up()?;
+        lookup_status_on(self, id)
+    }
+
+    pub fn referrers(&self, id: &str) -> Result<Vec<Referrer>> {
+        self.catch_up()?;
+        referrers_on(self, id)
+    }
+
+    pub fn file_history(&self, rel: &Path, limit: usize) -> Result<Vec<HistoryEntry>> {
+        self.catch_up()?;
+        file_history_on(self, rel, limit)
+    }
+
+    pub fn change(&self, hash: &str) -> Result<Option<HistoryEntry>> {
+        self.catch_up()?;
+        change_on(self, hash)
+    }
+
+    pub fn recent(&self, limit: usize) -> Result<Vec<Activity>> {
+        self.catch_up()?;
+        recent_on(self, limit)
+    }
+
+    pub fn projects(&self) -> Result<Vec<(String, usize)>> {
+        self.catch_up()?;
+        projects_on(self)
+    }
+
+    /// The store's engine this index reads.
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+}
+
 /// A reference to a rune from another rune of the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Referrer {
@@ -1938,11 +2156,10 @@ pub struct Referrer {
 /// [`crate::refs::rewrite`]). Rows match what was last ingested; the caller
 /// re-reads each file before acting on it.
 pub fn referrers(store: &Store, id: &str) -> Result<Vec<Referrer>> {
-    healing(store, || referrers_in(store, id))
+    healing(store, || referrers_on(&*get(store)?, id))
 }
 
-fn referrers_in(store: &Store, id: &str) -> Result<Vec<Referrer>> {
-    let index = get(store)?;
+fn referrers_on(index: &Index, id: &str) -> Result<Vec<Referrer>> {
     let mut stmt = index.conn.prepare_cached(
         "SELECT r.id, r.path, 'dep' FROM rune_deps d JOIN runes r ON r.rowid = d.rune WHERE d.dep_id = ?1
          UNION
@@ -1962,11 +2179,10 @@ fn referrers_in(store: &Store, id: &str) -> Result<Vec<Referrer>> {
 /// The changes of the file at `rel`, newest first, from the history index
 /// (the file's key, so moves are followed). Empty for an untracked file.
 pub fn file_history(store: &Store, rel: &Path, limit: usize) -> Result<Vec<HistoryEntry>> {
-    healing(store, || file_history_in(store, rel, limit))
+    healing(store, || file_history_on(&*get(store)?, rel, limit))
 }
 
-fn file_history_in(store: &Store, rel: &Path, limit: usize) -> Result<Vec<HistoryEntry>> {
-    let index = get(store)?;
+fn file_history_on(index: &Index, rel: &Path, limit: usize) -> Result<Vec<HistoryEntry>> {
     let Some(key) = index.engine.file_key(rel)? else {
         return Ok(Vec::new());
     };
@@ -1988,11 +2204,10 @@ fn file_history_in(store: &Store, rel: &Path, limit: usize) -> Result<Vec<Histor
 
 /// One change from the history index, by hash.
 pub fn change(store: &Store, hash: &str) -> Result<Option<HistoryEntry>> {
-    healing(store, || change_in(store, hash))
+    healing(store, || change_on(&*get(store)?, hash))
 }
 
-fn change_in(store: &Store, hash: &str) -> Result<Option<HistoryEntry>> {
-    let index = get(store)?;
+fn change_on(index: &Index, hash: &str) -> Result<Option<HistoryEntry>> {
     let entry = index
         .conn
         .prepare_cached(

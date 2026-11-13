@@ -6,6 +6,27 @@ use std::path::{Path, PathBuf};
 pub struct Store {
     pub name: String,
     pub path: PathBuf,
+    /// The store's index file. `None`: `<runes home>/cache/<name>.index.sqlite`
+    /// ([`crate::index::cache_path`]); an embedder sets it to keep the index
+    /// where it likes, with no `RUNES_HOME`.
+    pub index: Option<PathBuf>,
+}
+
+impl Store {
+    /// A store named `name` at `path`, its index in the Runes home.
+    pub fn new(name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            name: name.into(),
+            path: path.into(),
+            index: None,
+        }
+    }
+
+    /// This store with its index file at `index`.
+    pub fn with_index(mut self, index: impl Into<PathBuf>) -> Self {
+        self.index = Some(index.into());
+        self
+    }
 }
 
 /// Whether `path` looks like a store: a Runes store, or a jj store awaiting
@@ -34,7 +55,7 @@ pub fn discover_stores() -> Result<Vec<Store>> {
         // Hidden directories are builds in progress (a clone, rn-esd; a
         // migration from jj, rn-uf6), never stores.
         if !name.starts_with('.') && is_store_dir(&path) {
-            stores.push(Store { name, path });
+            stores.push(Store::new(name, path));
         }
     }
     Ok(stores)

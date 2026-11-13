@@ -2370,17 +2370,19 @@ pub fn pause_point(step: &str) {
 }
 
 thread_local! {
-    static SHARED: std::cell::RefCell<HashMap<PathBuf, std::rc::Rc<Engine>>> =
+    static SHARED: std::cell::RefCell<HashMap<PathBuf, Arc<Engine>>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
 /// The engine of the store at `root`, opened at most once per thread: every
-/// part of a command shares it.
-pub fn shared(root: &Path) -> Result<std::rc::Rc<Engine>> {
+/// part of a command shares it. Per thread, not per process: an engine's
+/// write lock is reentrant ([`Engine::lock_write`]), so two threads must
+/// never take it through one engine.
+pub fn shared(root: &Path) -> Result<Arc<Engine>> {
     if let Some(engine) = SHARED.with(|m| m.borrow().get(root).cloned()) {
         return Ok(engine);
     }
-    let engine = std::rc::Rc::new(Engine::open(root)?);
+    let engine = Arc::new(Engine::open(root)?);
     SHARED.with(|m| m.borrow_mut().insert(root.to_path_buf(), engine.clone()));
     Ok(engine)
 }

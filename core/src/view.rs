@@ -12,12 +12,12 @@
 use crate::authorship::{self, Attribution};
 use crate::config::Store;
 use crate::engine::{self, ChangeHash, Engine, Invalid, KnownKeys, Verdict};
-use crate::index::{self, CacheRow};
+use crate::index::{self, CacheRow, Index};
 use crate::model::{self, RuneDoc};
 use crate::refs;
 use crate::Result;
 use serde_json::{json, Map, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The version of every JSON shape.
 pub const SCHEMA: u64 = 1;
@@ -207,7 +207,12 @@ impl Verification {
 
 /// A change as `show` names it (`createdBy`, `updatedBy`): `{revision,
 /// time, authors, verification}`.
-pub fn change(revision: &str, timestamp: i64, who: &Attribution, verification: &Verification) -> Value {
+pub fn change(
+    revision: &str,
+    timestamp: i64,
+    who: &Attribution,
+    verification: &Verification,
+) -> Value {
     json!({
         "revision": revision,
         "time": time(Some(timestamp)),
@@ -232,30 +237,79 @@ pub fn log_entry(
     out
 }
 
+/// Where the shapes read other runes and changes from: a [`Store`] (the
+/// [`index`] module's functions, which keep one index per store per thread:
+/// the CLI), or an [`Index`] the caller owns (a server's threads).
+pub trait Lookup {
+    /// The store's root directory.
+    fn root(&self) -> &Path;
+    /// The status of rune `id`, if the index holds it.
+    fn status(&self, id: &str) -> Option<String>;
+    /// Where rune `id` is, store-relative, if the index holds it.
+    fn path(&self, id: &str) -> Option<PathBuf>;
+    fn referrers(&self, id: &str) -> Result<Vec<index::Referrer>>;
+    fn change(&self, hash: &str) -> Result<Option<index::HistoryEntry>>;
+}
+
+impl Lookup for Store {
+    fn root(&self) -> &Path {
+        &self.path
+    }
+    fn status(&self, id: &str) -> Option<String> {
+        index::lookup_status(self, id).ok().flatten()
+    }
+    fn path(&self, id: &str) -> Option<PathBuf> {
+        index::lookup_path(self, id).ok().flatten()
+    }
+    fn referrers(&self, id: &str) -> Result<Vec<index::Referrer>> {
+        index::referrers(self, id)
+    }
+    fn change(&self, hash: &str) -> Result<Option<index::HistoryEntry>> {
+        index::change(self, hash)
+    }
+}
+
+impl Lookup for Index {
+    fn root(&self) -> &Path {
+        self.engine().root()
+    }
+    fn status(&self, id: &str) -> Option<String> {
+        self.lookup_status(id).ok().flatten()
+    }
+    fn path(&self, id: &str) -> Option<PathBuf> {
+        self.lookup_path(id).ok().flatten()
+    }
+    fn referrers(&self, id: &str) -> Result<Vec<index::Referrer>> {
+        Index::referrers(self, id)
+    }
+    fn change(&self, hash: &str) -> Result<Option<index::HistoryEntry>> {
+        Index::change(self, hash)
+    }
+}
+
 /// The current status of a referenced rune, when it is in this store.
-pub fn target_status(store: &Store, id: &str) -> Option<String> {
+pub fn target_status(lookup: &(impl Lookup + ?Sized), id: &str) -> Option<String> {
     if refs::is_foreign(id) {
         return None;
     }
-    index::lookup_status(store, id).ok().flatten()
+    lookup.status(id)
 }
 
 /// Whether a referenced rune of this store was deleted (its tombstone
 /// still holds the last status it had).
-pub fn target_deleted(store: &Store, id: &str) -> bool {
+pub fn target_deleted(lookup: &(impl Lookup + ?Sized), id: &str) -> bool {
     if refs::is_foreign(id) {
         return false;
     }
-    index::lookup_path(store, id)
-        .ok()
-        .flatten()
-        .and_then(|rel| model::parse_doc(&store.path.join(rel)).ok())
+    lookup
+        .path(id)
+        .and_then(|rel| model::parse_doc(&lookup.root().join(rel)).ok())
         .is_some_and(|doc| doc.deleted)
 }
 
 /// One reference: `{kind, id, status, deleted}` (`kind` left out for a
 /// dep; `status` null when the target is unknown or in another store).
-pub fn reference(store: &Store, kind: Option<&str>, id: &str) -> Value {
+pub fn reference(lookup: &(impl Lookup + ?Sized), kind: Option<&str>, id: &str) -> Value {
     let mut out = Map::new();
     if let Some(kind) = kind {
         out.insert("kind".into(), json!(kind));
@@ -263,24 +317,24 @@ pub fn reference(store: &Store, kind: Option<&str>, id: &str) -> Value {
     out.insert("id".into(), json!(id));
     out.insert(
         "status".into(),
-        json!(target_status(store, id).map(|s| status(&s))),
+        json!(target_status(lookup, id).map(|s| status(&s))),
     );
-    out.insert("deleted".into(), json!(target_deleted(store, id)));
+    out.insert("deleted".into(), json!(target_deleted(lookup, id)));
     Value::Object(out)
 }
 
 /// The outgoing references of `doc`: `deps` (`[{id, status, deleted}]`)
 /// and `relations` (`[{kind, id, status, deleted}]`).
-pub fn outgoing(store: &Store, doc: &RuneDoc) -> (Value, Value) {
+pub fn outgoing(lookup: &(impl Lookup + ?Sized), doc: &RuneDoc) -> (Value, Value) {
     let deps = doc
         .deps
         .iter()
-        .map(|id| reference(store, None, id))
+        .map(|id| reference(lookup, None, id))
         .collect();
     let relations = doc
         .relations
         .iter()
-        .map(|(kind, id)| reference(store, Some(kind), id))
+        .map(|(kind, id)| reference(lookup, Some(kind), id))
         .collect();
     (Value::Array(deps), Value::Array(relations))
 }
@@ -288,8 +342,9 @@ pub fn outgoing(store: &Store, doc: &RuneDoc) -> (Value, Value) {
 /// What points at `id` from the store's other runes, as `(incoming name,
 /// referrer id)`, sorted: `required-by` (a dep), `contains` (a milestone),
 /// `superseded-by`, `informed-by`, `blocked-by`, `relates` ...
-pub fn incoming(store: &Store, id: &str) -> Result<Vec<(String, String)>> {
-    let mut out: Vec<(String, String)> = index::referrers(store, id)?
+pub fn incoming(lookup: &(impl Lookup + ?Sized), id: &str) -> Result<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = lookup
+        .referrers(id)?
         .into_iter()
         .filter(|r| r.id != id)
         .map(|r| {
@@ -305,11 +360,11 @@ pub fn incoming(store: &Store, id: &str) -> Result<Vec<(String, String)>> {
 }
 
 /// `incoming` of `show`: `[{kind, id, status, deleted}]`.
-pub fn incoming_json(store: &Store, incoming: &[(String, String)]) -> Value {
+pub fn incoming_json(lookup: &(impl Lookup + ?Sized), incoming: &[(String, String)]) -> Value {
     Value::Array(
         incoming
             .iter()
-            .map(|(kind, id)| reference(store, Some(kind), id))
+            .map(|(kind, id)| reference(lookup, Some(kind), id))
             .collect(),
     )
 }
@@ -335,7 +390,12 @@ pub struct CommentChange {
 /// The comments of the rune at `rel` whose body (as shown) is `body`, each
 /// credited, where its text is as recorded, to the latest change that
 /// wrote one of its lines (as `runes show` credits them).
-pub fn comments(store: &Store, engine: &Engine, rel: &Path, body: &str) -> Result<Vec<Comment>> {
+pub fn comments(
+    lookup: &(impl Lookup + ?Sized),
+    engine: &Engine,
+    rel: &Path,
+    body: &str,
+) -> Result<Vec<Comment>> {
     let shown = model::comments(body);
     let recorded = match engine.annotate(rel, None) {
         Ok(Some(a)) => Some(a),
@@ -357,7 +417,7 @@ pub fn comments(store: &Store, engine: &Engine, rel: &Path, body: &str) -> Resul
             _ => None,
         };
         let change = match credited {
-            Some(hash) => index::change(store, &hash.to_string())?.map(|e| CommentChange {
+            Some(hash) => lookup.change(&hash.to_string())?.map(|e| CommentChange {
                 revision: e.hash,
                 timestamp: e.timestamp,
                 authors: e.authors,
@@ -374,7 +434,10 @@ pub fn comments(store: &Store, engine: &Engine, rel: &Path, body: &str) -> Resul
 
 /// `comments` of `show`: `[{text, revision, time, authors}]` (the last
 /// three null for a comment not recorded as it reads).
-pub fn comments_json(comments: &[Comment], person_of_key: &dyn Fn(&str) -> Option<String>) -> Value {
+pub fn comments_json(
+    comments: &[Comment],
+    person_of_key: &dyn Fn(&str) -> Option<String>,
+) -> Value {
     Value::Array(
         comments
             .iter()
@@ -399,6 +462,9 @@ pub fn comments_json(comments: &[Comment], person_of_key: &dyn Fn(&str) -> Optio
 /// What `show --json` adds to a rune's summary.
 pub struct ShowParts<'a> {
     pub store: &'a Store,
+    /// Where references are read ([`Lookup`]; the store itself, or an
+    /// [`Index`] the caller owns).
+    pub lookup: &'a dyn Lookup,
     pub rel: &'a Path,
     pub doc: &'a RuneDoc,
     /// The revision shown (`--revision`), else `None`.
@@ -416,6 +482,7 @@ pub struct ShowParts<'a> {
 pub fn show(summary: Option<Value>, parts: ShowParts<'_>) -> Result<Value> {
     let ShowParts {
         store,
+        lookup,
         rel,
         doc,
         revision,
@@ -428,8 +495,8 @@ pub fn show(summary: Option<Value>, parts: ShowParts<'_>) -> Result<Value> {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
     };
-    let (deps, relations) = outgoing(store, doc);
-    let incoming = incoming(store, &doc.id)?;
+    let (deps, relations) = outgoing(lookup, doc);
+    let incoming = incoming(lookup, &doc.id)?;
     let mut put = |k: &str, v: Value| {
         out.insert(k.to_string(), v);
     };
@@ -449,7 +516,7 @@ pub fn show(summary: Option<Value>, parts: ShowParts<'_>) -> Result<Value> {
     put("milestone", json!(doc.milestone));
     put("deps", deps);
     put("relations", relations);
-    put("incoming", incoming_json(store, &incoming));
+    put("incoming", incoming_json(lookup, &incoming));
     put("fields", json!(doc.frontmatter_extra));
     put("revision", json!(revision));
     put("createdBy", created_by.unwrap_or(Value::Null));

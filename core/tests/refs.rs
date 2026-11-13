@@ -56,10 +56,7 @@ fn refs_rewrite_is_reusable() {
         )
         .unwrap();
     drop(lock);
-    let store = Store {
-        name: "s".into(),
-        path: store_path.clone(),
-    };
+    let store = Store::new("s", store_path.clone());
 
     // The index knows the referrers of a-old11, across projects.
     let referrers: Vec<(String, String)> = index::referrers(&store, "a-old11")
