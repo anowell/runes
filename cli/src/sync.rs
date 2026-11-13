@@ -217,7 +217,10 @@ fn pick_remote(store: &Store, name: Option<&str>) -> Result<Option<(String, Stri
                 .into_iter()
                 .find(|(n, _)| n == name)
                 .ok_or_else(|| {
-                    Error::new(format!("store '{}' has no remote '{name}'", store.name))
+                    Error::new(format!(
+                        "store '{}' has no remote '{name}' (`runes store remote list` shows its remotes)",
+                        store.name
+                    ))
                 })?,
         ),
         None => remotes

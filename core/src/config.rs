@@ -46,7 +46,11 @@ pub fn get_store(stores: &[Store], name: &str) -> Result<Store> {
         .iter()
         .find(|s| s.name == name)
         .cloned()
-        .ok_or_else(|| Error::new(format!("Unknown store '{name}'")))
+        .ok_or_else(|| {
+            Error::new(format!(
+                "Unknown store '{name}' (`runes store list` shows the stores)"
+            ))
+        })
 }
 
 pub fn ensure_dir(path: &Path) -> Result<()> {

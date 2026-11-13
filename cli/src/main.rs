@@ -1423,7 +1423,9 @@ fn find_short_id(store: &Store, short: &str) -> Result<PathBuf> {
         }
     }
     match matches.len() {
-        0 => Err(Error::new(format!("No file found for id '{short}'"))),
+        0 => Err(Error::new(format!(
+            "No file found for id '{short}' (`runes list --all` or `runes search <text>` finds a rune; deleted ones need --with-deleted)"
+        ))),
         1 => Ok(store.path.join(matches.remove(0))),
         _ => Err(Error::new(format!(
             "Multiple files matched id '{short}'. Narrow your query next time."
@@ -5650,7 +5652,9 @@ fn run_delete(args: DeleteArgs) -> Result<()> {
     // history, so it needs neither --force nor a commit to record the removal.
     let committed = engine_for(&store)?.is_tracked(rel_path)?;
     if committed && !force {
-        return Err(Error::new("Use --force to delete runes"));
+        return Err(Error::new(format!(
+            "{id} is recorded: `runes delete {id} --force` turns it into a tombstone (archived and deleted, its id kept; there is no purge)"
+        )));
     }
     let (doc, recorded) = if committed {
         // A tombstone (rn-zzo, merge protocol v1): the archived flag plus
@@ -6664,7 +6668,11 @@ fn run_config(cmd: ConfigCommand) -> Result<()> {
             };
             match user_config::config_get(&path, &key)? {
                 Some(val) => print_config_value(&key, &val, &path),
-                None => return Err(Error::new(format!("Key '{key}' not found"))),
+                None => {
+                    return Err(Error::new(format!(
+                        "Key '{key}' not found (`runes config list` shows the keys that are set)"
+                    )))
+                }
             }
             Ok(())
         }

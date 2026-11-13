@@ -60,9 +60,10 @@ impl StoreSchema {
             Ok(())
         } else {
             Err(Error::new(format!(
-                "Invalid kind '{}'. Allowed: {}",
+                "Invalid kind '{}'. Allowed: {} (a store or project declares another with `kind \"{}\"` in .kinds/schema.kdl)",
                 kind,
-                known.join(", ")
+                known.join(", "),
+                kind
             )))
         }
     }

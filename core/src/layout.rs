@@ -342,7 +342,9 @@ pub fn project_ids(store: &Path, project: &str) -> Result<std::collections::Hash
 pub fn resolve_one(store: &Path, id: &str) -> Result<PathBuf> {
     let mut paths = resolve(store, id)?;
     match paths.len() {
-        0 => Err(Error::new(format!("No file found for id '{id}'"))),
+        0 => Err(Error::new(format!(
+            "No file found for id '{id}' (`runes list --all` or `runes search <text>` finds a rune; deleted ones need --with-deleted)"
+        ))),
         1 => Ok(paths.remove(0)),
         _ => Err(duplicate_error(id, &paths)),
     }
