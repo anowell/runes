@@ -34,10 +34,6 @@ fn message() -> Vec<u8> {
         .collect()
 }
 
-fn vector_key() -> PrivateKeyFile {
-    PrivateKeyFile::decode(&read("key")).unwrap()
-}
-
 fn public() -> PublicKey {
     PublicKey::from_openssh(&read("key.pub")).unwrap()
 }
@@ -63,16 +59,114 @@ fn verify_accepts_pijul_vector() {
     }
 }
 
+fn dearmor(text: &str) -> Vec<u8> {
+    let body: String = text.lines().filter(|l| !l.starts_with("-----")).collect();
+    data_encoding::BASE64.decode(body.as_bytes()).unwrap()
+}
+
+/// Runes' signature has Pijul's exact bytes: the vector's SSHSIG with only
+/// the public key and the 64 signature bytes swapped for Runes' own, armored
+/// at the same width. (The vector's secret key is not in the repo.)
 #[test]
-fn sign_matches_pijul_vector() {
-    let signed = sshsig::sign(&vector_key().key, NAMESPACE, &message());
-    assert_eq!(signed, read("pijul-signature.pem"));
+fn sign_matches_pijul_format() {
+    let key = sshsig::SecretKey::from_seed(&[5; 32]);
+    let ours = sshsig::sign(&key, NAMESPACE, &message());
+    let theirs = read("pijul-signature.pem");
+    let mut expected = dearmor(&theirs);
+    let pos = expected
+        .windows(32)
+        .position(|w| w == public().as_bytes())
+        .unwrap();
+    expected[pos..pos + 32].copy_from_slice(key.public().as_bytes());
+    let ours_blob = dearmor(&ours);
+    let n = expected.len();
+    expected[n - 64..].copy_from_slice(&ours_blob[n - 64..]);
+    assert_eq!(ours_blob, expected);
+    let widths = |t: &str| -> Vec<usize> { t.lines().map(str::len).collect() };
+    assert_eq!(widths(&ours), widths(&theirs));
+    assert_eq!(
+        sshsig::verify(&ours, NAMESPACE, &message()),
+        Ok(key.public())
+    );
+}
+
+/// Where OpenSSH is installed: a key `ssh-keygen` makes reads back and
+/// re-encodes to its exact bytes, a key Runes writes is one `ssh-keygen`
+/// reads, and `ssh-keygen` accepts a Runes signature by any key. Skipped
+/// (and says so) without `ssh-keygen`.
+#[test]
+fn keys_and_signatures_match_ssh_keygen() {
+    use std::process::{Command, Stdio};
+    if Command::new("ssh-keygen").arg("-?").output().is_err() {
+        eprintln!("ssh-keygen not found: skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("runes-sshkeygen-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let theirs = dir.join("theirs");
+    let ok = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "vector", "-f"])
+        .arg(&theirs)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let text = fs::read_to_string(&theirs).unwrap();
+    let file = PrivateKeyFile::decode(&text).unwrap();
+    assert_eq!(file.comment, "vector");
+    assert_eq!(file.encode(), text);
+
+    let ours = dir.join("ours");
+    let key = PrivateKeyFile {
+        key: sshsig::SecretKey::from_seed(&[6; 32]),
+        comment: "runes".into(),
+        checkint: 7,
+    };
+    fs::write(&ours, key.encode()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ours, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let out = Command::new("ssh-keygen")
+        .arg("-y")
+        .arg("-f")
+        .arg(&ours)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        PublicKey::from_openssh(&String::from_utf8_lossy(&out.stdout)),
+        Some(key.key.public())
+    );
+
+    let sig = dir.join("sig");
+    fs::write(&sig, sshsig::sign(&key.key, NAMESPACE, &message())).unwrap();
+    let mut child = Command::new("ssh-keygen")
+        .args(["-Y", "check-novalidate", "-n", NAMESPACE, "-s"])
+        .arg(&sig)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), &message()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn author_key_encoding_matches_pijul_vector() {
-    let key = vector_key().key.public();
-    assert_eq!(key, public());
+    let key = public();
     // Pijul's identity file and the change's author entry carry the same text.
     let identity = read("pijul-identity.toml");
     assert!(
@@ -83,15 +177,6 @@ fn author_key_encoding_matches_pijul_vector() {
     assert_eq!(authors.len(), 1);
     assert_eq!(authors[0].key, key.to_base64());
     assert!(authors[0].email.is_empty() && authors[0].extra.is_empty());
-}
-
-#[test]
-fn private_key_file_matches_ssh_keygen() {
-    // Re-encoding ssh-keygen's file (same check value and comment) gives
-    // its exact bytes: Runes writes keys `ssh` can use.
-    let file = vector_key();
-    assert_eq!(file.comment, "vector");
-    assert_eq!(file.encode(), read("key"));
 }
 
 #[test]

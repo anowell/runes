@@ -5,11 +5,16 @@ and OpenSSH's `ssh-keygen`, so `core/tests/signatures.rs` can check Runes'
 own signing and verification against Pijul's format without linking any
 Pijul crate other than `pijul-core`.
 
-The key is a throwaway made for these files. It signs nothing else.
+The key was a throwaway made for these files; its secret half was deleted
+from the repo (rn-zoy review), so only `key.pub` is here. Tests that need a
+secret key make their own: `sign_matches_pijul_format` compares Runes'
+signature with Pijul's byte for byte apart from the key and signature
+bytes, and `keys_and_signatures_match_ssh_keygen` checks key files and
+signatures against `ssh-keygen` when it is installed.
 
 | File | What it is |
 | --- | --- |
-| `key`, `key.pub` | `ssh-keygen -t ed25519 -N "" -C vector`: an unencrypted OpenSSH ed25519 key |
+| `key.pub` | public half of `ssh-keygen -t ed25519 -N "" -C vector` (the secret half is not kept) |
 | `pijul-identity.toml` | the Pijul identity naming that key (`[public_key] key` is how Pijul encodes a key) |
 | `KK235DCOG3KX6IU5C7ZZJBBCE5OZK6LVTYF5SFIUFADCTZ46QF6QC.change` | a change recorded and signed by `pijul record --identity vec` |
 | `pijul-signature.pem` | the `signature` field of that change's unhashed JSON, byte for byte |
