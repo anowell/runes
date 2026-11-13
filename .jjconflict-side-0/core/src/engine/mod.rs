@@ -52,7 +52,9 @@ pub(crate) mod raw;
 mod signatures;
 pub mod store_paths;
 pub use change_file::MAX_CHANGE_BYTES;
-pub use exchange::{is_state, process_alive, Applied, LogPage, Received, Saving};
+pub use exchange::{
+    is_state, process_alive, Applied, ChangeHealth, LogPage, Received, Saving, DAMAGED_SIGNATURE,
+};
 #[doc(hidden)]
 pub use raw::set_test_clock;
 pub use signatures::{change_file_authors, verify_change_file, Invalid, KnownKeys, Verdict};
@@ -940,10 +942,8 @@ impl Engine {
             return Ok(None);
         };
         let mut out = LineCapture::default();
-        e!(
-            "output file",
-            pc::output::output_file(&self.changes, txn, channel, pos, &mut out)
-        )?;
+        pc::output::output_file(&self.changes, txn, channel, pos, &mut out)
+            .map_err(|e| exchange::output_error(&self.root, &e.to_string()))?;
         Ok(Some(out.text))
     }
 
@@ -1064,9 +1064,8 @@ impl Engine {
         builder.ignore_missing = true;
         builder.force_rediff = true;
         for prefix in &present {
-            e!(
-                "record",
-                builder.record(
+            builder
+                .record(
                     txn.clone(),
                     pc::Algorithm::default(),
                     false,
@@ -1077,7 +1076,7 @@ impl Engine {
                     prefix,
                     1,
                 )
-            )?;
+                .map_err(|e| exchange::output_error(&self.root, &format!("record: {e}")))?;
         }
         // A scoped record with `ignore_missing` does not see deletions: the
         // parent directory is recorded alone (shallow) to pick them up.
@@ -1293,9 +1292,8 @@ impl Engine {
             }
         }
         let mut builder = pc::RecordBuilder::new();
-        e!(
-            "record",
-            builder.record(
+        builder
+            .record(
                 txn.clone(),
                 pc::Algorithm::default(),
                 false,
@@ -1306,7 +1304,7 @@ impl Engine {
                 "",
                 1,
             )
-        )?;
+            .map_err(|e| exchange::output_error(&self.root, &format!("record: {e}")))?;
         let recorded = builder.finish();
         let mut out = BTreeSet::new();
         for action in recorded.actions {
@@ -1346,7 +1344,13 @@ impl Engine {
         }
         for rel in on_disk {
             let recorded = match Self::file_vertex(&txn, &internal(&rel)?)? {
-                Some(pos) => self.capture(&txn, &channel, pos)?.map(|cap| cap.text),
+                Some(pos) => match self.capture(&txn, &channel, pos) {
+                    Ok(cap) => cap.map(|cap| cap.text),
+                    // A change file it needs is damaged (noted for the next
+                    // pull): whether it was edited cannot be told (e2e H4).
+                    Err(e) if e.to_string().starts_with(UNREADABLE) => continue,
+                    Err(e) => return Err(e),
+                },
                 None => None,
             };
             if recorded.as_deref() != fs::read(self.root.join(&rel)).ok().as_deref() {
@@ -1370,20 +1374,54 @@ impl Engine {
         self.record(lock, &[path.to_path_buf()], meta)
     }
 
+    /// Run `read` on change `hash`'s file; when it fails, mend the file
+    /// ([`Engine::heal_change`]) and run it again. `None` when the file is
+    /// damaged beyond that (noted for the next pull): readers show the
+    /// change as unreadable instead of failing (e2e finding H4).
+    pub(crate) fn read_healing<T, E>(
+        &self,
+        hash: ChangeHash,
+        read: impl Fn() -> std::result::Result<T, E>,
+    ) -> Option<T> {
+        if let Ok(t) = read() {
+            return Some(t);
+        }
+        match self.heal_change(hash) {
+            ChangeHealth::Damaged(_) => None,
+            _ => match read() {
+                Ok(t) => Some(t),
+                Err(_) => {
+                    self.note_damaged(hash, "pijul-core cannot read it");
+                    None
+                }
+            },
+        }
+    }
+
     fn info(&self, hash: Hash, with_paths: bool) -> Result<ChangeInfo> {
-        let damaged =
-            |e: &dyn std::fmt::Display| self.note_damaged(ChangeHash(hash), &e.to_string());
-        let (header, deps, paths) = if with_paths {
-            let change = self.changes.get_change(&hash).map_err(|e| damaged(&e))?;
-            let paths = change_paths(&change);
-            (
-                change.hashed.header.clone(),
-                change.hashed.dependencies.clone(),
-                paths,
-            )
+        let read = if with_paths {
+            self.read_healing(ChangeHash(hash), || self.changes.get_change(&hash))
+                .map(|c| {
+                    (
+                        c.hashed.header.clone(),
+                        c.hashed.dependencies.clone(),
+                        change_paths(&c),
+                    )
+                })
         } else {
-            let header = self.changes.get_header(&hash).map_err(|e| damaged(&e))?;
-            (header, Vec::new(), Vec::new())
+            self.read_healing(ChangeHash(hash), || self.changes.get_header(&hash))
+                .map(|h| (h, Vec::new(), Vec::new()))
+        };
+        let Some((header, deps, paths)) = read else {
+            return Ok(ChangeInfo {
+                hash: ChangeHash(hash),
+                authors: Vec::new(),
+                timestamp: 0,
+                message: UNREADABLE.to_string(),
+                deps: Vec::new(),
+                paths: Vec::new(),
+                batch: None,
+            });
         };
         // Messages and paths may come from any peer: control characters are
         // escaped here, before anything shows them (rn-esd review finding 10).
@@ -2023,10 +2061,8 @@ impl Engine {
             return Ok(None);
         }
         let mut out = LineCapture::default();
-        e!(
-            "output file",
-            pc::output::output_file(&self.changes, txn, channel, vertex, &mut out)
-        )?;
+        pc::output::output_file(&self.changes, txn, channel, vertex, &mut out)
+            .map_err(|e| exchange::output_error(&self.root, &e.to_string()))?;
         Ok(Some(out))
     }
 
@@ -2212,6 +2248,9 @@ fn walk_md(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     }
     Ok(())
 }
+
+/// The message shown for a change whose file cannot be read (e2e H4).
+pub const UNREADABLE: &str = "(change file unreadable)";
 
 /// Test hook: with `RUNES_TEST_CRASH_AT=<step>`, the process kills itself
 /// with SIGKILL at that step, like `kill -9` would.

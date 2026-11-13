@@ -203,6 +203,31 @@ short) is noted in `.pijul/runes-damaged`; reading it is an error, not a
 panic, and the next pull fetches it again before anything else (`repaired`
 in the report). Shown: `a_truncated_change_file_is_repaired_by_pull`.
 
+One damaged file never stops the store (e2e finding H4). Any read that
+fails on a change file checks it (`Engine::heal_change`) and notes it, so a
+missing file is fetched again too (before, only a read through `log` noted
+it, so a missing file was never repaired):
+
+- **Damaged signature** (the unhashed section, outside the hash; the hashed
+  section and contents still match): the change is sound and stays usable.
+  Its unhashed section is replaced by the signature `damaged on disk`, so
+  pijul-core reads it again and `log`/`show` mark it `(invalid signature)`
+  (`verification.state: "invalid"`); it is noted, and the next pull
+  replaces the file with a copy carrying a valid signature.
+- **Damaged contents or a missing file** (hash mismatch, truncated,
+  unreadable): never applied or trusted. `log`/`show` mark it `(change file
+  unreadable)` (`verification.state: "unreadable"`; `log` shows the
+  message `(change file unreadable)`), the index takes the files it touched
+  as unedited and indexes the change with that message, `show` of a rune
+  that needs it prints the text without line credits, and a record that
+  needs it (a `new` in its directory) fails naming `runes pull`. The next
+  pull fetches it again.
+
+`runes store doctor` checks every change file and lists both kinds under
+`changeFiles`. After a repair, `store doctor` rebuilds the index, which
+restores the attribution of a change indexed while unreadable (Not shown
+otherwise). Shown: `cli/tests/damaged_changes.rs`.
+
 Then the batch is applied in one transaction under the receiver's write lock,
 ordered by dependencies; a dependency neither held nor in the batch means
 nothing is applied (Shown: `exchange_malicious_peer_cannot_apply_partial`).

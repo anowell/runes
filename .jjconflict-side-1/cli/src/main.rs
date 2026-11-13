@@ -3653,7 +3653,16 @@ fn run_show(args: ShowArgs) -> Result<()> {
     let display = user_display(&user_cfg, &store)?;
     let recorded = match at_revision {
         Some((_, annotated)) => Some(annotated),
-        None => engine_for(&store)?.annotate(rel_path, None)?,
+        // A change file the rune needs is damaged (noted for the next
+        // pull): the text is shown without line credits (e2e H4).
+        None => match engine_for(&store)?.annotate(rel_path, None) {
+            Ok(annotated) => annotated,
+            Err(e) if e.to_string().starts_with(engine::UNREADABLE) => {
+                eprintln!("note: {e}");
+                None
+            }
+            Err(e) => return Err(e),
+        },
     };
     print_annotated_rune_doc(
         &content,
@@ -6355,10 +6364,23 @@ fn store_doctor(store_name: String) -> Result<()> {
     // Files a commit would not record (e2e H3, L7, M2): removed recorded
     // runes are written back; the rest is reported.
     let problems = screen::check(&*engine_for(&store)?, true)?;
+    // Change files (e2e H4): a damaged signature is replaced by one marked
+    // damaged; a missing or damaged change is noted for the next pull.
+    let change_files = engine_for(&store)?.check_change_files()?;
     let json = output::json();
     if !json {
         for p in &problems {
             println!("problem: {}: {}", p.path.display(), p.reason);
+        }
+        for (hash, health) in &change_files {
+            match health {
+                engine::ChangeHealth::Damaged(why) => println!(
+                    "problem: change {hash}: its file is damaged ({why}); run `runes pull` to fetch it again from a replica that has it"
+                ),
+                _ => println!(
+                    "problem: change {hash}: its signature was damaged on disk and is now marked invalid; `runes pull` brings a signed copy back"
+                ),
+            }
         }
     }
     if !migrated.is_empty() {
@@ -6390,6 +6412,14 @@ fn store_doctor(store_name: String) -> Result<()> {
             "indexRebuilt": true,
             "draftsPruned": pruned,
             "problems": problems.iter().map(screen::Skipped::json).collect::<Vec<_>>(),
+            "changeFiles": change_files.iter().map(|(hash, health)| match health {
+                engine::ChangeHealth::Damaged(why) => serde_json::json!({
+                    "hash": hash.to_string(), "state": "damaged", "reason": why,
+                }),
+                _ => serde_json::json!({
+                    "hash": hash.to_string(), "state": "signature-damaged",
+                }),
+            }).collect::<Vec<_>>(),
         }));
     } else if pruned > 0 {
         println!("Pruned {pruned} draft(s) older than {DRAFT_MAX_AGE_DAYS} days");

@@ -74,7 +74,7 @@ impl Home {
             .len()
     }
 
-    fn tracked(&self, rel: &PathBuf) -> bool {
+    fn tracked(&self, rel: &std::path::Path) -> bool {
         Engine::open(&self.store())
             .unwrap()
             .is_tracked(rel)

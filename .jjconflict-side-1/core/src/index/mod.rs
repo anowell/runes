@@ -453,12 +453,17 @@ pub fn recorded_reads() -> usize {
     RECORDED_READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn read_recorded(reader: &engine::RecordedReader<'_>, rel: &str) -> Result<String> {
+/// The hash of what was recorded for `rel`. When a change file it needs is
+/// damaged (noted for the next pull, e2e finding H4), the file on disk
+/// (`disk`, its hash) is taken as recorded: the row is not claimed to hold
+/// an edit nobody made, and one bad file does not stop the index.
+fn read_recorded(reader: &engine::RecordedReader<'_>, rel: &str, disk: &str) -> Result<String> {
     RECORDED_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Ok(reader
-        .bytes(Path::new(rel))?
-        .map(|b| scan::hash(&b))
-        .unwrap_or_default())
+    match reader.bytes(Path::new(rel)) {
+        Ok(b) => Ok(b.map(|b| scan::hash(&b)).unwrap_or_default()),
+        Err(e) if e.to_string().starts_with(engine::UNREADABLE) => Ok(disk.to_string()),
+        Err(e) => Err(e),
+    }
 }
 
 /// The store's index, opened once per process and caught up on each call.
@@ -746,7 +751,7 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
                 if !keys.contains_key(&s.rel) {
                     return Ok(None);
                 }
-                read_recorded(reader, &s.rel).map(Some)
+                read_recorded(reader, &s.rel, &s.hash).map(Some)
             },
             |batch| {
                 for (s, recorded) in batch {
@@ -1014,7 +1019,7 @@ fn ingest_scanned(
         (Recorded::Now, _, _) => Some(s.hash.clone()),
         (Recorded::Read(hash), _, _) => Some(hash.to_string()),
         (Recorded::Keep, Some(p), _) => p.recorded.clone(),
-        (Recorded::Keep, None, Some(_)) => recorded_hashes(engine, &[rel])?.pop(),
+        (Recorded::Keep, None, Some(_)) => recorded_hashes(engine, &[(rel, &s.hash)])?.pop(),
     };
     for old in &previous {
         if old.id != s.entry.id && old.vertex.is_some() && old.vertex == vertex {
@@ -1087,7 +1092,7 @@ fn ingest_feed(
         root,
         &present,
         || snapshot.reader(),
-        |reader, s| read_recorded(reader, &s.rel),
+        |reader, s| read_recorded(reader, &s.rel, &s.hash),
         |batch| {
             read.extend(batch.into_iter().map(|(s, h)| (s.rel.clone(), (s, h))));
             Ok(())
@@ -1182,11 +1187,13 @@ fn settle_path_in(store: &Store, rel: &Path) -> Result<Option<CacheRow>> {
 
 /// The hash of what was recorded for each of `rels` (empty for a file the
 /// channel does not hold), read in one snapshot on several threads.
-fn recorded_hashes(engine: &Engine, rels: &[&str]) -> Result<Vec<String>> {
+fn recorded_hashes(engine: &Engine, rels: &[(&str, &str)]) -> Result<Vec<String>> {
     let snapshot = engine.recorded_snapshot()?;
-    let read = |part: &[&str]| -> Result<Vec<String>> {
+    let read = |part: &[(&str, &str)]| -> Result<Vec<String>> {
         let reader = snapshot.reader();
-        part.iter().map(|rel| read_recorded(&reader, rel)).collect()
+        part.iter()
+            .map(|(rel, disk)| read_recorded(&reader, rel, disk))
+            .collect()
     };
     let threads = scan::read_threads(rels.len());
     if threads == 1 {

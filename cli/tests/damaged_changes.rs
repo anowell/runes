@@ -1,0 +1,240 @@
+//! One damaged change file never breaks a whole store (e2e finding H4):
+//! reads degrade per change, `store doctor` finds it, and `runes pull`
+//! from a replica that has the change repairs it. A damaged signature
+//! (outside the hash) leaves the change usable and shows `(invalid
+//! signature)`; damaged contents (or a missing file) show `(change file
+//! unreadable)` and are fetched again.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Output;
+
+mod support;
+use runes_core::engine::change_file::check_header;
+use runes_core::engine::{ChangeHash, Engine};
+use support::TestEnv;
+
+struct Machine {
+    env: TestEnv,
+}
+
+impl Machine {
+    fn new(name: &str) -> Self {
+        Self {
+            env: TestEnv::new(name),
+        }
+    }
+
+    fn store(&self) -> PathBuf {
+        self.env.runes_home().join("stores").join("s")
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.env.runes().args(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "runes {} failed:\n{}\n{}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> serde_json::Value {
+        let mut all = args.to_vec();
+        all.push("--json");
+        serde_json::from_str(&self.ok(&all)).unwrap()
+    }
+
+    fn engine(&self) -> Engine {
+        Engine::open(&self.store()).unwrap()
+    }
+}
+
+/// A hub store with two runes, published (so its changes are signed), and
+/// a clone of it: (origin, clone, rune ids).
+fn setup(tag: &str) -> (Machine, Machine, Vec<String>) {
+    let a = Machine::new(&format!("{tag}-a"));
+    let store = a.store();
+    a.ok(&[
+        "store",
+        "init",
+        "s",
+        "--path",
+        store.to_str().unwrap(),
+        "--default",
+    ]);
+    let ids: Vec<String> = ["First", "Second"]
+        .iter()
+        .map(|t| {
+            a.json(&["new", "--project", "s:demo", t, "--commit"])["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let hub = a.env.home().join("hub");
+    a.ok(&["store", "remote", "add", "origin", hub.to_str().unwrap()]);
+    a.ok(&["store", "publish", "origin"]);
+    let b = Machine::new(&format!("{tag}-b"));
+    let bstore = b.store();
+    b.ok(&[
+        "store",
+        "clone",
+        hub.to_str().unwrap(),
+        "--name",
+        "s",
+        "--path",
+        bstore.to_str().unwrap(),
+        "--default",
+    ]);
+    (a, b, ids)
+}
+
+/// The change that created rune `id`, and its file, on `m`.
+fn creation(m: &Machine, id: &str) -> (ChangeHash, PathBuf) {
+    let log = m.json(&["log", id]);
+    let rev = log["items"].as_array().unwrap().last().unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hash = ChangeHash::parse(&rev).unwrap();
+    (hash, m.engine().change_file(hash))
+}
+
+fn verification(m: &Machine, id: &str, hash: ChangeHash) -> serde_json::Value {
+    let log = m.json(&["log", id]);
+    log["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["revision"] == hash.to_string().as_str())
+        .unwrap_or_else(|| panic!("{hash} not in {log}"))["verification"]
+        .clone()
+}
+
+/// Every reading command still works on the store; `new` either works or,
+/// when it must record next to a change whose contents are gone, fails
+/// saying `runes pull` fetches it again.
+fn store_still_works(m: &Machine, ids: &[String]) {
+    let listed = m.json(&["list", "--project", "s:demo"]);
+    for id in ids {
+        assert!(listed.to_string().contains(id.as_str()), "{listed}");
+        m.ok(&["show", id]);
+        m.ok(&["log", id]);
+    }
+    m.ok(&["log"]);
+    let out = m.run(&["new", "--project", "s:demo", "Still works", "--commit"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() || (err.contains("runes pull") && !err.contains("panicked")),
+        "{err}"
+    );
+}
+
+fn flip(path: &std::path::Path, at: usize) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes[at] ^= 0x5a;
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn a_damaged_signature_leaves_the_change_usable_and_is_repaired_by_pull() {
+    let (_a, b, ids) = setup("dmg-sig");
+    let (hash, file) = creation(&b, &ids[0]);
+    assert_eq!(verification(&b, &ids[0], hash)["state"], "signed");
+    let bytes = fs::read(&file).unwrap();
+    let o = check_header(&bytes).unwrap();
+    assert!(o.contents_off > o.unhashed_off + 8, "a signed change");
+    flip(
+        &file,
+        (o.unhashed_off + (o.contents_off - o.unhashed_off) / 2) as usize,
+    );
+    let v = verification(&b, &ids[0], hash);
+    assert_eq!(v["state"], "invalid", "{v}");
+    let text = b.ok(&["log", &ids[0]]);
+    assert!(text.contains("(invalid signature)"), "{text}");
+    store_still_works(&b, &ids);
+    let pulled = b.json(&["pull"]);
+    assert!(pulled["repaired"].as_u64().unwrap() >= 1, "{pulled}");
+    assert_eq!(verification(&b, &ids[0], hash)["state"], "signed");
+}
+
+#[test]
+fn a_missing_change_file_is_shown_unreadable_and_fetched_again() {
+    let (_a, b, ids) = setup("dmg-missing");
+    let (hash, file) = creation(&b, &ids[0]);
+    fs::remove_file(&file).unwrap();
+    let v = verification(&b, &ids[0], hash);
+    assert_eq!(v["state"], "unreadable", "{v}");
+    let text = b.ok(&["log", &ids[0]]);
+    assert!(text.contains("(change file unreadable)"), "{text}");
+    store_still_works(&b, &ids);
+    let doctor = b.json(&["store", "doctor", "s"]);
+    let found = doctor["changeFiles"].to_string();
+    assert!(
+        found.contains(&hash.to_string()) && found.contains("damaged"),
+        "{doctor}"
+    );
+    let pulled = b.json(&["pull"]);
+    assert!(pulled["repaired"].as_u64().unwrap() >= 1, "{pulled}");
+    assert!(file.exists());
+    assert_eq!(verification(&b, &ids[0], hash)["state"], "signed");
+    b.ok(&["new", "--project", "s:demo", "After repair", "--commit"]);
+    let doctor = b.json(&["store", "doctor", "s"]);
+    assert_eq!(doctor["changeFiles"], serde_json::json!([]), "{doctor}");
+}
+
+#[test]
+fn damaged_contents_are_never_trusted_and_are_fetched_again() {
+    let (_a, b, ids) = setup("dmg-content");
+    let (hash, file) = creation(&b, &ids[1]);
+    let bytes = fs::read(&file).unwrap();
+    let o = check_header(&bytes).unwrap();
+    // A byte inside the hashed section: the change no longer matches its hash.
+    flip(&file, 56 + ((o.unhashed_off as usize - 56) / 2));
+    let v = verification(&b, &ids[1], hash);
+    assert_eq!(v["state"], "unreadable", "{v}");
+    store_still_works(&b, &ids[..1]);
+    m_list_has(&b, &ids[1]);
+    let pulled = b.json(&["pull"]);
+    assert!(pulled["repaired"].as_u64().unwrap() >= 1, "{pulled}");
+    assert_eq!(verification(&b, &ids[1], hash)["state"], "signed");
+    store_still_works(&b, &ids);
+}
+
+fn m_list_has(m: &Machine, id: &str) {
+    let listed = m.json(&["list", "--project", "s:demo"]);
+    assert!(listed.to_string().contains(id), "{listed}");
+}
+
+#[test]
+fn a_truncated_change_file_never_panics_any_command() {
+    let (_a, b, ids) = setup("dmg-trunc");
+    let (_, file) = creation(&b, &ids[1]);
+    let len = fs::metadata(&file).unwrap().len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(len / 2)
+        .unwrap();
+    for args in [
+        &["list", "--project", "s:demo"][..],
+        &["log"],
+        &["show", &ids[0]],
+        &["show", &ids[1]],
+        &["log", &ids[1]],
+        &["store", "doctor", "s"],
+    ] {
+        let out = b.run(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("panicked"), "{args:?}: {err}");
+    }
+    store_still_works(&b, &ids[..1]);
+}

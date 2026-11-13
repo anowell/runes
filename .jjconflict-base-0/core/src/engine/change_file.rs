@@ -117,7 +117,11 @@ fn section(raw: &[u8], len: u64, what: &str) -> std::result::Result<Vec<u8>, Cha
     Ok(out)
 }
 
-fn parse_inner(bytes: &[u8], hash: &Hash) -> std::result::Result<Change, ChangeFileError> {
+fn parse_inner(
+    bytes: &[u8],
+    hash: &Hash,
+    skip_unhashed: bool,
+) -> std::result::Result<Change, ChangeFileError> {
     let o = check_header(bytes)?;
     let size = Change::OFFSETS_SIZE as usize;
     let (uoff, coff) = (o.unhashed_off as usize, o.contents_off as usize);
@@ -133,7 +137,7 @@ fn parse_inner(bytes: &[u8], hash: &Hash) -> std::result::Result<Change, ChangeF
         return Err(malformed("hashed section has another version"));
     }
     // Pijul writes an (empty) unhashed section even when there is none.
-    let unhashed = if uoff == coff || o.unhashed_len == 0 {
+    let unhashed = if skip_unhashed || uoff == coff || o.unhashed_len == 0 {
         None
     } else {
         let raw = section(&bytes[uoff..coff], o.unhashed_len, "unhashed")?;
@@ -169,7 +173,15 @@ fn parse_inner(bytes: &[u8], hash: &Hash) -> std::result::Result<Change, ChangeF
 pub fn parse(bytes: &[u8], hash: &Hash) -> std::result::Result<Change, ChangeFileError> {
     // The header checks rule out every panic seen in pijul-core's readers;
     // a panic still left in a decoder must not take the process down.
-    std::panic::catch_unwind(|| parse_inner(bytes, hash))
+    std::panic::catch_unwind(|| parse_inner(bytes, hash, false))
+        .unwrap_or_else(|_| Err(malformed("the decoder failed")))
+}
+
+/// [`parse`] without the unhashed section (the signature), which is outside
+/// the hash: whether the change itself is sound when its signature is not
+/// (e2e finding H4).
+pub fn parse_hashed(bytes: &[u8], hash: &Hash) -> std::result::Result<Change, ChangeFileError> {
+    std::panic::catch_unwind(|| parse_inner(bytes, hash, true))
         .unwrap_or_else(|_| Err(malformed("the decoder failed")))
 }
 

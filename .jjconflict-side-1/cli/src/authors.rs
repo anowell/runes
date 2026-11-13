@@ -4,7 +4,9 @@
 use runes_core::authorship::keys::{load_claims, machine_label, KeyClaim, PersonKeys, CLAIMS_DIR};
 use runes_core::authorship::{self, session, sshsig::PublicKey};
 use runes_core::config::Store;
-use runes_core::engine::{self, ChangeHash, ChangeMeta, Engine, KnownKeys, Verdict, WriteLock};
+use runes_core::engine::{
+    self, ChangeHash, ChangeMeta, Engine, Invalid, KnownKeys, Verdict, WriteLock,
+};
 use runes_core::identity::{Identity, UserDisplay};
 use runes_core::paths::runes_home;
 use runes_core::Result;
@@ -116,6 +118,9 @@ pub enum Verification {
     Invalid(String),
     /// Runes' own fixed-content change.
     Bookkeeping,
+    /// The change file is missing or does not match its hash: the change is
+    /// not trusted until a pull fetches it again (e2e finding H4).
+    Unreadable(String),
 }
 
 impl Verification {
@@ -125,6 +130,7 @@ impl Verification {
         match self {
             Self::Signed { .. } => " (signed)",
             Self::Invalid(_) => " (invalid signature)",
+            Self::Unreadable(_) => " (change file unreadable)",
             Self::Unsigned | Self::Bookkeeping => "",
         }
     }
@@ -135,6 +141,7 @@ impl Verification {
             Self::Bookkeeping => serde_json::json!({"state": "bookkeeping"}),
             Self::Signed { person } => serde_json::json!({"state": "signed", "person": person}),
             Self::Invalid(why) => serde_json::json!({"state": "invalid", "reason": why}),
+            Self::Unreadable(why) => serde_json::json!({"state": "unreadable", "reason": why}),
         }
     }
 }
@@ -229,7 +236,28 @@ impl Claims {
                 .map(|(k, c)| (k.clone(), c.person.clone()))
                 .collect()
         });
-        let verdict = engine::shared(&self.root).and_then(|e| e.verify(hash, known));
+        let Ok(engine) = engine::shared(&self.root) else {
+            return Verification::Invalid("the store cannot be opened".into());
+        };
+        let mut verdict = engine.verify(hash, known);
+        // The file itself is in doubt: mend a damaged signature section, or
+        // note a damaged change for the next pull (e2e finding H4).
+        let in_doubt = match &verdict {
+            Err(_) | Ok(Verdict::Invalid(Invalid::Tampered)) => true,
+            Ok(Verdict::Invalid(Invalid::Malformed(why))) => why.starts_with("change file"),
+            _ => false,
+        };
+        if in_doubt {
+            match engine.heal_change(hash) {
+                engine::ChangeHealth::Damaged(why) => {
+                    return Verification::Unreadable(format!(
+                        "{why}; `runes pull` fetches it again from a replica that has it"
+                    ))
+                }
+                engine::ChangeHealth::SignatureReplaced => verdict = engine.verify(hash, known),
+                engine::ChangeHealth::Sound => {}
+            }
+        }
         match verdict {
             Ok(Verdict::Unsigned) => Verification::Unsigned,
             Ok(Verdict::Bookkeeping) => Verification::Bookkeeping,

@@ -229,12 +229,10 @@ pub(crate) fn build(
             inode: file.inode,
         })
     });
-    let em = (!edges.is_empty()).then(|| {
-        Atom::EdgeMap(EdgeMap {
-            edges,
-            inode: file.inode,
-        })
-    });
+    let em = (!edges.is_empty()).then_some(Atom::EdgeMap(EdgeMap {
+        edges,
+        inode: file.inode,
+    }));
     let hunk = match (em, nv) {
         (Some(change), Some(replacement)) => Hunk::Replacement {
             change,

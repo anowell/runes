@@ -161,22 +161,30 @@ impl Engine {
     ) -> Result<Vec<FedChange>> {
         let mut out = Vec::with_capacity(part.len());
         for (seq, hash, files, whole) in part {
+            // A damaged change file is mended or noted for the next pull,
+            // and shown as unreadable: one file never stops the index (e2e
+            // finding H4).
             let header = if *whole {
-                let change = self
-                    .changes
-                    .get_change(hash)
-                    .map_err(|e| Error::new(format!("read change: {e}")))?;
-                for hunk in &change.changes {
-                    if let Some(key) = moved_file_key(hunk, hash) {
-                        files.insert(key);
+                match self.read_healing(ChangeHash(*hash), || self.changes.get_change(hash)) {
+                    Some(change) => {
+                        for hunk in &change.changes {
+                            if let Some(key) = moved_file_key(hunk, hash) {
+                                files.insert(key);
+                            }
+                        }
+                        Some(change.hashed.header.clone())
                     }
+                    None => None,
                 }
-                change.hashed.header.clone()
             } else {
-                self.changes
-                    .get_header(hash)
-                    .map_err(|e| Error::new(format!("read change header: {e}")))?
+                self.read_healing(ChangeHash(*hash), || self.changes.get_header(hash))
             };
+            let header = header.unwrap_or_else(|| pc::change::ChangeHeader {
+                message: super::UNREADABLE.to_string(),
+                description: None,
+                timestamp: jiff::Timestamp::UNIX_EPOCH,
+                authors: Vec::new(),
+            });
             out.push(FedChange {
                 seq: *seq,
                 hash: ChangeHash(*hash),
@@ -317,6 +325,7 @@ pub struct RecordedReader<'s> {
     txn: &'s pc::ArcTxn<pc::pristine::sanakirja::Txn>,
     channel: &'s pc::ChannelRef<pc::pristine::sanakirja::Txn>,
     changes: super::ChangeFiles,
+    root: &'s std::path::Path,
 }
 
 impl Engine {
@@ -339,6 +348,7 @@ impl RecordedSnapshot<'_> {
             txn: &self.txn,
             channel: &self.channel,
             changes: self.engine.changes.clone(),
+            root: &self.engine.root,
         }
     }
 }
@@ -351,7 +361,7 @@ impl RecordedReader<'_> {
         };
         let mut out = super::LineCapture::default();
         pc::output::output_file(&self.changes, self.txn, self.channel, pos, &mut out)
-            .map_err(|e| Error::new(format!("output file: {e}")))?;
+            .map_err(|e| super::exchange::output_error(self.root, &e.to_string()))?;
         Ok(Some(out.text))
     }
 }

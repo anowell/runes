@@ -1168,7 +1168,8 @@ fn first_mailmap_writes_merge_as_a_set() {
 }
 
 /// rn-esd review finding 7: a change file lost at a crash (truncated after
-/// its change was applied) gives clear errors, not panics; the next pull
+/// its change was applied) gives clear errors or degraded reads, not
+/// panics; the next pull
 /// fetches it again, and everything reads again.
 #[test]
 fn a_truncated_change_file_is_repaired_by_pull() {
@@ -1184,8 +1185,11 @@ fn a_truncated_change_file_is_repaired_by_pull() {
         .unwrap()
         .set_len(len / 2)
         .unwrap();
-    let err = b.engine.log(10, true).unwrap_err().to_string();
-    assert!(!err.is_empty());
+    // The log degrades per change (e2e finding H4): the damaged one is
+    // listed as unreadable, the rest as before.
+    let log = b.engine.log(10, true).unwrap();
+    let entry = log.iter().find(|i| i.hash == h).unwrap();
+    assert_eq!(entry.message, runes_core::engine::UNREADABLE);
     assert_eq!(b.engine.damaged().unwrap(), vec![h]);
     // A clone from the damaged replica fails with an error, not a panic.
     let target = b.root.with_file_name(format!(

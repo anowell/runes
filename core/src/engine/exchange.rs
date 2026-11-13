@@ -31,6 +31,55 @@ use std::sync::Arc;
 const INCOMING: &str = "runes-incoming";
 /// Under `.pijul`: changes whose file was found damaged.
 const DAMAGED: &str = "runes-damaged";
+
+/// Add `hash` to the store at `root`'s list of damaged change files.
+fn note_damaged_at(root: &Path, hash: ChangeHash) {
+    let file = super::dot_dir(root).join(DAMAGED);
+    let mut all: BTreeSet<ChangeHash> = fs::read_to_string(&file)
+        .map(|t| t.lines().filter_map(ChangeHash::parse).collect())
+        .unwrap_or_default();
+    if all.insert(hash) {
+        let _ = write_lines(&file, &all);
+    }
+}
+
+/// The error for a file whose recorded text pijul-core could not output:
+/// when the read names a change whose file is missing or damaged ("while
+/// retrieving <hash>"), the change is noted for the next pull and the
+/// error starts with [`super::UNREADABLE`] (e2e finding H4).
+pub(crate) fn output_error(root: &Path, err: &str) -> Error {
+    let named = err
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 52)
+        .find_map(ChangeHash::parse);
+    match named {
+        Some(hash) => {
+            note_damaged_at(root, hash);
+            Error::new(format!(
+                "{}: the file of change {hash} is damaged ({err}); `runes pull` fetches it again from a replica that has it",
+                super::UNREADABLE
+            ))
+        }
+        None if err.starts_with("record: ") => Error::new(err),
+        None => Error::new(format!("output file: {err}")),
+    }
+}
+
+/// The signature written in place of one found damaged on disk
+/// ([`Engine::heal_change`]): never a valid signature.
+pub const DAMAGED_SIGNATURE: &str = "damaged on disk";
+
+/// What [`Engine::heal_change`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangeHealth {
+    Sound,
+    /// The change was sound; its damaged signature was replaced by
+    /// [`DAMAGED_SIGNATURE`].
+    SignatureReplaced,
+    /// The change cannot be read or does not match its hash; noted for the
+    /// next pull.
+    Damaged(String),
+}
 /// Under `.pijul`: files left in conflict by an apply, re-checked on read.
 const CONFLICTS: &str = "runes-conflicts";
 /// The most hunks one received change may have.
@@ -538,12 +587,67 @@ impl Engine {
         }
     }
 
+    /// Check the file of change `hash` (e2e finding H4) and mend what can be
+    /// mended. A sound file is left alone. A file whose change is sound (its
+    /// hashed section and contents match the hash) but whose unhashed
+    /// section (the signature, outside the hash) is not keeps its change:
+    /// the unhashed section is replaced by a signature that says it was
+    /// damaged, so the change reads again and shows `(invalid signature)`
+    /// until a pull brings a validly signed copy. Anything else (missing,
+    /// truncated, contents that do not match the hash) is noted damaged, so
+    /// the next pull fetches it again, and is never trusted.
+    pub fn heal_change(&self, hash: ChangeHash) -> ChangeHealth {
+        let path = self.changes.filename(&hash.0);
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                let why = format!("cannot read it: {e}");
+                self.note_damaged(hash, &why);
+                return ChangeHealth::Damaged(why);
+            }
+        };
+        if super::change_file::parse(&bytes, &hash.0).is_ok() {
+            return ChangeHealth::Sound;
+        }
+        match super::change_file::parse_hashed(&bytes, &hash.0) {
+            Ok(_) => {
+                let placeholder = serde_json::json!({ "signature": DAMAGED_SIGNATURE });
+                match self.changes.set_unhashed(&hash.0, Some(&placeholder)) {
+                    Ok(()) if super::change_file::read(&path, &hash.0).is_ok_and(|r| r.is_ok()) => {
+                        // The next pull fetches a copy, which replaces this
+                        // one if it carries a valid signature.
+                        self.note_damaged(hash, "its signature section was damaged");
+                        ChangeHealth::SignatureReplaced
+                    }
+                    _ => {
+                        let why = "its signature section is damaged and could not be replaced";
+                        self.note_damaged(hash, why);
+                        ChangeHealth::Damaged(why.into())
+                    }
+                }
+            }
+            Err(e) => {
+                let why = e.to_string();
+                self.note_damaged(hash, &why);
+                ChangeHealth::Damaged(why)
+            }
+        }
+    }
+
+    /// [`Engine::heal_change`] on every change the channel holds: the ones
+    /// that were not sound, with what was found (for `store doctor`).
+    pub fn check_change_files(&self) -> Result<Vec<(ChangeHash, ChangeHealth)>> {
+        Ok(self
+            .change_set()?
+            .into_iter()
+            .map(|h| (h, self.heal_change(h)))
+            .filter(|(_, health)| *health != ChangeHealth::Sound)
+            .collect())
+    }
+
     /// Note that the file of `hash` is damaged; returns the error to show.
     pub(crate) fn note_damaged(&self, hash: ChangeHash, why: &str) -> Error {
-        let mut all: BTreeSet<ChangeHash> =
-            self.damaged().unwrap_or_default().into_iter().collect();
-        all.insert(hash);
-        let _ = write_lines(&super::dot_dir(&self.root).join(DAMAGED), &all);
+        note_damaged_at(&self.root, hash);
         Error::new(format!(
             "the file of change {hash} is damaged ({why}); `runes pull` fetches it \
              again from a replica that has it"
