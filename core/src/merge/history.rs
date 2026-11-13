@@ -94,8 +94,12 @@ fn author_names(c: &pc::change::Change) -> Vec<String> {
         .collect()
 }
 
+/// Whether `c` is one of Runes' own bookkeeping changes: author exactly
+/// `{name = "runes"}` and a `runes: ` message. A person who calls themself
+/// `runes` writes other messages, and is a person (review L5).
 pub(crate) fn is_runes_author(c: &pc::change::Change) -> bool {
-    matches!(&c.header.authors[..], [a] if a.0.get("name").map(String::as_str) == Some(crate::engine::raw::AUTHOR) && !a.0.contains_key("email"))
+    c.header.message.starts_with("runes: ")
+        && matches!(&c.header.authors[..], [a] if a.0.len() == 1 && a.0.get("name").map(String::as_str) == Some(crate::engine::raw::AUTHOR))
 }
 
 /// What change `h` did to the file `inode`, or `None` when it does not

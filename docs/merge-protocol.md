@@ -70,7 +70,10 @@ that. The draft is then folded: recorded as a temporary change made from
 its own base, applied with the resolvers on a fork of the channel inside a
 transaction that is never committed, and the result written to the file.
 The temporary change's timestamp is the newest, so a draft comment orders
-last. The draft stays an unrecorded edit, now made from the new recorded
+last. It is authored `unrecorded draft`, not `runes`: a draft is a
+person's edit, and its field lines take part in field resolution as one
+(review C1; `draft_field_edits_survive_folds`,
+`draft_field_edits_survive_pulls`). The draft stays an unrecorded edit, now made from the new recorded
 state; `runes commit <id>` records it. A prose overlap between the draft
 and the command's edit leaves conflict markers in the draft only; the
 recorded text is the command's.
@@ -185,6 +188,10 @@ Built with `pijul_core::change::Change` directly, never through record:
 
 The hash is then a function of the file's history alone.
 
+A change counts as Runes' own (a resolution, or a store, project or bucket
+change) only when its single author is exactly `{name = "runes"}` and its
+message starts `runes: `. A person who calls themself `runes` is a person.
+
 ### Rebuild and verify
 
 `merge::rebuild(engine, hash)` recomputes any `runes`-authored change from
@@ -221,14 +228,25 @@ The resolver writes the canonical block: `status`, `assignee`, `labels`,
 builds a resolution only when the frontmatter is in conflict, or when field
 changes are concurrent and the merged text differs from the semantic
 result. Clean concurrent edits that already give the right text build
-nothing.
+nothing. "Concurrent" means two or more changes touching field lines,
+people's or field resolutions', none of which depends on the others: a
+resolution that depends on every field change before it settles them, so
+a merged rune is not concurrent again until a new field change arrives
+concurrently with it.
 
 Construction (each rule Shown necessary by the WP0.5 spike): delete every
 alive vertex of the field region and insert one vertex holding the block;
 skip parent edges already deleted.
 
 Escalated: a conflict in the opening fence, the root (kind and id) line, or
-anything that does not parse as fields.
+anything that does not parse as fields. A resolution never deletes a line
+the resolver does not read (a KDL bare identifier such as `priority high`,
+a property, a `//` comment, a child block other than `relations`): when
+such a line is alive in the frontmatter and a resolution would be built,
+the frontmatter escalates instead; when the lines it does read already
+equal the result, nothing is built and the line stays
+(`field_resolution_escalates_unparsed_line`,
+`unparsed_line_recorded_after_a_field_merge_survives`).
 
 ## Comments
 

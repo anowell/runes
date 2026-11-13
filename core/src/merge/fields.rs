@@ -432,12 +432,13 @@ pub(crate) struct Desired {
 fn desired(hist: &History, deltas: &[Delta]) -> Desired {
     let n = hist.nodes.len();
     let user: Vec<usize> = (0..n).filter(|&i| !hist.nodes[i].runes).collect();
-    let field_users: Vec<usize> = user
-        .iter()
-        .copied()
-        .filter(|&i| deltas[i].touches())
-        .collect();
-    let concurrent = frontier(hist, &field_users).len() >= 2;
+    // Concurrent: two or more changes to the fields, people's or a field
+    // resolution's, that neither depends on the other. A resolution that
+    // depends on every person's field change before it settles them, so it
+    // is counted too (otherwise a merged rune stays "concurrent" until a
+    // person's field change supersedes every side).
+    let field_changes: Vec<usize> = (0..n).filter(|&i| deltas[i].touches()).collect();
+    let concurrent = frontier(hist, &field_changes).len() >= 2;
     let mut keys = BTreeSet::new();
     for &i in &user {
         for f in deltas[i].ins.iter().chain(&deltas[i].del) {
@@ -555,13 +556,28 @@ pub(crate) fn build(
         || line(frame.close).is_some_and(|l| l.depth != 0);
     let deltas = deltas(view, hist, &frame)?;
     let want = desired(hist, &deltas);
+    // Lines this resolver does not read (a KDL bare identifier, a
+    // property, a comment, a child block): never deleted by a resolution.
+    let unparsed: Vec<&str> = region
+        .iter()
+        .filter_map(|it| it.line())
+        .map(|l| l.text.as_str())
+        .filter(|t| parse(t).is_none())
+        .collect();
     let current: String = region
         .iter()
         .filter_map(|it| it.line())
         .map(|l| l.text.as_str())
+        .filter(|t| parse(t).is_some())
         .collect();
     if !conflicted && (!want.concurrent || current == want.block) {
         return Ok(Outcome::Nothing);
+    }
+    if let Some(l) = unparsed.first() {
+        return Ok(Outcome::Escalate(format!(
+            "the frontmatter line {:?} is not a field this resolver reads",
+            l.trim_end()
+        )));
     }
     for l in want.block.lines() {
         if parse(l).is_none() {

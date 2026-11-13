@@ -187,10 +187,15 @@ pub fn save(engine: &Engine, lock: &WriteLock, edit: &Edit) -> Result<Saved> {
     })
 }
 
+/// Author name of a draft's temporary change. A draft is a person's edit,
+/// so it is not authored `runes`: the field resolver takes its lines as a
+/// person's (review C1).
+pub const DRAFT_AUTHOR: &str = "unrecorded draft";
+
 /// Meta of a draft's temporary change: never on the channel, but its
 /// timestamp (now) puts the draft last in the ladder.
 pub(super) fn draft_meta() -> ChangeMeta {
-    ChangeMeta::new("runes: draft (temporary)", Author::new(raw::AUTHOR, ""))
+    ChangeMeta::new("draft (temporary)", Author::new(DRAFT_AUTHOR, ""))
 }
 
 /// Record `text` as the file `name` (now at `path`) made from `base`, on a

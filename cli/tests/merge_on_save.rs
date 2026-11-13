@@ -714,7 +714,10 @@ fn concurrent_mixed_writers_lose_nothing() {
 fn write_draft(s: &S, id: &str) -> String {
     let path = s.file(id);
     let text = fs::read_to_string(&path).unwrap();
-    let draft = text.replacen("## Description\n", "## Description\n\nDRAFT LINE\n", 1);
+    let draft = text
+        .replacen("  status \"todo\"\n", "  status \"wip\"\n", 1)
+        .replacen("## Description\n", "## Description\n\nDRAFT LINE\n", 1);
+    assert!(draft.contains("  status \"wip\"\n"), "{draft}");
     fs::write(&path, &draft).unwrap();
     draft
 }
@@ -727,7 +730,9 @@ fn assert_draft_kept(s: &S, id: &str, recorded_has: &str) {
     assert!(recorded.contains(recorded_has), "{recorded}");
     let text = s.text(id);
     assert!(
-        text.contains("DRAFT LINE") && text.contains(recorded_has),
+        text.contains("DRAFT LINE")
+            && text.contains("  status \"wip\"\n")
+            && text.contains(recorded_has),
         "{text}"
     );
     assert!(!has_markers(&text), "{text}");
@@ -775,7 +780,15 @@ fn restore_keeps_unrecorded_draft() {
 fn move_carries_unrecorded_draft() {
     let s = setup("mos-move");
     let id = s.new_rune("Moving");
-    write_draft(&s, &id);
+    // A body-only draft: a field draft next to the root line is
+    // `move_with_a_field_draft_conflicts_in_the_draft_only`.
+    let path = s.file(&id);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        text.replacen("## Description\n", "## Description\n\nDRAFT LINE\n", 1),
+    )
+    .unwrap();
     let old_path = s.file(&id);
     let v = s.json(&["move", &id, "--project", "other"]);
     let new_id = v["id"].as_str().unwrap().to_string();
@@ -789,7 +802,37 @@ fn move_carries_unrecorded_draft() {
     );
     let text = s.text(&new_id);
     assert!(text.contains(&format!("task \"{new_id}\"")), "{text}");
-    assert_draft_kept(&s, &new_id, &format!("task \"{new_id}\""));
+    let recorded = s.recorded(&new_id);
+    assert!(!recorded.contains("DRAFT LINE"), "{recorded}");
+    assert!(text.contains("DRAFT LINE") && !has_markers(&text), "{text}");
+    s.ok(&["commit", &new_id]);
+    assert_eq!(s.recorded(&new_id), text);
+    s.assert_clean();
+}
+
+/// Pinned (protocol v1 escalates a conflict on the root line): a move
+/// rewrites the root line (`task "<id>" {`), and a draft that replaces the
+/// field line right after it is an order conflict with it in Pijul. The
+/// move is recorded clean; the draft keeps both lines between markers in
+/// the working copy only, and nothing is lost.
+#[test]
+fn move_with_a_field_draft_conflicts_in_the_draft_only() {
+    let s = setup("mos-move-field");
+    let id = s.new_rune("Moving");
+    write_draft(&s, &id);
+    let v = s.json(&["move", &id, "--project", "other"]);
+    let new_id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(v["merge"]["draftKept"], true, "{v}");
+    let recorded = s.recorded(&new_id);
+    assert!(!has_markers(&recorded) && !recorded.contains("DRAFT LINE"));
+    let text = s.text(&new_id);
+    assert!(has_markers(&text), "{text}");
+    assert!(
+        text.contains(&format!("task \"{new_id}\""))
+            && text.contains("  status \"wip\"")
+            && text.contains("DRAFT LINE"),
+        "{text}"
+    );
 }
 
 /// `runes edit a b c --label x` records one change per rune, all in one
@@ -840,4 +883,123 @@ fn bulk_edit_one_transaction() {
     );
     assert!(!s.recorded(&ids[3]).contains("DRAFT LINE"));
     assert_eq!(s.engine().changed_paths().unwrap(), vec![s.rel(&ids[3])]);
+}
+
+/// Make a field merge in the rune's history: an editor session closes it
+/// while another process reassigns it, so a field resolution is recorded.
+fn field_merge(s: &S, id: &str) {
+    let session = s.session(id, &replace_line("  status ", "  status \"closed\""));
+    s.ok(&["edit", id, "--assignee", "bob@example.com"]);
+    let out = session.save();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let log = s.json(&["log", id]);
+    let resolved = log["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c.to_string().contains("resolve fields"));
+    assert!(resolved, "no field resolution recorded: {log}");
+    s.assert_clean();
+}
+
+/// The draft kinds review C1 names: (what to replace, its replacement, the
+/// text the working copy must keep).
+fn c1_drafts(text: &str) -> Vec<(&'static str, String)> {
+    let status = text
+        .lines()
+        .find(|l| l.starts_with("  status "))
+        .unwrap()
+        .to_string();
+    let title = text.lines().find(|l| l.starts_with("# ")).unwrap().to_string();
+    vec![
+        ("status", text.replacen(&status, "  status \"wip:review\"", 1)),
+        (
+            "labels",
+            text.replacen(&status, &format!("{status}\n  labels \"drafted\""), 1),
+        ),
+        (
+            "custom",
+            text.replacen(&status, &format!("{status}\n  priority \"high\""), 1),
+        ),
+        ("title", text.replacen(&title, "# Drafted title", 1)),
+    ]
+}
+
+fn c1_kept(kind: &str) -> &'static str {
+    match kind {
+        "status" => "  status \"wip:review\"\n",
+        "labels" => "\"drafted\"",
+        "custom" => "  priority \"high\"\n",
+        _ => "# Drafted title\n",
+    }
+}
+
+/// Review C1: a draft's frontmatter (or title) edit survives a fold by
+/// `comment` and by `edit` with flags from another process, on runes with
+/// and without a field merge in their history.
+#[test]
+fn draft_field_edits_survive_folds() {
+    let s = setup("mos-c1");
+    for prior in [false, true] {
+        let probe = s.new_rune("Probe");
+        let n = c1_drafts(&s.text(&probe)).len();
+        for k in 0..n {
+            let id = s.new_rune(&format!("C1 {prior} {k}"));
+            if prior {
+                field_merge(&s, &id);
+            }
+            let (kind, draft) = c1_drafts(&s.text(&id)).swap_remove(k);
+            fs::write(s.file(&id), &draft).unwrap();
+            let v = s.json(&["comment", &id, "-m", "folded by comment"]);
+            assert_eq!(v["merge"]["draftKept"], true, "{kind} {prior}: {v}");
+            let text = s.text(&id);
+            assert!(
+                text.contains(c1_kept(kind)) && text.contains("folded by comment"),
+                "{kind} (prior merge: {prior}) lost by comment:\n{text}"
+            );
+            assert!(!has_markers(&text), "{text}");
+            let v = s.json(&["edit", &id, "--label", "by-flags"]);
+            assert_eq!(v["merge"]["draftKept"], true, "{kind} {prior}: {v}");
+            let text = s.text(&id);
+            assert!(
+                text.contains(c1_kept(kind)) && text.contains("by-flags"),
+                "{kind} (prior merge: {prior}) lost by edit:\n{text}"
+            );
+            assert!(!has_markers(&text), "{text}");
+            assert!(!s.recorded(&id).contains(c1_kept(kind)));
+            s.ok(&["commit", &id]);
+            assert_eq!(s.recorded(&id), text);
+        }
+    }
+    s.assert_clean();
+}
+
+/// Review C1, scenario A: the draft and the command set the same field.
+/// The command's value is recorded; the draft (later by the ladder) keeps
+/// its value in the working copy.
+#[test]
+fn draft_status_overlapping_the_commands_status_stays_in_the_draft() {
+    let s = setup("mos-c1a");
+    for prior in [false, true] {
+        let id = s.new_rune(&format!("Overlap {prior}"));
+        if prior {
+            field_merge(&s, &id);
+        }
+        let text = s.text(&id);
+        let status = text.lines().find(|l| l.starts_with("  status ")).unwrap();
+        let draft = text.replacen(status, "  status \"wip\"\n  labels \"drafted\"", 1);
+        fs::write(s.file(&id), &draft).unwrap();
+        let v = s.json(&["edit", &id, "--status", "closed"]);
+        assert_eq!(v["merge"]["draftKept"], true, "{v}");
+        let recorded = s.recorded(&id);
+        assert!(recorded.contains("  status \"closed\"\n"), "{recorded}");
+        let text = s.text(&id);
+        assert!(
+            text.contains("  status \"wip\"\n") && text.contains("\"drafted\""),
+            "prior merge {prior}:\n{text}"
+        );
+        assert!(!has_markers(&text), "{text}");
+        s.ok(&["commit", &id]);
+    }
+    s.assert_clean();
 }

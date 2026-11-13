@@ -1,6 +1,7 @@
 //! Merge protocol v1: the comment and field resolvers on real stores.
 
 mod support_merge;
+use runes_core::merge::Area;
 use support_merge::*;
 
 #[test]
@@ -772,4 +773,52 @@ fn field_edit_after_the_resolved_change_on_another_replica() {
     converge(&rs, 6);
     let text = assert_converged(&rs);
     assert!(text.contains("  status \"todo\"\n"), "{text}");
+}
+
+/// Review H1: a resolution never deletes a frontmatter line its parser
+/// does not read (a KDL bare identifier here); the conflict escalates.
+#[test]
+fn field_resolution_escalates_unparsed_line() {
+    let rs = replicas("unparsed", 2);
+    rs[0].edit(
+        |t| set_field(t, "status", "wip").replace("  dep ", "  priority high\n  dep "),
+        "u0",
+        T0 + 10,
+    );
+    rs[1].edit(|t| set_field(t, "status", "closed"), "u1", T0 + 20);
+    rs[0].pull(&rs[1], false);
+    let report = rs[0].resolve();
+    let text = rs[0].read(PATH);
+    assert!(text.contains("  priority high\n"), "{text}");
+    assert!(
+        report.conflicts.iter().any(|c| c.area == Area::Frontmatter),
+        "{report:?}"
+    );
+    assert!(report.resolutions.is_empty(), "{report:?}");
+}
+
+/// Review H1 with C1's stickiness: after a field merge, a person records a
+/// line the parser does not read; a later merge of an unrelated comment
+/// keeps it, and reports no conflict (the field merge is settled).
+#[test]
+fn unparsed_line_recorded_after_a_field_merge_survives() {
+    let rs = replicas("unparsed2", 2);
+    rs[0].edit(|t| set_field(t, "status", "wip"), "u0", T0 + 10);
+    rs[1].edit(|t| set_field(t, "assignee", "b"), "u1", T0 + 20);
+    converge(&rs, 6);
+    rs[0].edit(
+        |t| t.replace("  dep ", "  priority high\n  dep "),
+        "u0",
+        T0 + 30,
+    );
+    rs[1].edit(|t| comment(t, "unrelated"), "u1", T0 + 40);
+    converge(&rs, 6);
+    let text = assert_converged(&rs);
+    assert!(
+        text.contains("  priority high\n") && text.contains("unrelated"),
+        "{text}"
+    );
+    assert!(!has_markers(&text), "{text}");
+    let report = rs[0].resolve();
+    assert!(report.conflicts.is_empty(), "{report:?}");
 }

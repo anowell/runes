@@ -814,12 +814,10 @@ fn a_pull_killed_before_the_merge_step_is_finished_by_the_next_write() {
 }
 
 /// A draft that edits a frontmatter field, on a rune that already had a
-/// field merge, must survive a pull that folds it. Expected to fail until
-/// review finding C1 (`reviews/pending/rn-ghj-merge.md`: the fold's
-/// temporary change is authored `runes`, so the field resolver drops the
-/// draft's field edits) is fixed; the assertion is not weakened.
+/// field merge, survives a pull that folds it (review C1: the fold's
+/// temporary change was authored `runes`, so the field resolver dropped
+/// the draft's field edits).
 #[test]
-#[should_panic(expected = "C1: the draft's field edit was lost")]
 fn draft_field_edit_survives_a_pull_after_a_field_merge() {
     let (_hub, ms, id) = network("sm-c1", 3);
     let sid = format!("s:{id}");
@@ -843,4 +841,66 @@ fn draft_field_edit_survives_a_pull_after_a_field_merge() {
         text.contains("status \"wip\""),
         "C1: the draft's field edit was lost:\n{text}"
     );
+}
+
+/// Review C1 through a pull: each kind of draft (status, a label, a custom
+/// field, the title) survives a pull that folds it, before and after a
+/// field merge in the rune's history.
+#[test]
+fn draft_field_edits_survive_pulls() {
+    let (_hub, ms, id) = network("sm-c1-kinds", 3);
+    let sid = format!("s:{id}");
+    for prior in [false, true] {
+        if prior {
+            ms[0].ok(&["edit", &sid, "-m", "s", "--status", "closed"]);
+            ms[1].ok(&["edit", &sid, "-m", "a", "--assignee", "r1@example.com"]);
+            sync_until_quiet(&ms, &[0, 1, 2]);
+        }
+        let r = u8::from(prior);
+        let title = ms[2]
+            .read(&id)
+            .lines()
+            .find(|l| l.starts_with("# "))
+            .unwrap()
+            .to_string();
+        let kinds: [(&str, &str, String); 4] = [
+            (
+                "status",
+                "  status ",
+                format!("  status \"wip:r{r}\"\n  ZZstatus "),
+            ),
+            ("labels", "\n}\n", format!("\n  labels \"drafted{r}\"\n}}\n")),
+            ("custom", "\n}\n", format!("\n  priority{r} \"high\"\n}}\n")),
+            ("title", &title, format!("# Drafted title {r}")),
+        ];
+        for (n, (kind, old, new)) in kinds.iter().enumerate() {
+            let (kind, old, new) = (*kind, *old, new.as_str());
+            let text = ms[2].read(&id);
+            let mut draft = text.replacen(old, new, 1);
+            if kind == "status" {
+                // Drop the old status line (now prefixed ZZ).
+                draft = draft
+                    .lines()
+                    .filter(|l| !l.starts_with("  ZZstatus "))
+                    .map(|l| format!("{l}\n"))
+                    .collect();
+            }
+            assert_ne!(draft, text, "{kind}");
+            fs::write(ms[2].file(&id), &draft).unwrap();
+            let comment = format!("pulled {prior} {n}");
+            ms[0].ok(&["comment", &sid, "-m", &comment]);
+            ms[0].sync();
+            let (code, v) = ms[2].sync();
+            assert_eq!(code, 0, "{v}");
+            let text = ms[2].read(&id);
+            let kept = new.lines().next().unwrap().trim_start_matches('\n');
+            assert!(
+                text.contains(&comment) && text.contains(kept.trim()),
+                "{kind} (prior merge {prior}) lost by a pull:\n{text}"
+            );
+            assert!(!runes_core::cache::has_conflict_markers(&text), "{text}");
+            ms[2].ok(&["commit", &sid, "-m", "draft"]);
+            sync_until_quiet(&ms, &[2, 0, 1]);
+        }
+    }
 }
