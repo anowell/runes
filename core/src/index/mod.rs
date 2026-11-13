@@ -566,6 +566,9 @@ fn insert_changes(conn: &Connection, changes: &[FedChange]) -> Result<()> {
 /// Cold rebuild, inside the caller's transaction (or autocommit on a
 /// fresh connection, where it opens its own).
 fn rebuild(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        eprintln!("Building the index of {} ...", root.display());
+    }
     let own_tx = conn.is_autocommit();
     if own_tx {
         conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -594,6 +597,12 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
     conn.execute_batch("PRAGMA cache_size = -262144")?;
     let feed = engine.changes_since(0)?;
     lap("feed read");
+    let keys: HashMap<String, String> = engine.file_keys()?.into_iter().collect();
+    // Reading files alongside the feed was slower (I/O contention, measured).
+    let rels = scan::walk(root, None);
+    lap("files listed");
+    let scanned = scan::scan_all(root, &rels);
+    lap("files scanned");
     insert_changes(conn, &feed.changes)?;
     lap("history inserted");
     // Created/updated per file key, from the feed (oldest first).
@@ -606,11 +615,6 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
                 .or_insert((c.timestamp, c.timestamp));
         }
     }
-    let keys: HashMap<String, String> = engine.file_keys()?.into_iter().collect();
-    lap("file keys read");
-    let rels = scan::walk(root, None);
-    let scanned = scan::scan_all(root, &rels);
-    lap("files scanned");
     {
         let mut ins = Inserter::new(conn)?;
         for s in &scanned {
