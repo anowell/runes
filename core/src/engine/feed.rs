@@ -87,7 +87,8 @@ impl Engine {
                 .ok_or_else(|| Error::new("a logged change has no internal id"))?;
             raw.push((n, hash, id));
         }
-        let mut changes = Vec::with_capacity(raw.len());
+        // The touched files of each change, from the pristine.
+        let mut touched = Vec::with_capacity(raw.len());
         for (seq, hash, id) in raw {
             let mut files = BTreeSet::new();
             // Whether the change touched a directory without adding a file
@@ -116,43 +117,29 @@ impl Engine {
                     }
                 }
             }
-            let header = if touched_dir && !added_file {
-                let change = self
-                    .changes
-                    .get_change(&hash)
-                    .map_err(|e| Error::new(format!("read change: {e}")))?;
-                for hunk in &change.changes {
-                    if let Some(key) = moved_file_key(hunk, &hash) {
-                        files.insert(key);
-                    }
-                }
-                change.hashed.header.clone()
-            } else {
-                self.changes
-                    .get_header(&hash)
-                    .map_err(|e| Error::new(format!("read change header: {e}")))?
-            };
-            changes.push(FedChange {
-                seq,
-                hash: ChangeHash(hash),
-                timestamp: header.timestamp.as_second(),
-                authors: header
-                    .authors
-                    .iter()
-                    .map(super::Author::from_pijul)
-                    .collect(),
-                message: header.message,
-                batch: header
-                    .description
-                    .as_deref()
-                    .and_then(|d| d.strip_prefix("batch "))
-                    .map(str::to_string),
-                files: files.into_iter().collect(),
-            });
+            touched.push((seq, hash, files, touched_dir && !added_file));
         }
         drop(ch);
         drop(t);
         drop(txn);
+        // Headers (and the whole change of a rename) on every core: change
+        // files are independent reads.
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(16);
+        let chunk = touched.len().div_ceil(threads).max(1);
+        let changes: Vec<FedChange> = std::thread::scope(|scope| {
+            let handles: Vec<_> = touched
+                .chunks_mut(chunk)
+                .map(|part| scope.spawn(move || self.read_feed(part)))
+                .collect();
+            let mut out = Vec::new();
+            for h in handles {
+                out.extend(h.join().map_err(|_| Error::new("feed reader panicked"))??);
+            }
+            Ok::<_, Error>(out)
+        })?;
         let position = self.channel_position()?;
         // A writer may have recorded between the two reads: the feed only
         // claims the position its own snapshot reached.
@@ -168,8 +155,52 @@ impl Engine {
         Ok(Feed { changes, position })
     }
 
+    fn read_feed(
+        &self,
+        part: &mut [(u64, Hash, BTreeSet<String>, bool)],
+    ) -> Result<Vec<FedChange>> {
+        let mut out = Vec::with_capacity(part.len());
+        for (seq, hash, files, whole) in part {
+            let header = if *whole {
+                let change = self
+                    .changes
+                    .get_change(hash)
+                    .map_err(|e| Error::new(format!("read change: {e}")))?;
+                for hunk in &change.changes {
+                    if let Some(key) = moved_file_key(hunk, hash) {
+                        files.insert(key);
+                    }
+                }
+                change.hashed.header.clone()
+            } else {
+                self.changes
+                    .get_header(hash)
+                    .map_err(|e| Error::new(format!("read change header: {e}")))?
+            };
+            out.push(FedChange {
+                seq: *seq,
+                hash: ChangeHash(*hash),
+                timestamp: header.timestamp.as_second(),
+                authors: header
+                    .authors
+                    .iter()
+                    .map(super::Author::from_pijul)
+                    .collect(),
+                message: header.message,
+                batch: header
+                    .description
+                    .as_deref()
+                    .and_then(|d| d.strip_prefix("batch "))
+                    .map(str::to_string),
+                files: std::mem::take(files).into_iter().collect(),
+            });
+        }
+        Ok(out)
+    }
+
     /// The channel state after the first `changes` changes.
-    fn state_after(&self, changes: u64) -> Result<String> {
+    #[doc(hidden)]
+    pub fn state_after(&self, changes: u64) -> Result<String> {
         let (txn, channel) = self.read_txn()?;
         let t = txn.read();
         let ch = channel.read();

@@ -52,12 +52,58 @@ Runes live in **buckets** of about 1000 (decision rn-ypb, built in rn-6at):
   `<project>/` (or under `<project>/_archive/`) still resolve and stay where
   they are; new runes go into buckets.
 
-Cache (not canonical, rebuildable):
+Index (not canonical, rebuildable; `core/src/index/`):
 
 ```text
 ~/.runes/cache/
-  <store>.sqlite
+  <store>.sqlite        # sqlite, WAL; schema version in PRAGMA user_version
+  <store>.sqlite.lock   # serializes index writers
 ```
+
+The index is the read path of `list`, `search`, `show`, `log <id>` and ID
+lookups. Deleting it is always safe; a missing, corrupt, older- or
+newer-schema file is rebuilt from the store (`cli/tests/index.rs`,
+`cache_schema_mismatch_rebuilds`).
+
+Freshness contract (Shown by the tests in `cli/tests/index.rs`):
+
+- **Channel.** The index stores a checkpoint (the channel's change count and
+  state). Every command compares it with the channel and ingests only the
+  changes since; if the checkpoint is no longer in the channel (an unrecord),
+  it rebuilds. Concurrent readers ingest each change once: writers take
+  `<store>.sqlite.lock`, then `BEGIN IMMEDIATE` (busy timeout 5 s), and
+  re-read the checkpoint inside the transaction.
+- **Runes' own writes** (`new`, `edit`, `comment`, `commit`, `move`, …)
+  update their rows in the same command.
+- **Direct file edits are expected.** Each row keeps the ingested size,
+  mtime (ns) and content hash. A read `stat`s only the rows it returns,
+  hashes a file only when size or mtime differ, and re-reads it when the hash
+  differs, before printing: a returned row never shows stale fields. A file
+  that is gone is looked up again by its ID's file name (a shell `mv`) or
+  dropped. History is never consulted.
+- **Filtered reads match what was last read.** After a direct edit that
+  changes a field, `list --status …` or `search` without `--fresh` can miss
+  the rune, or still find it (it then drops out when re-read), until it is
+  re-read. A rune is re-read when a read returns it, on `runes commit`,
+  `diff` or `show` of it, and on `list --all`, `--fresh` or `search --all`,
+  which `stat` every file of the scope (and pick up files created outside
+  Runes). Agents that edit files directly run `runes commit <id>` or pass
+  `--fresh`.
+- **Modified.** A row is `modified` when its content differs from what was
+  last recorded (known from the hash at record time, or checked once against
+  the recorded text for changes ingested from the channel). Drafts (never
+  recorded) are `uncommitted`.
+- **History.** A per-file history (keyed by the file's inode vertex, so it
+  follows moves) serves `log <id>` and created/updated times. Attribution in
+  `show` comes from the engine's line credits of the recorded text.
+- **Identities.** When the index sees a file's ID change (`move` to another
+  project), it maps the old ID to the new one; `show <old-id>` follows it with
+  a note. Not shown: rebuilding this table after the index is deleted (a cold
+  rebuild starts it empty).
+- **Conflicts.** Files with Pijul's conflict markers (`>>>>>>>` …
+  `<<<<<<<`), files that do not parse, and fragments with no frontmatter are
+  indexed and listed with status `conflict` (or `conflict (fragment)`); they
+  match every status and kind filter so they stay visible.
 
 ## File Naming
 

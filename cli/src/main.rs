@@ -5995,8 +5995,12 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
     }
     writeln!(
         out,
-        "    runes list {:<10}same as `runes list all`",
+        "    runes list {:<10}every row (all statuses unless a view is named)",
         "--all"
+    )?;
+    writeln!(
+        out,
+        "  Pages of 50: --limit N, --offset N; --sort updated|created|id|title|status[:asc|:desc]."
     )?;
     writeln!(out)?;
     writeln!(out, "  Dependencies:")?;
@@ -6021,11 +6025,11 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         writeln!(out, "  Parse the output with --json:")?;
         writeln!(
             out,
-            "    runes list --json             # array of rune summaries"
+            "    runes list --json             # {{schema, items, total, offset, limit}}"
         )?;
         writeln!(
             out,
-            "    runes search <term> --json    # array of matching runes"
+            "    runes search <term> --json    # same envelope, matching runes"
         )?;
         writeln!(
             out,
@@ -6110,6 +6114,18 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
             "  Patching the file directly is equivalent: `runes diff <id>` to review,"
         )?;
         writeln!(out, "  `runes commit <id>` to record just that rune.")?;
+        writeln!(
+            out,
+            "  After a direct edit, filters (list --status, search) may miss or still"
+        )?;
+        writeln!(
+            out,
+            "  match the rune until `runes commit <id>`, or pass --fresh. Rows a read"
+        )?;
+        writeln!(
+            out,
+            "  returns are always re-read; `modified: true` means not yet recorded."
+        )?;
     } else {
         writeln!(
             out,
@@ -6123,6 +6139,10 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         writeln!(
             out,
             "  store outside of runes, run `runes commit <id>` to record that change."
+        )?;
+        writeln!(
+            out,
+            "  Until then `runes list --status ...` may not see the edit; --fresh does."
         )?;
     }
     writeln!(out)?;

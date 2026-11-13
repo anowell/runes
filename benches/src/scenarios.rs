@@ -75,6 +75,8 @@ enum Prep {
     Touch(Vec<usize>),
     /// Delete the store's cache.
     DropCache,
+    /// Move the index's checkpoint this many changes back.
+    RewindIndex(u64),
 }
 
 /// An argument that `REVISION` stands in for: the deep rune's change this
@@ -105,14 +107,17 @@ fn plan(name: &str, spec: &Spec) -> Plan {
     // Steady runes: old enough to sit outside the hot set edits go to.
     let (a, b, c) = (7, 8, 9);
     match name {
-        // `list` has no pagination yet (rn-xzr); its default view stands in.
+        // `list` is a page of 50 rows (rn-xzr).
         "startup" => Plan::Run {
             args: args(&["--version"]),
             prep: Prep::None,
         },
         "engine.open" => Plan::Open,
         "resolve.nocache" => Plan::Resolve,
-        "list.fresh" => Plan::Unsupported("no --fresh listing yet (rn-xzr)"),
+        "list.fresh" => Plan::Run {
+            args: args(&["list", "--fresh"]),
+            prep: Prep::None,
+        },
         // Revision reads on the deep rune, `REVISIONS_BACK` changes back.
         "diff.revision" => Plan::Run {
             args: vec![
@@ -210,7 +215,11 @@ fn plan(name: &str, spec: &Spec) -> Plan {
             prep: Prep::DropCache,
         },
         "bulk.1000" => Plan::Unsupported("no bulk edit command yet (rn-ghj)"),
-        "cache.catch-up-1000" => Plan::Unsupported("no incremental cache ingest yet (rn-xzr)"),
+        // The last 1000 changes, ingested again by the next `list`.
+        "cache.catch-up-1000" => Plan::Run {
+            args: args(&["list"]),
+            prep: Prep::RewindIndex(1000),
+        },
         "fold.one" => Plan::Unsupported("no draft fold yet (rn-ghj)"),
         "merge.comment-resolve" => Plan::Unsupported("no comment resolver yet (rn-zzo)"),
         "pull.100" => Plan::Unsupported("no pull between stores yet (rn-esd)"),
@@ -268,6 +277,15 @@ impl Bench {
                     fs::write(&path, text).map_err(|e| e.to_string())?;
                 }
                 Ok(())
+            }
+            Prep::RewindIndex(n) => {
+                let db = self
+                    .home
+                    .join(".runes")
+                    .join("cache")
+                    .join(format!("{STORE_NAME}.sqlite"));
+                runes_core::index::rewind_checkpoint(&db, &self.store, *n)
+                    .map_err(|e| e.to_string())
             }
             Prep::DropCache => {
                 let cache = self.home.join(".runes").join("cache");

@@ -200,12 +200,102 @@ fn walk_dir(dir: &Path, rel: &str, out: &mut Vec<String>) {
     }
 }
 
-/// [`scan`] of many files on every core.
-pub fn scan_all(root: &Path, rels: &[String]) -> Vec<Scanned> {
+/// Every `.md` file of the scope (see [`walk`]) with its stat, the
+/// directories listed on every core.
+pub fn walk_stat(root: &Path, project: Option<&str>) -> Vec<(String, Stat)> {
+    let mut dirs: Vec<(std::path::PathBuf, String)> = Vec::new();
+    let mut out = Vec::new();
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name.starts_with('_') || project.is_some_and(|p| p != name) {
+            continue;
+        }
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        // Project level: files here, buckets below.
+        for child in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+            let cname = child.file_name().to_string_lossy().to_string();
+            if cname.starts_with('.') {
+                continue;
+            }
+            let rel = format!("{name}/{cname}");
+            match child.file_type() {
+                Ok(t) if t.is_dir() => dirs.push((child.path(), rel)),
+                Ok(t) if t.is_file() && cname.ends_with(".md") => {
+                    if let Some(st) = entry_stat(&child) {
+                        out.push((rel, st));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
         .min(16);
+    let chunk = dirs.len().div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = dirs
+            .chunks(chunk)
+            .map(|part| {
+                s.spawn(move || {
+                    let mut found = Vec::new();
+                    for (dir, rel) in part {
+                        stat_dir(dir, rel, &mut found);
+                    }
+                    found
+                })
+            })
+            .collect();
+        for h in handles {
+            out.extend(h.join().unwrap_or_default());
+        }
+    });
+    out
+}
+
+fn entry_stat(entry: &fs::DirEntry) -> Option<Stat> {
+    let meta = entry.metadata().ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    Some(Stat {
+        size: meta.len() as i64,
+        mtime_ns,
+    })
+}
+
+fn stat_dir(dir: &Path, rel: &str, out: &mut Vec<(String, Stat)>) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let child = format!("{rel}/{name}");
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => stat_dir(&entry.path(), &child, out),
+            Ok(t) if t.is_file() && name.ends_with(".md") => {
+                if let Some(st) = entry_stat(&entry) {
+                    out.push((child, st));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// [`scan`] of many files on every core.
+pub fn scan_all(root: &Path, rels: &[String]) -> Vec<Scanned> {
+    // Reads stop scaling past about 8 threads (measured at 100k files).
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
     let chunk = rels.len().div_ceil(threads).max(1);
     std::thread::scope(|s| {
         let handles: Vec<_> = rels

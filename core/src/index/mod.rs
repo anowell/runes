@@ -479,13 +479,7 @@ CREATE TABLE runes (
   hash TEXT NOT NULL,
   recorded TEXT
 );
-CREATE INDEX idx_runes_id ON runes(id);
-CREATE INDEX idx_runes_short ON runes(short_id);
-CREATE INDEX idx_runes_vertex ON runes(vertex);
-CREATE INDEX idx_runes_touched ON runes(touched DESC, id);
-CREATE INDEX idx_runes_scope ON runes(project, archived, state);
 CREATE TABLE rune_deps (rune INTEGER NOT NULL, dep_id TEXT NOT NULL, PRIMARY KEY (rune, dep_id)) WITHOUT ROWID;
-CREATE INDEX idx_rune_deps_dep ON rune_deps(dep_id);
 CREATE VIRTUAL TABLE rune_fts USING fts5(title, body);
 CREATE TABLE changes (
   seq INTEGER PRIMARY KEY,
@@ -498,6 +492,17 @@ CREATE TABLE changes (
 CREATE INDEX idx_changes_hash ON changes(hash);
 CREATE TABLE history (vertex TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (vertex, seq)) WITHOUT ROWID;
 CREATE TABLE identities (old_id TEXT PRIMARY KEY, new_id TEXT NOT NULL);
+";
+
+/// Secondary indexes, created after a cold rebuild's bulk insert.
+const INDEXES: &str = "
+CREATE INDEX idx_runes_id ON runes(id);
+CREATE INDEX idx_runes_short ON runes(short_id);
+CREATE INDEX idx_runes_vertex ON runes(vertex);
+CREATE INDEX idx_runes_touched ON runes(touched DESC, id, path);
+CREATE INDEX idx_runes_scope ON runes(project, archived, state, conflict);
+CREATE INDEX idx_runes_assignee ON runes(assignee);
+CREATE INDEX idx_rune_deps_dep ON rune_deps(dep_id);
 ";
 
 const DROP: &str = "
@@ -577,10 +582,20 @@ fn rebuild(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
 }
 
 fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
+    let clock = std::time::Instant::now();
+    let lap = |what: &str| {
+        if std::env::var_os("RUNES_INDEX_TIMING").is_some() {
+            eprintln!("index rebuild: {what} at {:?}", clock.elapsed());
+        }
+    };
     conn.execute_batch(DROP)?;
     conn.execute_batch(SCHEMA)?;
+    // One big transaction: keep its pages in memory rather than spilling.
+    conn.execute_batch("PRAGMA cache_size = -262144")?;
     let feed = engine.changes_since(0)?;
+    lap("feed read");
     insert_changes(conn, &feed.changes)?;
+    lap("history inserted");
     // Created/updated per file key, from the feed (oldest first).
     let mut times: HashMap<&str, (i64, i64)> = HashMap::new();
     for c in &feed.changes {
@@ -592,8 +607,10 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
         }
     }
     let keys: HashMap<String, String> = engine.file_keys()?.into_iter().collect();
+    lap("file keys read");
     let rels = scan::walk(root, None);
     let scanned = scan::scan_all(root, &rels);
+    lap("files scanned");
     {
         let mut ins = Inserter::new(conn)?;
         for s in &scanned {
@@ -606,6 +623,9 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
             ins.insert(s, vertex, created, updated, recorded.as_deref())?;
         }
     }
+    lap("rows inserted");
+    conn.execute_batch(INDEXES)?;
+    lap("indexes built");
     conn.execute_batch(
         "UPDATE runes SET blocked = EXISTS (
            SELECT 1 FROM rune_deps d LEFT JOIN runes r ON r.id = d.dep_id
@@ -616,6 +636,11 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
         [root.to_string_lossy()],
     )?;
     set_checkpoint(conn, &feed.position)?;
+    // Statistics, so a page in `touched` order walks that index instead of
+    // sorting the store.
+    conn.execute_batch("ANALYZE")?;
+    lap("analyzed");
+    conn.execute_batch("PRAGMA cache_size = -2000")?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -635,8 +660,25 @@ const TOUCHED_SQL: &str = "touched = CASE
     THEN max(coalesce(updated, 0), mtime_ns / 1000000000)
   ELSE coalesce(updated, mtime_ns / 1000000000) END";
 
+/// The sort time of a row, as [`TOUCHED_SQL`] computes it: the file's
+/// mtime when it holds unrecorded content, else its last change.
+fn touched(
+    tracked: bool,
+    recorded: Option<&str>,
+    hash: &str,
+    updated: Option<i64>,
+    mtime_ns: i64,
+) -> i64 {
+    let mtime = mtime_ns / 1_000_000_000;
+    let unrecorded = !tracked || recorded.is_some_and(|r| r != UNKNOWN && r != hash);
+    if unrecorded {
+        updated.unwrap_or(0).max(mtime)
+    } else {
+        updated.unwrap_or(mtime)
+    }
+}
+
 struct Inserter<'c> {
-    conn: &'c Connection,
     row: rusqlite::Statement<'c>,
     fts: rusqlite::Statement<'c>,
     dep: rusqlite::Statement<'c>,
@@ -645,10 +687,9 @@ struct Inserter<'c> {
 impl<'c> Inserter<'c> {
     fn new(conn: &'c Connection) -> Result<Self> {
         Ok(Inserter {
-            conn,
             row: conn.prepare(
                 "INSERT INTO runes (path, id, short_id, project, kind, status, state, assignee, title, labels, archived, conflict, vertex, created, updated, size, mtime_ns, hash, recorded, touched)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, 0)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                  RETURNING rowid"
             )?,
             fts: conn.prepare("INSERT INTO rune_fts (rowid, title, body) VALUES (?1, ?2, ?3)")?,
@@ -685,13 +726,16 @@ impl<'c> Inserter<'c> {
                 s.stat.size,
                 s.stat.mtime_ns,
                 s.hash,
-                recorded
+                recorded,
+                touched(
+                    vertex.is_some(),
+                    recorded,
+                    &s.hash,
+                    updated,
+                    s.stat.mtime_ns
+                )
             ],
             |r| r.get(0),
-        )?;
-        self.conn.execute(
-            &format!("UPDATE runes SET {TOUCHED_SQL} WHERE rowid = ?1"),
-            [rowid],
         )?;
         // An unparsable file's title comes from its name: search sees only
         // its text.
@@ -1012,7 +1056,7 @@ fn settle(index: &Index, rows: &[RawRow]) -> Result<bool> {
 /// Stat every file of the scope (one project or the store) and re-ingest
 /// what was created, changed, moved or deleted outside Runes.
 fn fresh_scan(index: &Index, project: Option<&str>) -> Result<()> {
-    let on_disk = scan::walk(&index.root, project);
+    let on_disk = scan::walk_stat(&index.root, project);
     let mut known: HashMap<String, (i64, i64)> = HashMap::new();
     {
         let (sql, arg) = match project {
@@ -1034,12 +1078,10 @@ fn fresh_scan(index: &Index, project: Option<&str>) -> Result<()> {
         }
     }
     let mut changed: Vec<String> = Vec::new();
-    for rel in &on_disk {
-        let st = scan::stat(&index.root.join(rel));
-        match (known.remove(rel), st) {
-            (Some((size, mtime)), Some(st)) if st.size == size && st.mtime_ns == mtime => {}
-            (_, Some(_)) => changed.push(rel.clone()),
-            (_, None) => {}
+    for (rel, st) in on_disk {
+        match known.remove(&rel) {
+            Some((size, mtime)) if st.size == size && st.mtime_ns == mtime => {}
+            _ => changed.push(rel),
         }
     }
     // Rows whose file is gone (new paths of moved files come first, so
@@ -1082,6 +1124,32 @@ pub fn rebuild_cache(store: &Store) -> Result<()> {
         let conn = connect(&db_path)?;
         rebuild(&conn, &engine, &store.path)?;
     }
+    Ok(())
+}
+
+/// Benchmark support: move the index file's checkpoint `n` changes back,
+/// forgetting their history, so the next read ingests them again.
+#[doc(hidden)]
+pub fn rewind_checkpoint(db_path: &Path, store_root: &Path, n: u64) -> Result<()> {
+    let engine = Engine::open(store_root)?;
+    let conn = connect(db_path)?;
+    let changes: u64 = conn
+        .query_row("SELECT value FROM meta WHERE key = 'changes'", [], |r| {
+            r.get::<_, String>(0)
+        })?
+        .parse()
+        .unwrap_or(0);
+    let target = changes.saturating_sub(n).max(1);
+    let state = engine.state_after(target)?;
+    conn.execute("DELETE FROM history WHERE seq >= ?1", [target as i64])?;
+    conn.execute("DELETE FROM changes WHERE seq >= ?1", [target as i64])?;
+    set_checkpoint(
+        &conn,
+        &engine::LogPosition {
+            changes: target,
+            state,
+        },
+    )?;
     Ok(())
 }
 
@@ -1298,14 +1366,21 @@ pub fn list(store: &Store, filter: &CacheFilter, page: &Page) -> Result<Listing>
         where_clause(&parts.conditions)
     );
     let sort = page.sort.unwrap_or_default();
+    // The page walks `idx_runes_touched` in order: the scope terms (rarely
+    // selective) must not steer it to a scan and a sort of every row.
+    let page_from = from
+        .replace("runes.project = ?", "+runes.project = ?")
+        .replace("runes.state = ?", "+runes.state = ?")
+        .replace("runes.archived = ", "+runes.archived = ");
     let sql = format!(
-        "SELECT {ROW_COLUMNS} {from} ORDER BY {}{}",
+        "SELECT {ROW_COLUMNS} {page_from} ORDER BY {}{}",
         sort.order_sql(),
         limit_sql(page)
     );
     let rows = settled_rows(&index, &sql, &parts.params, !fresh)?;
-    let total = if page.limit.is_none() && page.offset == 0 {
-        rows.len()
+    let short_page = page.limit.is_some_and(|l| rows.len() < l);
+    let total = if (page.limit.is_none() && page.offset == 0) || (short_page && !rows.is_empty()) {
+        page.offset + rows.len()
     } else {
         count(
             &index.conn,
@@ -1373,7 +1448,7 @@ pub fn search(store: &Store, term: &str, filter: &CacheFilter, page: &Page) -> R
     }
     let parts = filter_sql(filter);
     let from = format!(
-        "FROM rune_fts JOIN runes ON runes.rowid = rune_fts.rowid {} WHERE rune_fts MATCH ? AND {}",
+        "FROM rune_fts CROSS JOIN runes ON runes.rowid = rune_fts.rowid {} WHERE rune_fts MATCH ? AND {}",
         parts.joins.join(" "),
         where_clause(&parts.conditions)
     );
