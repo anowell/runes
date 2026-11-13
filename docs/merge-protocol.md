@@ -269,7 +269,33 @@ Construction (each rule Shown necessary by the WP0.5 spike): delete every
 alive vertex of the field region and insert one vertex holding the block;
 skip parent edges already deleted.
 
-Escalated: a conflict in the opening fence, the root (kind and id) line, or
+**The root line** (`<kind> "<id>" {`, review M4). rn-52k makes `kind` a
+single value, last writer wins. When the root line is drawn inside a
+conflict (two kind changes; a kind change or a move next to a field edit
+on the following line, which Pijul draws as an order conflict), the root
+line joins the region: the resolution deletes it with the field lines and
+inserts one vertex holding the root line and the block, under the opening
+fence. The id is never merged: every alive root line must carry the same
+id, else the frontmatter escalates (a move against a kind change). The
+kind is the latest by the ladder among the changes that set one (a change
+"sets" the kind when the kinds of the root lines it inserts and deletes
+differ; a move re-inserts the same kind and sets none). Then rn-52k tier
+3: if the merged status has a substate that the merged kind does not
+accept under the built-in states (`core/src/state.rs`; a store's own
+configuration is not in the history, so every replica judges by the
+built-in list alone), the frontmatter escalates. A field resolution with
+no conflict on the root line keeps the earlier bytes exactly (the vertex
+holds the block alone, under the root line). Tests:
+`concurrent_kind_changes_last_writer_wins`,
+`kind_change_and_adjacent_status_edit_merge`,
+`kind_change_making_the_substate_invalid_escalates`,
+`root_lines_with_different_ids_escalate` (`core/tests/merge.rs`),
+`move_with_a_field_draft_merges_in_the_draft`
+(`cli/tests/merge_on_save.rs`). `title` is the body's `# ` heading, prose:
+concurrent retitles are a prose conflict, not last writer wins (Decided,
+review M4; see the decision log).
+
+Escalated: a conflict in the opening fence, a root line as above, or
 anything that does not parse as fields. A resolution never deletes a line
 the resolver does not read (a KDL bare identifier such as `priority high`,
 a property, a `//` comment, a child block other than `relations`): when
@@ -399,6 +425,29 @@ does not know.
 Two runes made concurrently with the same id are both kept; the
 `Report::duplicate_ids` lists them. They are not renumbered.
 
+## The convergence fuzzes
+
+- `core/tests/replica_fuzz.rs` (the gate): engine replicas, recorded
+  edits only, compared as rendered from the pristine. A trial is a
+  function of its seed: `RUNES_FUZZ_SEED=<trial seed> RUNES_FUZZ_TRIALS=1`
+  replays it with the same op log, outcome, change metadata and bytes
+  (`trial_replays_identically`). The change hashes are the same too
+  except in a trial where one rune was renamed on two replicas, where
+  pijul-core's randomly seeded hash maps decide (rn-c3w case 5). A
+  failure is known only under the predicates of `core/tests/fuzz_classify`
+  (bugs 1–3, cases 4, 6 and 7), each capped by
+  `replica_fuzz.baseline.kdl`.
+- `cli/tests/sync_merge.rs::seeded_sync_fuzz_full`: CLI replicas syncing
+  through a hub with the real exchange (placement and the fold), drafts
+  that edit the body and the frontmatter and stay drafts across commands
+  and pulls, merge on save (`edit -e` with a sync while the editor is
+  open), non-canonical frontmatter, tombstones, archives and moves. It
+  checks after every operation that every line a person drafted is still
+  in its file, and at the end that the files on disk are the same bytes on
+  every replica and the hub, and that the index after catch-up equals a
+  cold rebuild. Timestamps are the wall clock, so it replays operations,
+  not hashes.
+
 ## Known limits
 
 - **rn-c3w.** Three pijul-core bugs after a person records a prose
@@ -415,6 +464,27 @@ Two runes made concurrently with the same id are both kept; the
   inside it). The conflict is visible on every replica and reported
   identically (canonical replay); the bytes differ until a person resolves
   it. Pinned by `known_c3w_case4_prose_deletes_drawn_by_apply_order`.
+- **rn-c3w case 5.** Recording an edit to a file under a name conflict
+  is not deterministic: pijul-core 1.0.0-beta.26 outputs a name conflict
+  under a name drawn from a randomly seeded `HashMap`, and lists the name
+  edges of the recorded file in `HashMap` order (`record.rs`,
+  `collect_moved_edges`), so the same edit in the same state gets other
+  change bytes, and the store can render the edit under one name, under
+  one name with the old text under the other, or as a `<name>.<hash>`
+  copy. Pinned by `known_record_under_name_conflict_is_nondeterministic`.
+- **rn-c3w case 6.** After a person records a prose resolution, a Runes
+  resolution built on that file can fail `verify` (rebuilt from its
+  declared inputs in the declared order it finds nothing to resolve)
+  while the same inputs applied in the builder's log order rebuild it
+  exactly: the inputs draw the file differently by apply order. Pinned
+  by `soak_unknowns_replay_as_classified` (trial 0xc1a55165); the fuzz
+  checks it with `merge::rebuild_in_log_order`.
+- **rn-c3w case 7.** With no recorded prose resolution, replicas holding
+  the same changes can draw a file differently, one with a deletion
+  conflict around an untouched comment and the others clean; replaying
+  each replica's own log in its order on a fresh store, with no resolver,
+  reproduces each rendering, so apply order alone decides it. Pinned by
+  `soak_unknowns_replay_as_classified` (trial 0x60a3018b; not minimized).
 - **Concurrent renames.** A rune renamed concurrently to two names is
   output under either name at random. Same id, same text, different path.
   Pinned by `known_concurrent_rename_name_is_nondeterministic`.
