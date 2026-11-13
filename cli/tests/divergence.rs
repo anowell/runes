@@ -312,3 +312,60 @@ fn a_rewrite_keeps_a_nested_custom_node_as_written() {
         "{after}"
     );
 }
+
+/// rn-52k lists `title` among the single values the later change wins;
+/// protocol v1 does not do that (review M4, decision 228, left to the
+/// user). The title is the body's `# ` heading and the CLI renames the file
+/// to the new title's slug, so two replicas retitling a rune concurrently
+/// make (1) a prose conflict on the heading line, escalated with a prompt,
+/// never resolved by Runes, and (2) two alive names for one file, which
+/// each replica keeps under the name it already has on disk (listed as
+/// unplaced; rn-c3w case 5 for what a later record under it does). This
+/// pins that behaviour; it is not the rule rn-52k states.
+#[test]
+fn concurrent_title_changes_are_a_prose_conflict_not_last_writer_wins() {
+    let (_hub, ms) = network("div-title", 2);
+    let id = ms[0].json(&["new", "--project", "s:other", "Shared title", "--commit"])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ms[0].sync();
+    ms[1].sync();
+    let sid = format!("s:{id}");
+    ms[0].ok(&["edit", &sid, "-m", "t0", "--title", "Title from r0"]);
+    ms[1].ok(&["edit", &sid, "-m", "t1", "--title", "Title from r1"]);
+    ms[0].sync();
+    let out = ms[1].sync();
+    ms[0].sync();
+    let text0 = ms[0].read(&id);
+    let text1 = ms[1].read(&id);
+    // Each replica keeps one of the two names, not always the same one
+    // (seen: r0 under r1's slug and r1 under r0's): Pijul draws a name
+    // conflict under either name (merge-protocol.md, "Concurrent renames").
+    for m in &ms {
+        let rel = m.rel(&id);
+        assert!(
+            rel.ends_with("--title-from-r0.md") || rel.ends_with("--title-from-r1.md"),
+            "{rel}"
+        );
+    }
+    for t in [&text0, &text1] {
+        assert!(has_markers(t), "the heading is in conflict:\n{t}");
+        assert!(
+            t.contains("# Title from r0") && t.contains("# Title from r1"),
+            "{t}"
+        );
+    }
+    let conflicts = out["merge"]["conflicts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        conflicts.iter().any(|c| c["area"] == "prose"),
+        "a prose conflict is reported: {out}"
+    );
+    assert!(
+        !conflicts.iter().any(|c| c["area"] == "frontmatter"),
+        "the title is not a field: {out}"
+    );
+}
