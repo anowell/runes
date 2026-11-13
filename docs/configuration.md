@@ -167,7 +167,8 @@ The person is resolved in this order, first hit wins:
 4. `git config user.name` / `user.email`, read from the repo holding the
    nearest runes config (so the machine-global `~/.gitconfig` counts too)
 
-Steps 1 and 2 skip agent detection; otherwise a detected agent (unless
+Steps 1 and 2 skip agent detection, except that `<agent>@agents.localhost`
+(the identity agents used before) names the agent, not a person; otherwise a detected agent (unless
 `attribution.detect false`) acts on behalf of whichever person 3 or 4 finds.
 
 ### Keys

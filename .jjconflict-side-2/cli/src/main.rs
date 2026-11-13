@@ -1185,6 +1185,9 @@ fn detect_agent(env: EnvLookup) -> Option<String> {
         .find_map(|value| agent_slug(value.split('_').next().unwrap_or_default()))
 }
 
+/// The email domain agents committed under before rn-a2j.
+const LEGACY_AGENT_DOMAIN: &str = "@agents.localhost";
+
 /// Injected so the git-config fallback stays unit-testable.
 type IdentityLookup<'a> = &'a dyn Fn() -> Option<(String, String)>;
 
@@ -1234,21 +1237,31 @@ fn resolve_commit_author_env(
     git: IdentityLookup,
 ) -> Result<CommitAuthor> {
     let person = |(name, email): (String, String), agent| CommitAuthor { name, email, agent };
-    if let Some(author_str) = author_override {
-        return Ok(person(parse_author_string(author_str), None));
-    }
-    if let Some(env_val) = env("RUNES_USER") {
-        return Ok(person(parse_author_string(&env_val), None));
+    // An explicit `<agent>@agents.localhost` (the identity agents were given
+    // before rn-a2j) names the agent, not a person: it acts for the person
+    // found in config.
+    let mut named_agent = None;
+    if let Some(explicit) = author_override
+        .map(str::to_string)
+        .or_else(|| env("RUNES_USER"))
+    {
+        let (name, email) = parse_author_string(&explicit);
+        match email.strip_suffix(LEGACY_AGENT_DOMAIN).and_then(agent_slug) {
+            Some(slug) => named_agent = Some(slug),
+            None => return Ok(person((name, email), None)),
+        }
     }
     let configured = user_cfg.identity_email.as_deref().map(|email| {
         let name = user_cfg.identity_name.as_deref().unwrap_or(email);
         (name.to_string(), email.to_string())
     });
-    let agent = if user_cfg.attribution_detect() {
-        detect_agent(env)
-    } else {
-        None
-    };
+    let agent = named_agent.or_else(|| {
+        if user_cfg.attribution_detect() {
+            detect_agent(env)
+        } else {
+            None
+        }
+    });
     match configured.or_else(git) {
         Some(human) => Ok(person(human, agent)),
         None => Err(Error::new(match agent {
@@ -6218,6 +6231,23 @@ mod tests {
             who(&author),
             ("anowell@gmail.com", "anowell@gmail.com", Some("claude"))
         );
+    }
+
+    /// `RUNES_USER=claude@agents.localhost`, as agent shells were set up
+    /// before rn-a2j, names the agent; the person comes from config.
+    #[test]
+    fn author_legacy_agent_identity_names_the_agent() {
+        let cfg = cfg_with_email(Some("anowell@gmail.com"));
+        let env = env_of(&[("RUNES_USER", "claude@agents.localhost")]);
+        let author = resolve_commit_author_env(&cfg, None, &env, &no_git).unwrap();
+        assert_eq!(
+            who(&author),
+            ("anowell@gmail.com", "anowell@gmail.com", Some("claude"))
+        );
+        let author =
+            resolve_commit_author_env(&cfg, Some("codex@agents.localhost"), &env, &no_git).unwrap();
+        assert_eq!(author.agent.as_deref(), Some("codex"));
+        assert!(resolve_commit_author_env(&cfg_with_email(None), None, &env, &no_git).is_err());
     }
 
     /// An agent acts for a person (rn-a2j): with nobody to act for, it has
