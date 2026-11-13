@@ -49,6 +49,8 @@ pub struct Hooks<'a> {
 /// What the migration did.
 pub struct Outcome {
     pub plan_text: String,
+    /// The same plan as data (`store doctor --from-jj --json`, docs/schema.md).
+    pub plan: serde_json::Value,
     pub verify: Option<verify::Report>,
     pub swap: Option<Swap>,
     pub seconds: f64,
@@ -220,6 +222,13 @@ pub fn describe(
         ),
         None => writeln!(out, "config: unchanged (no global config)"),
     };
+    if let Some(dir) = unwritable(params.backups) {
+        let _ = writeln!(
+            out,
+            "backups: {} is not writable (the run refuses; the jj store is moved there)",
+            dir.display()
+        );
+    }
     if !refused.is_empty() {
         let _ = writeln!(
             out,
@@ -257,7 +266,21 @@ fn uncommitted_lines(history: &History, wc: &[Change], stale_before: &[String]) 
     let mut out = String::new();
     for c in wc {
         let path = crate::authorship::escape(&c.path);
-        let (kind, carry, leave) = match (&c.after, history.head_tree.contains_key(&c.path)) {
+        let (kind, carry, leave) = uncommitted_kind(history, c, stale_before);
+        let _ = writeln!(out, "  {kind} {path}: carry: {carry}; leave: {leave}");
+    }
+    out
+}
+
+/// One uncommitted path: its kind (`modified`, `added`, `deleted`) and what
+/// `--uncommitted carry` and `leave` do with it.
+fn uncommitted_kind(
+    history: &History,
+    c: &Change,
+    stale_before: &[String],
+) -> (&'static str, &'static str, &'static str) {
+    {
+        match (&c.after, history.head_tree.contains_key(&c.path)) {
             (None, _) if stale_before.contains(&c.path) => (
                 "deleted",
                 "a stale duplicate copy: dropped",
@@ -278,10 +301,95 @@ fn uncommitted_lines(history: &History, wc: &[Change], stale_before: &[String]) 
                 "an unrecorded file in the new store (a new rune is placed in a bucket)",
                 "only in the backup",
             ),
-        };
-        let _ = writeln!(out, "  {kind} {path}: carry: {carry}; leave: {leave}");
+        }
     }
-    out
+}
+
+/// [`describe`] as data: counts, paths with their kinds, what each
+/// `--uncommitted` choice does, and what makes a real run refuse.
+pub fn describe_json(
+    history: &History,
+    plan: &Plan,
+    wc: &[Change],
+    stale_before: &[String],
+    params: &Params,
+    refused: &[String],
+) -> serde_json::Value {
+    use serde_json::json;
+    let projects: std::collections::BTreeSet<&str> =
+        plan.buckets.iter().map(|(p, _, _)| p.as_str()).collect();
+    let mut stale = Vec::new();
+    let mut distinct = Vec::new();
+    for d in &plan.duplicates {
+        match &d.class {
+            DuplicateClass::StaleCopy => stale.push(json!({"id": d.id, "commit": d.commit + 1})),
+            DuplicateClass::Distinct { new_id } => {
+                distinct.push(json!({"id": d.id, "newId": new_id, "commit": d.commit + 1}))
+            }
+        }
+    }
+    let files: Vec<serde_json::Value> = wc
+        .iter()
+        .map(|c| {
+            let (kind, carry, leave) = uncommitted_kind(history, c, stale_before);
+            json!({"path": c.path, "kind": kind, "carry": carry, "leave": leave})
+        })
+        .collect();
+    let choice = match params.uncommitted {
+        Uncommitted::Refuse => "refuse",
+        Uncommitted::Carry => "carry",
+        Uncommitted::Leave => "leave",
+    };
+    let mut refusals = Vec::new();
+    if !wc.is_empty() && params.uncommitted == Uncommitted::Refuse {
+        refusals.push(json!({
+            "reason": "uncommitted",
+            "message": "the jj working copy has uncommitted files; choose --uncommitted carry or leave",
+        }));
+    }
+    if !refused.is_empty() {
+        refusals.push(json!({
+            "reason": "paths",
+            "message": "paths a rune store may not hold; rename or remove them in jj first",
+            "paths": refused,
+        }));
+    }
+    if let Some(dir) = unwritable(params.backups) {
+        refusals.push(json!({
+            "reason": "backups",
+            "message": format!("cannot write the backup under {}", dir.display()),
+        }));
+    }
+    let config = match params.config {
+        Some(config) => json!({
+            "path": config.display().to_string(),
+            "dropsBackend": defines_backend(config, params.name),
+        }),
+        None => json!({"path": null, "dropsBackend": false}),
+    };
+    json!({
+        "opHead": history.op_head,
+        "commits": history.main.len(),
+        "mergeCommits": history.merges,
+        "runes": plan.runes(),
+        "projects": projects.len(),
+        "epochYear": plan.epoch_year,
+        "buckets": plan.buckets.iter().map(|(project, bucket, n)| {
+            json!({"project": project, "bucket": bucket, "entries": n})
+        }).collect::<Vec<_>>(),
+        "moves": plan.moves,
+        "movesOntoReusedPaths": plan.reused_paths,
+        "duplicates": {"staleCopies": stale, "distinct": distinct},
+        "staleCopiesDropped": plan.stale_paths(),
+        "otherFiles": plan.other_files.len(),
+        "dsStoreDropped": plan.junk.len(),
+        "offLine": history.off_line.iter().map(|c| {
+            json!({"commit": c.commit, "change": c.change, "merged": c.merged})
+        }).collect::<Vec<_>>(),
+        "uncommitted": {"choice": choice, "files": files},
+        "config": config,
+        "refusals": refusals,
+    })
 }
 
 /// Migrate one store (or, with `dry_run`, report what would happen).
@@ -354,6 +462,7 @@ pub fn migrate(params: &Params, hooks: &mut Hooks) -> Result<Outcome> {
     };
     let refused = plan.refused_paths(wc_step.as_ref());
     let plan_text = describe(&history, &plan, &wc, &stale_before, params, &refused);
+    let plan_json = describe_json(&history, &plan, &wc, &stale_before, params, &refused);
     if !refused.is_empty() && !params.dry_run {
         let shown: Vec<String> = refused
             .iter()
@@ -370,6 +479,7 @@ pub fn migrate(params: &Params, hooks: &mut Hooks) -> Result<Outcome> {
     if params.dry_run {
         return Ok(Outcome {
             plan_text,
+            plan: plan_json,
             verify: None,
             swap: None,
             seconds: started.elapsed().as_secs_f64(),
@@ -387,7 +497,7 @@ pub fn migrate(params: &Params, hooks: &mut Hooks) -> Result<Outcome> {
         &plan,
         wc_step.as_ref(),
         &disk,
-        plan_text,
+        (plan_text, plan_json),
         started,
     );
     if outcome.is_err() && made_backups {
@@ -407,7 +517,7 @@ fn build_and_swap(
     plan: &Plan,
     wc_step: Option<&plan::Step>,
     disk: &WithDisk,
-    plan_text: String,
+    (plan_text, plan_json): (String, serde_json::Value),
     started: Instant,
 ) -> Result<Outcome> {
     let store = params.store;
@@ -459,10 +569,31 @@ fn build_and_swap(
     cutover::run(&swap, hooks.rewrite_config)?;
     Ok(Outcome {
         plan_text,
+        plan: plan_json,
         verify: Some(report),
         swap: Some(swap),
         seconds: started.elapsed().as_secs_f64(),
     })
+}
+
+/// The directory, `dir` or its nearest existing ancestor, whose permissions
+/// would stop the backup being written there; read without writing (for a
+/// dry run).
+fn unwritable(dir: &Path) -> Option<PathBuf> {
+    let existing = dir.ancestors().find(|p| p.exists())?;
+    let meta = fs::metadata(existing).ok()?;
+    meta.permissions()
+        .readonly()
+        .then(|| existing.to_path_buf())
+        .or_else(|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                (meta.permissions().mode() & 0o200 == 0).then(|| existing.to_path_buf())
+            }
+            #[cfg(not(unix))]
+            None
+        })
 }
 
 /// Create `dir` if needed and check a file can be written in it.
@@ -566,7 +697,39 @@ fn write_backup_notes(
     fs::write(backup.join(cutover::CHANGE_MAP), map)?;
     let mut text = String::from("runes store doctor --from-jj\n\n");
     text.push_str(plan_text);
-    let _ = writeln!(text, "\nverified: {report:?}");
+    let _ = writeln!(text, "\nverified:");
+    let _ = writeln!(
+        text,
+        "  runes: {} ({} rune documents on disk parse)",
+        report.runes, report.disk_runes
+    );
+    let _ = writeln!(text, "  other files: {}", report.other_files);
+    let _ = writeln!(
+        text,
+        "  changes: {} (+{} directory changes)",
+        report.changes, report.fixed_changes
+    );
+    let _ = writeln!(
+        text,
+        "  stale copies dropped at the last commit: {}",
+        report.dropped_copies
+    );
+    let _ = writeln!(
+        text,
+        "  runes whose history was compared: {}",
+        report.history_checked
+    );
+    let _ = writeln!(
+        text,
+        "  of those, runes with fewer changes than jj commits: {} (a rune that had duplicate copies: commits that touched only a dropped copy carry nothing over)",
+        report.history_shorter
+    );
+    let _ = writeln!(
+        text,
+        "  texts compared at {} sampled commits: {}",
+        report.samples, report.sampled_texts
+    );
+    let _ = writeln!(text, "  clone equal: yes");
     fs::write(backup.join("MIGRATION-REPORT.txt"), text)?;
     Ok(())
 }

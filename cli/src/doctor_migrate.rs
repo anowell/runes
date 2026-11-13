@@ -184,14 +184,14 @@ pub fn run(
             output::object(serde_json::json!({
                 "store": name,
                 "action": "dry-run",
-                "plan": outcome.plan_text,
+                "plan": outcome.plan,
             }));
         }
         return Ok(());
     }
     if let Some(report) = &outcome.verify {
         tell(&format!(
-            "Verified: {} runes, {} other files, {} changes (+{} directory changes), {} copies dropped, history of {} runes, {} texts at {} sampled commits, clone equal.",
+            "Verified: {} runes, {} other files, {} changes (+{} directory changes), {} stale copies dropped at the last commit, history of {} runes, {} texts at {} sampled commits, clone equal.",
             report.runes,
             report.other_files,
             report.changes,
@@ -210,7 +210,7 @@ pub fn run(
         output::object(serde_json::json!({
             "store": name,
             "action": "migrated",
-            "plan": outcome.plan_text,
+            "plan": outcome.plan,
             "seconds": outcome.seconds,
             "verified": outcome.verify.as_ref().map(|r| serde_json::json!({
                 "runes": r.runes,

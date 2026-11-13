@@ -181,15 +181,91 @@ fn cli_migrate_json() {
     let (ok, v) = json(&["store", "doctor", "proj", "--from-jj", "--dry-run"]);
     assert!(ok, "{v}");
     assert_eq!(v["action"], "dry-run");
-    assert!(
-        v["plan"].as_str().unwrap().contains("commits to replay: 3"),
-        "{v}"
+    // The plan is data (e2e-migration M2), as docs/schema.md lists it.
+    let plan = &v["plan"];
+    assert_eq!(plan["commits"], 3, "{v}");
+    assert_eq!(plan["runes"], 2, "{v}");
+    let keys: std::collections::BTreeSet<&str> = plan
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let documented = [
+        "opHead",
+        "commits",
+        "mergeCommits",
+        "runes",
+        "projects",
+        "epochYear",
+        "buckets",
+        "moves",
+        "movesOntoReusedPaths",
+        "duplicates",
+        "staleCopiesDropped",
+        "otherFiles",
+        "dsStoreDropped",
+        "offLine",
+        "uncommitted",
+        "config",
+        "refusals",
+    ];
+    assert_eq!(keys, documented.into_iter().collect(), "{plan}");
+    assert_eq!(plan["uncommitted"]["choice"], "refuse", "{plan}");
+    assert_eq!(plan["refusals"], serde_json::json!([]), "{plan}");
+    fs::write(s.store.join("rn/abc--a.md"), "draft").unwrap();
+    let (ok, v) = json(&["store", "doctor", "proj", "--from-jj", "--dry-run"]);
+    assert!(ok, "{v}");
+    let plan = &v["plan"];
+    assert_eq!(
+        plan["uncommitted"]["files"][0]["path"], "rn/abc--a.md",
+        "{plan}"
     );
-    let (ok, v) = json(&["store", "doctor", "proj", "--from-jj"]);
+    assert_eq!(
+        plan["uncommitted"]["files"][0]["kind"], "modified",
+        "{plan}"
+    );
+    assert!(
+        plan["uncommitted"]["files"][0]["carry"].is_string(),
+        "{plan}"
+    );
+    assert_eq!(plan["refusals"][0]["reason"], "uncommitted", "{plan}");
+    let (ok, v) = json(&[
+        "store",
+        "doctor",
+        "proj",
+        "--from-jj",
+        "--dry-run",
+        "--uncommitted",
+        "leave",
+    ]);
+    assert!(ok, "{v}");
+    assert_eq!(v["plan"]["uncommitted"]["choice"], "leave", "{v}");
+    assert_eq!(v["plan"]["refusals"], serde_json::json!([]), "{v}");
+    let (ok, v) = json(&[
+        "store",
+        "doctor",
+        "proj",
+        "--from-jj",
+        "--uncommitted",
+        "leave",
+    ]);
     assert!(ok, "{v}");
     assert_eq!(v["action"], "migrated");
     assert_eq!(v["verified"]["runes"], 2, "{v}");
     assert!(PathBuf::from(v["backup"].as_str().unwrap()).is_dir(), "{v}");
+    // e2e-migration L2: the report reads as text, not a Rust dump.
+    let report = fs::read_to_string(
+        PathBuf::from(v["backup"].as_str().unwrap())
+            .parent()
+            .unwrap()
+            .join("MIGRATION-REPORT.txt"),
+    )
+    .unwrap();
+    assert!(
+        !report.contains("Report {") && report.contains("stale copies dropped at the last commit"),
+        "{report}"
+    );
     assert_migrated(&s);
     // After a finished conversion, --rollback undoes it (e2e-migration M7).
     let (ok, v) = json(&["store", "doctor", "proj", "--rollback"]);
