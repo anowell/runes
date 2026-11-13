@@ -3516,16 +3516,16 @@ fn store_doctor_migrates_archived_runes() {
     ))
     .to_string();
 
-    let path = find_rune_file(store, &legacy);
-    let file_name = path.file_name().expect("file name").to_os_string();
-    set_status_on_disk(store, &legacy, "done");
+    let archived_path = find_rune_file(store, &legacy);
     runes_ok(&home, &["archive", &format!("test:{legacy}")]);
+    // Archiving rewrites the frontmatter, so the legacy status goes on after.
+    set_status_on_disk(store, &legacy, "done");
 
-    let archived_path = store.join("proj").join("_archive").join(&file_name);
+    // Archiving is a frontmatter flag: the rune keeps its path (rn-ypb).
+    let archived = fs::read_to_string(&archived_path).expect("read archived rune");
     assert!(
-        archived_path.exists(),
-        "rune not archived: {}",
-        archived_path.display()
+        archived.contains("archived #true"),
+        "rune not archived: {archived}"
     );
 
     let doctored = runes_ok(&home, &["store", "doctor", "test"]);
@@ -3666,21 +3666,12 @@ fn remove_cache(home: &Path, store_name: &str) {
     }
 }
 
+/// A rune's file, through the same resolver the CLI uses (never a path
+/// built here, so the layout can change under the tests).
 fn find_rune_file(store_path: &Path, rune_id: &str) -> PathBuf {
-    let short = rune_id.split('-').next_back().unwrap_or(rune_id);
-    let project = rune_id.split('-').next().unwrap_or("proj");
-    let project_dir = store_path.join(project);
-    for entry in fs::read_dir(&project_dir).expect("read project dir") {
-        let entry = entry.expect("dir entry");
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with(&format!("{short}--")) && name.ends_with(".md") {
-            return entry.path();
-        }
-    }
-    panic!(
-        "rune file not found for {rune_id} in {}",
-        project_dir.display()
-    );
+    let rel = runes_core::layout::resolve_one(store_path, rune_id)
+        .unwrap_or_else(|e| panic!("rune file not found for {rune_id}: {e}"));
+    store_path.join(rel)
 }
 
 /// The store keeps one canonical name per email in `.mailmap`, recorded from

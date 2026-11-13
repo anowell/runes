@@ -2,6 +2,7 @@ pub mod cache;
 pub mod config;
 pub mod engine;
 pub mod identity;
+pub mod layout;
 pub mod model;
 pub mod paths;
 pub mod schema;

@@ -1276,6 +1276,7 @@ dependencies = [
 name = "runes-bench"
 version = "0.0.0"
 dependencies = [
+ "jiff",
  "kdl",
  "runes-core",
  "serde_json",
@@ -1285,6 +1286,7 @@ dependencies = [
 name = "runes-core"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "jiff",
  "libc",
  "pijul-core",

@@ -1,21 +1,26 @@
 //! Benchmark stores, generated through runes-core's own API.
 //!
-//! Placement (`model::rune_relpath`), rendering (`model::render_doc`) and
-//! recording (`Engine::record`) all come from runes-core, so a
-//! fixture follows whatever layout and authorship rules the code has: when
-//! rn-6at moves runes into buckets, fixtures move with it.
+//! Placement (`layout`: buckets of `BUCKET_CAPACITY` runes, one bucket per
+//! day, each created by its fixed-content change), rendering
+//! (`model::render_doc`) and recording (`Engine::record`) all come from
+//! runes-core, so a fixture follows whatever layout and authorship rules the
+//! code has.
 //!
 //! Fixtures are cached under `<target>/bench-fixtures/<tier>-<key>/`, where the
-//! key hashes the spec and `runes_core::engine::ENGINE_VERSION`.
+//! key hashes the spec, `runes_core::engine::ENGINE_VERSION` and
+//! `runes_core::layout::LAYOUT_VERSION`.
 
-use runes_core::engine::{Author, ChangeMeta, Engine, ENGINE_VERSION};
-use runes_core::model::{new_rune_doc, parse_doc, render_doc, rune_relpath};
+use runes_core::engine::{Author, ChangeMeta, Engine, StoreId, ENGINE_VERSION};
+use runes_core::layout::{self, Bucket, BUCKET_CAPACITY, LAYOUT_VERSION};
+use runes_core::model::{new_rune_doc, parse_doc, render_doc};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub const STORE_NAME: &str = "t";
 pub const PROJECT: &str = "rn";
+/// The fixture store's epoch year; its first bucket is 1 January of it.
+pub const EPOCH_YEAR: i16 = 2026;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
@@ -88,7 +93,7 @@ impl Spec {
 
     /// Stable across builds of this crate: FNV-1a over the spec and engine.
     pub fn key(&self) -> String {
-        let text = format!("{self:?}|{ENGINE_VERSION}");
+        let text = format!("{self:?}|{ENGINE_VERSION}|layout {LAYOUT_VERSION}");
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for byte in text.bytes() {
             hash ^= byte as u64;
@@ -140,8 +145,18 @@ pub fn token(i: usize) -> String {
     format!("tok{i}x")
 }
 
+/// The bucket rune `i` (1-based) sits in: runes fill a bucket, then the next
+/// day's bucket starts, as `layout::next_bucket` places them.
+pub fn bucket(i: usize) -> Bucket {
+    let first = jiff::civil::date(EPOCH_YEAR, 1, 1);
+    let day = ((i - 1) / BUCKET_CAPACITY) as i64;
+    Bucket::new(first + jiff::Span::new().days(day), 0)
+}
+
 pub fn relpath(i: usize) -> PathBuf {
-    rune_relpath(PROJECT, &short_id(i), &title(i))
+    Path::new(PROJECT)
+        .join(bucket(i).name(EPOCH_YEAR))
+        .join(layout::rune_file_name(&short_id(i), &title(i)))
 }
 
 fn body(i: usize) -> String {
@@ -199,7 +214,10 @@ pub fn ensure(tier: Tier, spec: &Spec, root: &Path) -> Result<Built, String> {
 
 /// Generate a store at `path` (which must not exist).
 pub fn build(spec: &Spec, path: &Path) -> Result<(), String> {
-    let engine = Engine::init(path).map_err(|e| e.to_string())?;
+    let mut id = [0u8; 32];
+    id[..8].copy_from_slice(&spec.seed.to_le_bytes());
+    let engine =
+        Engine::init_with_id(path, &StoreId::new(id, EPOCH_YEAR)).map_err(|e| e.to_string())?;
     let lock = engine.lock_write().map_err(|e| e.to_string())?;
     let author = Author::new("Bench", "bench@runes.dev");
     let commit = |paths: &[PathBuf], message: &str| {
@@ -217,8 +235,9 @@ pub fn build(spec: &Spec, path: &Path) -> Result<(), String> {
         doc.labels = vec![format!("area-{}", i % 20)];
         let rel = relpath(i);
         let full = path.join(&rel);
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if i == 1 || bucket(i) != bucket(i - 1) {
+            // Its own fixed-content change, before any rune inside it.
+            layout::prepare(&engine, &lock, &rel).map_err(|e| e.to_string())?;
         }
         fs::write(&full, render_doc(&doc)).map_err(|e| e.to_string())?;
         chunk.push(rel);
@@ -279,6 +298,20 @@ mod tests {
         b.edits = 1;
         assert_ne!(a.key(), b.key());
         assert_eq!(a.key(), Spec::new(10, 0).key());
+    }
+
+    #[test]
+    fn runes_fill_buckets_of_capacity_one_day_apart() {
+        assert_eq!(relpath(1), Path::new("rn/011/r1--rune-1.md"));
+        assert_eq!(bucket(BUCKET_CAPACITY), bucket(1));
+        assert_eq!(
+            relpath(BUCKET_CAPACITY + 1),
+            Path::new("rn/012/r1001--rune-1001.md")
+        );
+        assert_eq!(bucket(100_000).name(EPOCH_YEAR), "04a");
+        // Placement agrees: a full bucket's successor is the next one.
+        let full = Some((bucket(1), BUCKET_CAPACITY));
+        assert_eq!(layout::next_bucket(full, bucket(1001).date), bucket(1001));
     }
 
     #[test]

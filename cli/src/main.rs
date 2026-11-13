@@ -6,10 +6,11 @@ use runes_core::cache;
 use runes_core::config::{discover_stores, ensure_dir, get_store, Store};
 use runes_core::engine::{self, ChangeHash, ChangeInfo, ChangeMeta, Engine};
 use runes_core::identity::{Identity, Mailmap, UserDisplay, MAILMAP_FILE};
+use runes_core::layout;
 use runes_core::model::{
-    discover_project_docs, ensure_title, has_frontmatter, new_milestone_doc, new_rune_doc,
-    next_short_id, parse_doc, parse_doc_text, parse_full_id, render_doc, replace_title,
-    resolve_issue_path, rune_file_name, rune_relpath, slugify, RuneDoc,
+    discover_project_docs, ensure_title, has_frontmatter, id_len, new_milestone_doc, new_rune_doc,
+    next_short_id, parse_doc, parse_doc_text, parse_full_id, render_doc, replace_title, slugify,
+    RuneDoc,
 };
 use runes_core::paths::{runes_home, user_home};
 use runes_core::schema::{find_kind_template_path, load_kind_template, load_schema};
@@ -708,7 +709,9 @@ fn move_in_store(store: &Store, from: &Path, to: &Path) -> Result<()> {
     };
     let engine = engine_for(store)?;
     let lock = engine.lock_write()?;
-    engine.move_path(&lock, &rel(from)?, &rel(to)?)
+    let to = rel(to)?;
+    layout::prepare(&engine, &lock, &to)?;
+    engine.move_path(&lock, &rel(from)?, &to)
 }
 const DEFAULT_STORE_NAME: &str = "proj";
 
@@ -956,52 +959,43 @@ fn resolve_rune_id(
         }
         match found {
             Some(path) => path,
-            None => find_short_id(&store.path, id_part)?,
+            None => find_short_id(&store, id_part)?,
         }
     };
     Ok((store, path))
 }
 
-/// A full id's file: where the cache last saw it when that file still holds
-/// the id, else a walk of the project.
+/// A full id's file, found without parsing a document (rn-6at): where the
+/// cache last saw it, if a file of that id's name is still there, else from
+/// the project's directory listings.
 fn resolve_full_id(store: &Store, full_id: &str) -> Result<PathBuf> {
     if let Ok(Some(rel)) = cache::lookup_path(store, full_id) {
-        let path = store.path.join(rel);
-        if parse_doc(&path).is_ok_and(|doc| doc.id == full_id) {
-            return Ok(path);
+        if layout::path_matches(&rel, full_id) && store.path.join(&rel).is_file() {
+            return Ok(store.path.join(rel));
         }
     }
-    resolve_issue_path(&store.path, full_id)
+    Ok(store.path.join(layout::resolve_one(&store.path, full_id)?))
 }
 
-fn find_short_id(store_path: &Path, short: &str) -> Result<PathBuf> {
-    let mut matches = Vec::new();
-    for entry in fs::read_dir(store_path)? {
-        let entry = entry?;
-        let project_root = entry.path();
-        if !project_root.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
-        let docs = discover_project_docs(&project_root)?;
-        for path in docs {
-            let doc = match parse_doc(&path) {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-            if let Some((_, candidate)) = doc.id.split_once('-') {
-                if candidate == short {
-                    matches.push(path.clone());
-                }
+/// A bare short id's file, in any project: from the cache, else from every
+/// project's listings.
+fn find_short_id(store: &Store, short: &str) -> Result<PathBuf> {
+    let mut matches: Vec<PathBuf> = Vec::new();
+    if let Ok(Some(rows)) = cache::lookup_short(store, short) {
+        for (id, rel) in rows {
+            if layout::path_matches(&rel, &id) && store.path.join(&rel).is_file() {
+                matches.push(rel);
             }
+        }
+    }
+    if matches.is_empty() {
+        for project in all_projects(store)? {
+            matches.extend(layout::resolve(&store.path, &format!("{project}-{short}"))?);
         }
     }
     match matches.len() {
         0 => Err(Error::new(format!("No file found for id '{short}'"))),
-        1 => Ok(matches.remove(0)),
+        1 => Ok(store.path.join(matches.remove(0))),
         _ => Err(Error::new(format!(
             "Multiple files matched id '{short}'. Narrow your query next time."
         ))),
@@ -1048,18 +1042,47 @@ fn parse_relations(relations: &[String]) -> Result<Vec<(String, String)>> {
     Ok(parsed)
 }
 
-fn id_exists(project_root: &Path, id: &str) -> Result<bool> {
-    if !project_root.exists() {
-        return Ok(false);
-    }
-    for path in discover_project_docs(project_root)? {
-        if let Ok(doc) = parse_doc(&path) {
-            if doc.id == id {
+/// Whether any file holds `id`, by directory listings (exact, for ids the
+/// caller chose).
+fn id_exists(store: &Store, id: &str) -> Result<bool> {
+    Ok(!layout::resolve(&store.path, id)?.is_empty())
+}
+
+/// A fresh short id for a new rune of `project` that will live in `dir`
+/// (absolute). With a current cache, taken ids are the cache's (the index)
+/// plus `dir`'s listing, which catches runes placed there since; without
+/// one, every bucket's listing. Runes created on another replica and not
+/// seen yet are the risk the id length bounds (rn-6at).
+fn new_short_id(store: &Store, project: &str, dir: &Path) -> Result<String> {
+    let in_dir: std::collections::HashSet<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            name.split_once("--").map(|(short, _)| short.to_string())
+        })
+        .collect();
+    if let Some(count) = cache::project_count(store, project)? {
+        return next_short_id(id_len(count), &mut |short| {
+            if in_dir.contains(short) {
                 return Ok(true);
             }
-        }
+            Ok(cache::lookup_path(store, &format!("{project}-{short}"))?.is_some())
+        });
     }
-    Ok(false)
+    let all = layout::project_ids(&store.path, project)?;
+    next_short_id(id_len(all.len()), &mut |short| {
+        Ok(in_dir.contains(short) || all.contains(short))
+    })
+}
+
+/// The directory a new rune of `project` goes in (absolute): its latest
+/// bucket, or a new one (rn-ypb).
+fn placement_dir(store: &Store, project: &str) -> Result<PathBuf> {
+    let epoch_year = engine_for(store)?.store_id()?.epoch_year;
+    let rel = layout::place(&store.path, project, epoch_year, layout::today_utc())?;
+    Ok(store.path.join(rel))
 }
 
 /// An author string (`Name <email>` or a bare email) as the (name, email) a
@@ -1310,6 +1333,11 @@ fn commit_scope(
             None => groups.push((vec![mailmap_path], ChangeMeta::new(message, author))),
         }
     }
+    // Project and bucket directories come from fixed-content changes, made
+    // before any rune inside them is recorded (rn-ypb).
+    for path in &paths {
+        layout::prepare(&engine, &lock, path)?;
+    }
     let recorded = engine.record_each(&lock, &groups)?;
     drop(lock);
     let when = (recorded.iter().any(Option::is_some)).then(now_epoch_secs);
@@ -1522,9 +1550,9 @@ fn build_commit_message(verb: &str, id: &str, snippets: &[String]) -> String {
 fn reconcile_filename(store: &Store, path: &Path, full_id: &str) -> Result<PathBuf> {
     let doc = parse_doc(path)?;
     let parsed = parse_full_id(full_id)?;
-    let expected_name = rune_file_name(&parsed.short, &doc.title);
+    let expected_name = layout::rune_file_name(&parsed.short, &doc.title);
     let current_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if current_name == "_milestone.md" || current_name == expected_name {
+    if current_name == layout::MILESTONE_FILE || current_name == expected_name {
         return Ok(path.to_path_buf());
     }
     let new_path = path
@@ -1892,27 +1920,14 @@ fn create_rune(
     assignee: Option<&str>,
     short_override: Option<&str>,
 ) -> Result<(String, PathBuf)> {
-    let project_root = store.path.join(project);
-    ensure_dir(&project_root)?;
-    let short = if let Some(override_id) = short_override {
-        if override_id.contains('-') || override_id.contains('/') {
-            return Err(Error::new("Custom short ids may not contain '-' or '/'"));
-        }
-        override_id.to_string()
-    } else {
-        next_short_id(project, &project_root, 3)?
+    let dir = match parent {
+        Some(parent_id) => find_container_dir(store, parent_id)?,
+        None => placement_dir(store, project)?,
     };
+    ensure_dir(&dir)?;
+    let short = custom_or_new_short_id(store, project, &dir, short_override)?;
     let full_id = format!("{project}-{short}");
-    if id_exists(&project_root, &full_id)? {
-        return Err(Error::new(format!("ID '{full_id}' already exists")));
-    }
-    let path = if let Some(parent_id) = parent {
-        let parent_dir = find_container_dir(&project_root, parent_id)?;
-        ensure_dir(&parent_dir)?;
-        parent_dir.join(rune_file_name(&short, title))
-    } else {
-        store.path.join(rune_relpath(project, &short, title))
-    };
+    let path = dir.join(layout::rune_file_name(&short, title));
     let mut doc = new_rune_doc(&full_id, kind, title, body_template, milestone);
     doc.status = status.to_string();
     doc.labels = labels.to_vec();
@@ -1933,19 +1948,14 @@ fn create_milestone(
     labels: &[String],
     short_override: Option<&str>,
 ) -> Result<(String, PathBuf)> {
-    let project_root = store.path.join(project);
-    ensure_dir(&project_root)?;
-    let short = if let Some(override_id) = short_override {
-        override_id.to_string()
-    } else {
-        let generated = next_short_id(project, &project_root, 2)?;
-        format!("m{generated}")
-    };
+    let dir = placement_dir(store, project)?;
+    ensure_dir(&dir)?;
+    // Milestones share the rune allocator (rn-6at).
+    let short = custom_or_new_short_id(store, project, &dir, short_override)?;
     let full_id = format!("{project}-{short}");
-    let slug = slugify(title);
-    let container_dir = project_root.join(format!("{short}--{slug}"));
+    let container_dir = dir.join(layout::container_name(&short, title));
     ensure_dir(&container_dir)?;
-    let path = container_dir.join("_milestone.md");
+    let path = container_dir.join(layout::MILESTONE_FILE);
     let body_template = load_kind_template(&store.path, Some(project), "milestone");
     let mut doc = new_milestone_doc(&full_id, title, &body_template);
     doc.status = status.to_string();
@@ -1954,6 +1964,28 @@ fn create_milestone(
     }
     fs::write(&path, render_doc(&doc))?;
     Ok((full_id, path))
+}
+
+/// The caller's short id, checked for form and uniqueness, else a new one.
+fn custom_or_new_short_id(
+    store: &Store,
+    project: &str,
+    dir: &Path,
+    short_override: Option<&str>,
+) -> Result<String> {
+    let Some(short) = short_override else {
+        return new_short_id(store, project, dir);
+    };
+    if short.is_empty() || short.contains('-') || short.contains('/') {
+        return Err(Error::new(
+            "Custom short ids may not be empty or contain '-' or '/'",
+        ));
+    }
+    let full_id = format!("{project}-{short}");
+    if id_exists(store, &full_id)? {
+        return Err(Error::new(format!("ID '{full_id}' already exists")));
+    }
+    Ok(short.to_string())
 }
 
 /// A bare `new` splits by audience: an agent gets a draft to write in place and
@@ -2694,61 +2726,28 @@ fn list_project_milestones(
     project: &str,
     archived_mode: ArchivedMode,
 ) -> Result<Vec<MilestoneRow>> {
-    let mut rows = Vec::new();
-    if archived_mode != ArchivedMode::Only {
-        rows.append(&mut list_milestones_in_scope(store, project, false)?);
-    }
-    if archived_mode != ArchivedMode::Exclude {
-        rows.append(&mut list_milestones_in_scope(store, project, true)?);
-    }
-    Ok(rows)
-}
-
-fn list_milestones_in_scope(
-    store: &Store,
-    project: &str,
-    archived: bool,
-) -> Result<Vec<MilestoneRow>> {
-    let project_root = store.path.join(project);
-    let container_root = if archived {
-        project_root.join("_archive")
-    } else {
-        project_root.clone()
+    let filter = CacheFilter {
+        project: Some(project.to_string()),
+        kind: Some("milestone".to_string()),
+        archived: Some(archived_mode),
+        ..CacheFilter::default()
     };
-    if !container_root.exists() {
-        return Ok(Vec::new());
-    }
     let mut rows = Vec::new();
-    for entry in fs::read_dir(&container_root)? {
-        let entry = entry?;
-        if !entry.path().is_dir() {
+    for row in cache::query_cache(store, &filter)? {
+        let milestone_file = store.path.join(&row.path);
+        let Some(container) = milestone_file.parent().filter(|_| milestone_file.is_file()) else {
             continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !archived && name == "_archive" {
-            continue;
-        }
-        let milestone_file = entry.path().join("_milestone.md");
-        if !milestone_file.exists() {
-            continue;
-        }
-        let doc = parse_doc(&milestone_file)?;
-        if doc.kind != "milestone" {
-            continue;
-        }
-        let (total, closed, wip, todo) = count_milestone_children(&entry.path())?;
-        let rel_path = milestone_file
-            .strip_prefix(&store.path)
-            .unwrap_or(&milestone_file);
+        };
+        let (total, closed, wip, todo) = count_milestone_children(container)?;
         rows.push(MilestoneRow {
-            id: doc.id,
-            title: doc.title,
+            id: row.id,
+            title: row.title,
             project: project.to_string(),
-            path: rel_path.display().to_string(),
-            status: doc.status,
-            assignee: doc.assignee,
-            labels: doc.labels,
-            archived,
+            path: row.path,
+            status: row.status,
+            assignee: (!row.assignee.is_empty()).then_some(row.assignee),
+            labels: row.labels,
+            archived: row.archived,
             total,
             closed,
             wip,
@@ -4021,29 +4020,14 @@ fn run_commit(args: CommitArgs) -> Result<()> {
     println!("Committed changes in {}", store.name);
     Ok(())
 }
-fn find_container_dir(project_root: &Path, full_id: &str) -> Result<PathBuf> {
-    let parsed = parse_full_id(full_id)?;
-    let docs = discover_project_docs(project_root)?;
-    let needle = format!("{}--", parsed.short);
-    for path in docs {
-        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-            if name == "_milestone.md" {
-                let doc = parse_doc(&path)?;
-                if doc.id == full_id {
-                    return path
-                        .parent()
-                        .map(|p| p.to_path_buf())
-                        .ok_or_else(|| Error::new("Invalid container path"));
-                }
-            } else if name.starts_with(&needle) {
-                return path
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .ok_or_else(|| Error::new("Invalid file path"));
-            }
-        }
-    }
-    Err(Error::new(format!("Container '{full_id}' not found")))
+/// The directory a child of `full_id` goes in: a milestone's container, or
+/// the directory a plain rune sits in.
+fn find_container_dir(store: &Store, full_id: &str) -> Result<PathBuf> {
+    let path = resolve_full_id(store, full_id)
+        .map_err(|_| Error::new(format!("Container '{full_id}' not found")))?;
+    path.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| Error::new("Invalid container path"))
 }
 fn move_rune(
     from_store: &Store,
@@ -4059,13 +4043,26 @@ fn move_rune(
         .and_then(|s| s.to_str())
         .ok_or_else(|| Error::new("Invalid source filename"))?
         .to_string();
-    let to_project_root = to_store.path.join(to_project);
-    ensure_dir(&to_project_root)?;
+    // A rune never changes bucket inside its project; into another project
+    // it goes to that project's latest bucket (rn-ypb).
+    let same_project = from_store.name == to_store.name && parsed.project == to_project;
     let target_parent = if let Some(container_id) = to_parent {
-        find_container_dir(&to_project_root, container_id)?
+        find_container_dir(to_store, container_id)?
+    } else if same_project {
+        let dir = source_path
+            .parent()
+            .ok_or_else(|| Error::new("Invalid source path"))?;
+        let in_container = dir
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().contains("--"));
+        match dir.parent() {
+            Some(bucket) if in_container => bucket.to_path_buf(),
+            _ => dir.to_path_buf(),
+        }
     } else {
-        to_project_root
+        placement_dir(to_store, to_project)?
     };
+    ensure_dir(&target_parent)?;
     let target_path = target_parent.join(&file_name);
     let mut target_doc = source_doc.clone();
     if parsed.project != to_project {
@@ -4146,7 +4143,7 @@ fn run_archive(args: ArchiveArgs) -> Result<()> {
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
     let (store, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)?;
-    let (doc, target) = archive_rune(&store, &path)?;
+    let (doc, paths) = archive_rune(&path)?;
     let default_msg = format!("Archive {}", doc.id);
     maybe_commit(
         &store,
@@ -4154,43 +4151,36 @@ fn run_archive(args: ArchiveArgs) -> Result<()> {
         message.as_deref(),
         &default_msg,
         &user_cfg,
-        &[target],
+        &paths,
     )?;
     Ok(())
 }
 
-/// Move a rune (or a milestone's container) under `_archive/`, natively.
-/// Returns the doc and where it now lives.
-fn archive_rune(store: &Store, source_path: &Path) -> Result<(RuneDoc, PathBuf)> {
+/// Archive a rune by its frontmatter flag, in place (a rune never changes
+/// directory, rn-ypb). A milestone takes its children with it. Returns the
+/// doc and the files written.
+fn archive_rune(source_path: &Path) -> Result<(RuneDoc, Vec<PathBuf>)> {
     let doc = parse_doc(source_path)?;
-    let parsed = parse_full_id(&doc.id)?;
-    let project_root = store.path.join(&parsed.project);
-    let archive_dir = project_root.join("_archive");
-    ensure_dir(&archive_dir)?;
-    let target_path = if source_path.file_name().and_then(|s| s.to_str()) == Some("_milestone.md") {
+    let mut paths = vec![source_path.to_path_buf()];
+    if source_path.file_name().and_then(|s| s.to_str()) == Some(layout::MILESTONE_FILE) {
         let container = source_path
             .parent()
             .ok_or_else(|| Error::new("Invalid milestone container path"))?;
-        let container_name = container
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| Error::new("Invalid milestone container name"))?;
-        archive_dir.join(container_name)
-    } else {
-        let fname = source_path
-            .file_name()
-            .ok_or_else(|| Error::new("Invalid source file"))?;
-        archive_dir.join(fname)
-    };
-    if source_path.file_name().and_then(|s| s.to_str()) == Some("_milestone.md") {
-        let source_container = source_path
-            .parent()
-            .ok_or_else(|| Error::new("Invalid container path"))?;
-        move_in_store(store, source_container, &target_path)?;
-    } else {
-        move_in_store(store, source_path, &target_path)?;
+        for entry in fs::read_dir(container)? {
+            let path = entry?.path();
+            if path != source_path && path.extension().is_some_and(|e| e == "md") {
+                paths.push(path);
+            }
+        }
     }
-    Ok((doc, target_path))
+    for path in &paths {
+        let mut each = parse_doc(path)?;
+        if !each.archived {
+            each.archived = true;
+            fs::write(path, render_doc(&each))?;
+        }
+    }
+    Ok((doc, paths))
 }
 fn run_delete(args: DeleteArgs) -> Result<()> {
     let DeleteArgs {
@@ -4306,21 +4296,7 @@ fn format_log_timestamp(epoch_secs: i64) -> String {
 }
 
 fn rune_id_from_path(file_path: &str) -> Option<String> {
-    let name = file_path.rsplit('/').next().unwrap_or(file_path);
-    let stem = name.strip_suffix(".md")?;
-    if stem == "_milestone" {
-        // For milestones, the rune ID is derived from the parent dir
-        return None;
-    }
-    let short = stem.split("--").next()?;
-    // We need the project prefix from the path
-    let parts: Vec<&str> = file_path.split('/').collect();
-    if parts.len() >= 2 {
-        let project = parts[0];
-        Some(format!("{project}-{short}"))
-    } else {
-        None
-    }
+    layout::path_id(Path::new(file_path))
 }
 
 fn description_line_for_id<'a>(description: &'a str, id: &str) -> &'a str {
@@ -4912,13 +4888,9 @@ fn store_info(name: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// Extract a rune ID from a store-relative path like `project/short--slug.md` → `project-short`
+/// The rune id a store-relative path names, from its file name.
 fn rune_id_from_store_path(rel_path: &Path) -> Option<String> {
-    let project = rel_path.parent()?.file_name()?.to_str()?;
-    let filename = rel_path.file_name()?.to_str()?;
-    let stem = filename.strip_suffix(".md")?;
-    let short = stem.split("--").next()?;
-    Some(format!("{project}-{short}"))
+    layout::path_id(rel_path)
 }
 
 fn store_remove(name: String) -> Result<()> {

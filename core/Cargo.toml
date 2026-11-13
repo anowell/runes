@@ -10,6 +10,7 @@ rusqlite = { version = "0.35", features = ["bundled"] }
 pijul-core = { version = "=1.0.0-beta.26", default-features = false, features = ["ondisk-repos", "text-changes", "git2"] }
 jiff = "0.2"
 similar = "2.7.0"
+getrandom = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

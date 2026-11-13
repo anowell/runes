@@ -37,11 +37,22 @@ pub fn cache_path(store: &Store) -> Result<PathBuf> {
 
 /// Bumped when the table layout changes; an older cache is rebuilt. v2: the
 /// search index shares `runes.rowid`, so one rune's rows update in place.
-const SCHEMA_VERSION: i64 = 2;
+/// v3: `archived` is a column (a frontmatter flag, rn-6at), and paths are
+/// bucketed.
+const SCHEMA_VERSION: i64 = 3;
+
+/// Whether a rune counts as archived: its frontmatter says so, or it sits
+/// under a pre-bucket `_archive/` directory.
+fn is_archived(doc: &crate::model::RuneDoc, rel_path: &str) -> bool {
+    doc.archived || rel_path.contains("/_archive/")
+}
 
 fn open_db(store: &Store) -> Result<Connection> {
     let db_path = cache_path(store)?;
     let conn = Connection::open(&db_path)?;
+    // Concurrent runes processes share the cache: wait for another writer
+    // rather than fail with "database is locked".
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
     Ok(conn)
 }
@@ -64,7 +75,8 @@ pub fn rebuild_cache(store: &Store) -> Result<()> {
            path TEXT NOT NULL,
            labels TEXT NOT NULL,
            updated INTEGER,
-           blocked INTEGER NOT NULL DEFAULT 0
+           blocked INTEGER NOT NULL DEFAULT 0,
+           archived INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE rune_deps (
            rune_id TEXT NOT NULL,
@@ -76,6 +88,7 @@ pub fn rebuild_cache(store: &Store) -> Result<()> {
          CREATE INDEX idx_runes_kind ON runes(kind);
          CREATE INDEX idx_runes_assignee ON runes(assignee);
          CREATE INDEX idx_runes_blocked ON runes(blocked);
+         CREATE INDEX idx_runes_short ON runes(short_id);
          CREATE INDEX idx_rune_deps_rune ON rune_deps(rune_id);
          CREATE INDEX idx_rune_deps_dep ON rune_deps(dep_id);
          CREATE VIRTUAL TABLE rune_fts USING fts5(id UNINDEXED, title, body);",
@@ -96,8 +109,8 @@ pub fn rebuild_cache(store: &Store) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     {
         let mut stmt = tx.prepare(
-            "INSERT OR REPLACE INTO runes (id, short_id, project, kind, status, assignee, title, path, labels)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT OR REPLACE INTO runes (id, short_id, project, kind, status, assignee, title, path, labels, archived)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         let mut dep_stmt =
             tx.prepare("INSERT OR IGNORE INTO rune_deps (rune_id, dep_id) VALUES (?1, ?2)")?;
@@ -130,9 +143,10 @@ pub fn rebuild_cache(store: &Store) -> Result<()> {
                     .to_string();
                 let labels = doc.labels.join(",");
                 let assignee = doc.assignee.as_deref().unwrap_or("");
+                let archived = is_archived(&doc, &rel_path);
                 stmt.execute(params![
                     doc.id, short_id, project, doc.kind, doc.status, assignee, doc.title, rel_path,
-                    labels,
+                    labels, archived,
                 ])?;
                 // Comments live in the body, so indexing it covers them too.
                 let rowid = tx.last_insert_rowid();
@@ -252,8 +266,8 @@ pub fn refresh(store: &Store, paths: &[PathBuf], updated: Option<i64>) -> Result
         let short_id = doc.id.split('-').nth(1).unwrap_or("").to_string();
         let project = doc.id.split('-').next().unwrap_or("").to_string();
         tx.execute(
-            "INSERT INTO runes (id, short_id, project, kind, status, assignee, title, path, labels, updated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO runes (id, short_id, project, kind, status, assignee, title, path, labels, updated, archived)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 doc.id,
                 short_id,
@@ -265,6 +279,7 @@ pub fn refresh(store: &Store, paths: &[PathBuf], updated: Option<i64>) -> Result
                 rel_str,
                 doc.labels.join(","),
                 updated.or(previous_updated),
+                is_archived(&doc, &rel_str),
             ],
         )?;
         let rowid = tx.last_insert_rowid();
@@ -343,6 +358,7 @@ pub struct CacheRow {
     pub labels: Vec<String>,
     pub updated: Option<i64>,
     pub blocked: bool,
+    pub archived: bool,
 }
 
 /// SQL fragments for a `CacheFilter`. Bindings are positional, so `params` must
@@ -407,10 +423,10 @@ fn filter_sql(filter: &CacheFilter) -> FilterSql {
 
     match filter.archived {
         Some(ArchivedMode::Exclude) => {
-            conditions.push("runes.path NOT LIKE '%/_archive/%'".to_string());
+            conditions.push("runes.archived = 0".to_string());
         }
         Some(ArchivedMode::Only) => {
-            conditions.push("runes.path LIKE '%/_archive/%'".to_string());
+            conditions.push("runes.archived = 1".to_string());
         }
         Some(ArchivedMode::Include) | None => {}
     }
@@ -441,7 +457,7 @@ fn filter_sql(filter: &CacheFilter) -> FilterSql {
     }
 }
 
-const ROW_COLUMNS: &str = "runes.id, runes.project, runes.kind, runes.status, runes.assignee, runes.title, runes.path, runes.labels, runes.updated, runes.blocked";
+const ROW_COLUMNS: &str = "runes.id, runes.project, runes.kind, runes.status, runes.assignee, runes.title, runes.path, runes.labels, runes.updated, runes.blocked, runes.archived";
 
 fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CacheRow> {
     let labels_str: String = row.get(7)?;
@@ -461,6 +477,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CacheRow> {
         labels,
         updated: row.get(8)?,
         blocked: row.get::<_, i32>(9)? != 0,
+        archived: row.get::<_, i32>(10)? != 0,
     })
 }
 
@@ -574,6 +591,42 @@ pub fn lookup_path(store: &Store, id: &str) -> Result<Option<PathBuf>> {
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Every (id, path) the cache holds for a bare short id, across projects.
+/// Never rebuilds: no usable cache is `None`.
+pub fn lookup_short(store: &Store, short: &str) -> Result<Option<Vec<(String, PathBuf)>>> {
+    if !is_current(store)? {
+        return Ok(None);
+    }
+    let conn = open_db(store)?;
+    let mut stmt = conn.prepare("SELECT id, path FROM runes WHERE short_id = ?1")?;
+    let rows = stmt.query_map(params![short], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            PathBuf::from(r.get::<_, String>(1)?),
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(Some(out))
+}
+
+/// How many runes the cache holds for `project`. Never rebuilds: no usable
+/// cache is `None`.
+pub fn project_count(store: &Store, project: &str) -> Result<Option<usize>> {
+    if !is_current(store)? {
+        return Ok(None);
+    }
+    let conn = open_db(store)?;
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM runes WHERE project = ?1",
+        params![project],
+        |r| r.get(0),
+    )?;
+    Ok(Some(n as usize))
 }
 
 pub fn lookup_status(store: &Store, id: &str) -> Result<Option<String>> {

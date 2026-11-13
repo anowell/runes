@@ -11,14 +11,46 @@
 
 ```text
 ~/.runes/stores/
-  proj/                               # store repo
+  proj/                               # store (Pijul)
     myproject/                        # project directory
-      _archive/                       # archived runes
-      a3x--fix-login-bug.md          # task (id: myproject-a3x)
-      m01--v1-release/                # milestone directory
-        _milestone.md                 # milestone doc (id: myproject-m01)
-        b2f--design-api.md           # child task
+      0bc/                            # bucket started 2026-11-12
+        a3xk7--fix-login-bug.md       # task (id: myproject-a3xk7)
+        m01q2--v1-release/            # milestone container
+          _milestone.md               # milestone doc (id: myproject-m01q2)
+          b2fzz--design-api.md        # child task
+      0bc.1/                          # second bucket started that day
+      0bd/                            # bucket started 2026-11-13
 ```
+
+Runes live in **buckets** of about 1000 (decision rn-ypb, built in rn-6at):
+
+- A bucket is named for the UTC date it was started, `<ymd>`: `y` is the
+  number of years since the store's epoch year (the year it was created), `m`
+  the month and `d` the day, each one base-36 character (`1`-`9`, `a`-`v`).
+  From year 36 the year takes two characters. A second bucket started the same
+  day is `<ymd>.1`, then `<ymd>.2`.
+- A new rune goes in the project's latest bucket until it holds 1000 entries
+  (rune files and milestone containers), then into a new bucket named for
+  today. Each replica decides from what it sees, so a bucket can end up
+  slightly over 1000; that is accepted.
+- **A rune never changes bucket** inside its project: retitling renames the
+  file in place, closing and archiving only change frontmatter. `runes move` to
+  another project puts it in that project's latest bucket.
+- Each project and bucket directory is created by its own fixed-content change
+  (author `runes`, timestamp the bucket's date at 00:00 UTC, or 1 January of
+  the epoch year for a project, message `runes: bucket <project>/<name>` or
+  `runes: project <name>`), so every replica that creates it makes the
+  identical change and syncing gives no name conflict
+  (`core/tests/go_nogo_b26.rs`). These changes are left out of `runes log`.
+- A store's root change is a fixed function of its store id (32 random bytes
+  and the epoch year), so replicas share it.
+- A path cannot be derived from an ID: always resolve it (`runes show <id>
+  --json` gives the path). Runes resolves an ID from the cache, else from the
+  bucket listings by file name; no document is read. Two files with one ID are
+  reported, with both paths.
+- Stores written before buckets keep working: runes directly under
+  `<project>/` (or under `<project>/_archive/`) still resolve and stay where
+  they are; new runes go into buckets.
 
 Cache (not canonical, rebuildable):
 
@@ -36,8 +68,9 @@ Task files:
 ```
 
 - The ID is canonical; the slug is for readability.
-- The CLI auto-renames the slug on title changes.
-- Resolution works even if the slug is stale.
+- The CLI auto-renames the slug on title changes, in the same directory.
+- Resolution works even if the slug is stale: only the `<short-id>--` prefix
+  is matched.
 
 Milestone containers:
 
@@ -50,9 +83,16 @@ Child tasks live alongside `_milestone.md` in the milestone directory.
 
 ## ID Generation
 
-IDs are project-scoped: `<project>-<short>` (e.g. `myproject-a3x`).
+IDs are project-scoped: `<project>-<short>` (e.g. `myproject-a3xk7`).
 
-Default strategy: 3-character base32 random suffix. Configurable to sequential numeric (e.g. `myproject-104`).
+New IDs are random base32 (`a`-`z`, `2`-`7`) from the operating system's
+randomness, in every kind, milestones included:
+
+- 5 characters, 6 once the project holds 32,768 runes, 7 from 1,048,576.
+- Why 5: two replicas that each create 100 runes between syncs share an ID
+  about once in 3,400 syncs (expected `100² / 32^5`); at 3 characters it
+  was about once in 3 syncs (`model::tests::cross_replica_id_collision_rate`).
+- Existing IDs keep their length and keep working; `--id` sets a custom one.
 
 ## Document Format
 
@@ -113,6 +153,7 @@ Inside the block:
 | `milestone` | no | Parent milestone ID |
 | `relations` | no | Block of typed relations (e.g. `blocks`, `related`) |
 | `dep` | no | Dependency ID (repeatable) |
+| `archived` | no | `#true` when archived (`runes archive`) |
 
 A user field holds the canonical identity — an email address, or a bare handle
 when there is no email. Passing `--assignee "Ana Ruiz <ana@example.com>"` writes
@@ -188,4 +229,6 @@ written with the old vocabulary.
 - Milestone containers are directories with a `_milestone.md` control doc.
 - Child rune docs live in the same directory.
 - Parent completion can be inferred from child status (policy configurable).
-- Archive moves the directory to `<project>/_archive/`.
+- Archiving sets `archived #true` in the frontmatter (a milestone's children
+  too); nothing moves. Archived runes are hidden from `list` and `search`
+  unless `--archived` or `--with-archived` is given.

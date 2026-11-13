@@ -1,7 +1,7 @@
 //! Contract tests for the engine layer on pijul-core beta.26 (rn-cjn).
 //! Library only: no `pijul` or `jj` binary, no home directory.
 
-use runes_core::engine::{Author, ChangeMeta, Engine};
+use runes_core::engine::{Author, ChangeMeta, Engine, StoreId};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -147,8 +147,8 @@ fn concurrent_edit_follows_native_move() {
     let a = TempStore::new("p2-a");
     let b = TempStore::new("p2-b");
     let id = [7u8; 32];
-    let ea = Engine::init_with_id(&a.root, &id).unwrap();
-    let eb = Engine::init_with_id(&b.root, &id).unwrap();
+    let ea = Engine::init_with_id(&a.root, &StoreId::new(id, 2026)).unwrap();
+    let eb = Engine::init_with_id(&b.root, &StoreId::new(id, 2026)).unwrap();
     a.write("rn/x--old.md", &rune("rn-x", "line one\nline two"));
     let la = ea.lock_write().unwrap();
     ea.record(&la, &[p("rn/x--old.md")], &meta("new")).unwrap();
@@ -420,9 +420,9 @@ fn stores_share_a_root_change_only_with_the_same_id() {
     let a = TempStore::new("root-a");
     let b = TempStore::new("root-b");
     let c = TempStore::new("root-c");
-    let ea = Engine::init_with_id(&a.root, &[1; 32]).unwrap();
-    let eb = Engine::init_with_id(&b.root, &[1; 32]).unwrap();
-    let ec = Engine::init_with_id(&c.root, &[2; 32]).unwrap();
+    let ea = Engine::init_with_id(&a.root, &StoreId::new([1; 32], 2026)).unwrap();
+    let eb = Engine::init_with_id(&b.root, &StoreId::new([1; 32], 2026)).unwrap();
+    let ec = Engine::init_with_id(&c.root, &StoreId::new([2; 32], 2026)).unwrap();
     let state = |e: &Engine| e.channel_position().unwrap();
     assert_eq!(state(&ea), state(&eb));
     assert_ne!(state(&ea), state(&ec));

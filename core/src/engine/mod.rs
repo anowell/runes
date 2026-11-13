@@ -16,9 +16,9 @@ use pc::change::{
     Atom, Author as PcAuthor, Change, ChangeHeader, Hashed, Hunk, NewVertex, Offsets,
 };
 use pc::changestore::filesystem::FileSystem as ChangeFiles;
-use pc::changestore::ChangeStore;
+use pc::changestore::{ChangeStore, FileMetadata};
 use pc::pristine::sanakirja::{MutTxn0, Pristine};
-use pc::pristine::{ChangePosition, Position};
+use pc::pristine::{ChangePosition, InodeMetadata, Position};
 use pc::vertex_buffer::VertexBuffer;
 use pc::working_copy::filesystem::FileSystem as WorkingCopy;
 use pc::{
@@ -45,9 +45,11 @@ const CHANNEL: &str = "main";
 const LOCK_FILE: &str = "runes.lock";
 /// Author of Runes' own bookkeeping changes (rn-a2j).
 const RUNES_AUTHOR: &str = "runes";
-/// Fixed timestamp of a store's root change: 2026-01-01T00:00:00Z.
-const ROOT_TIMESTAMP: i64 = 1_767_225_600;
 const ROOT_MESSAGE: &str = "runes: store root";
+/// Messages of Runes' own bookkeeping changes (store root, project and
+/// bucket directories) start with this; with author `runes` alone they are
+/// left out of the log.
+const BOOKKEEPING_PREFIX: &str = "runes: ";
 
 fn channel_name() -> pc::small_string::SmallString {
     pc::small_string::SmallString::from_str(CHANNEL)
@@ -207,6 +209,7 @@ pub struct Engine {
     pristine: Pristine,
     changes: ChangeFiles,
     held: Mutex<Weak<fs::File>>,
+    store_id: std::sync::OnceLock<StoreId>,
 }
 
 fn dot_dir(root: &Path) -> PathBuf {
@@ -242,11 +245,53 @@ fn internal(path: &Path) -> Result<String> {
     Ok(raw)
 }
 
-fn random_seed() -> Result<[u8; 32]> {
-    use std::io::Read;
-    let mut seed = [0u8; 32];
-    fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
-    Ok(seed)
+/// `n` bytes from the operating system's random source.
+pub fn os_random(buf: &mut [u8]) -> Result<()> {
+    getrandom::fill(buf).map_err(|e| Error::new(format!("OS randomness: {e}")))
+}
+
+/// Seconds since the epoch of `year`-01-01T00:00:00Z.
+pub fn new_year_utc(year: i16) -> i64 {
+    jiff::civil::date(year, 1, 1)
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .map(|z| z.timestamp().as_second())
+        .unwrap_or(0)
+}
+
+/// A store's identity. Replicas of one store share it: its root change is a
+/// fixed function of it, so two replicas initialised separately from the same
+/// id hold the same root, and stores with different ids never merge
+/// (rn-cjn). The epoch year is the year bucket names count from (rn-ypb).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreId {
+    pub bytes: [u8; 32],
+    pub epoch_year: i16,
+}
+
+impl StoreId {
+    pub fn new(bytes: [u8; 32], epoch_year: i16) -> Self {
+        Self { bytes, epoch_year }
+    }
+
+    /// A fresh id: OS randomness, epoch the current UTC year.
+    pub fn generate() -> Result<Self> {
+        let mut bytes = [0u8; 32];
+        os_random(&mut bytes)?;
+        let year = jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .year();
+        Ok(Self::new(bytes, year))
+    }
+}
+
+/// What a recorded change holds besides its hunks: for checking that
+/// Runes' fixed-content changes stay fixed.
+#[derive(Clone, Debug)]
+pub struct ChangeShape {
+    pub info: ChangeInfo,
+    pub metadata_empty: bool,
+    /// Whether the change carries an unhashed section (a signature).
+    pub unhashed: bool,
 }
 
 fn timestamp(secs: i64) -> jiff::Timestamp {
@@ -258,7 +303,7 @@ fn timestamp(secs: i64) -> jiff::Timestamp {
 /// (apply.rs), so two independent inits could never merge; with a fixed
 /// construction, replicas of one store share their root and stores with
 /// different ids stay apart.
-fn root_change(store_id: &[u8; 32]) -> Change {
+fn root_change(store_id: &StoreId) -> Change {
     let cp = |x: u64| ChangePosition(x.into());
     let root = Position {
         change: Some(Hash::None),
@@ -285,21 +330,39 @@ fn root_change(store_id: &[u8; 32]) -> Change {
             inode: root,
         }),
     };
-    let contents = store_id.to_vec();
+    fixed_change(
+        fixed_header(ROOT_MESSAGE, new_year_utc(store_id.epoch_year)),
+        vec![],
+        hunk,
+        store_id.bytes.to_vec(),
+    )
+}
+
+fn fixed_header(message: &str, secs: i64) -> ChangeHeader {
+    ChangeHeader {
+        message: message.to_string(),
+        description: None,
+        timestamp: timestamp(secs),
+        authors: vec![Author::new(RUNES_AUTHOR, "").to_pijul()],
+    }
+}
+
+/// A change built by hand, never through `make_change`: no metadata, no
+/// unhashed section, so its hash is a function of the arguments alone.
+fn fixed_change(
+    header: ChangeHeader,
+    dependencies: Vec<Hash>,
+    hunk: Hunk<Option<Hash>, pc::change::Local>,
+    contents: Vec<u8>,
+) -> Change {
     let mut hasher = pc::pristine::Hasher::default();
     hasher.update(&contents);
-    let header = ChangeHeader {
-        message: ROOT_MESSAGE.to_string(),
-        description: None,
-        timestamp: timestamp(ROOT_TIMESTAMP),
-        authors: vec![Author::new(RUNES_AUTHOR, "").to_pijul()],
-    };
     Change {
         offsets: Offsets::default(),
         hashed: Hashed {
             version: pc::change::VERSION,
             header,
-            dependencies: vec![],
+            dependencies,
             extra_known: vec![],
             metadata: vec![],
             changes: vec![hunk],
@@ -308,6 +371,72 @@ fn root_change(store_id: &[u8; 32]) -> Change {
         unhashed: None,
         contents,
     }
+}
+
+/// Where a fixed directory change puts the new directory's inode vertex.
+const DIR_INODE_POS: u64 = 1;
+
+/// A change adding only the directory `path` (basename `name`) under the
+/// directory whose inode is `parent`: the shape pijul-core's record gives a
+/// folder, with permissions 0o100 (only that bit enters the hash, so the
+/// umask does not matter). Ported from the WP0.5 spike (`dir_change`).
+fn dir_change(
+    parent: Position<Option<Hash>>,
+    name: &str,
+    path: &str,
+    header: ChangeHeader,
+) -> Change {
+    let cp = |x: u64| ChangePosition(x.into());
+    let mut contents = vec![0u8];
+    let inode_pos = cp(contents.len() as u64);
+    debug_assert_eq!(contents.len() as u64, DIR_INODE_POS);
+    contents.push(0);
+    let name_start = cp(contents.len() as u64);
+    FileMetadata {
+        metadata: InodeMetadata::new(0o100, true),
+        basename: name,
+        encoding: None,
+    }
+    .write(&mut contents);
+    let name_end = cp(contents.len() as u64);
+    contents.push(0);
+    let hunk = Hunk::FileAdd {
+        add_name: Atom::NewVertex(NewVertex {
+            up_context: vec![parent],
+            down_context: vec![],
+            start: name_start,
+            end: name_end,
+            flag: EdgeFlags::FOLDER | EdgeFlags::BLOCK,
+            inode: parent,
+        }),
+        add_inode: Atom::NewVertex(NewVertex {
+            up_context: vec![Position {
+                change: None,
+                pos: name_end,
+            }],
+            down_context: vec![],
+            start: inode_pos,
+            end: inode_pos,
+            flag: EdgeFlags::FOLDER | EdgeFlags::BLOCK,
+            inode: parent,
+        }),
+        contents: None,
+        path: path.to_string(),
+        encoding: None,
+    };
+    let deps = parent
+        .change
+        .filter(|h| *h != Hash::None)
+        .into_iter()
+        .collect();
+    fixed_change(header, deps, hunk, contents)
+}
+
+/// Whether a change is Runes' own bookkeeping (store root, project or bucket
+/// directory): author `runes` alone and a `runes: ` message.
+fn is_bookkeeping(info: &ChangeInfo) -> bool {
+    info.message.starts_with(BOOKKEEPING_PREFIX)
+        && matches!(&info.authors[..], [a] if a.name == RUNES_AUTHOR && a.email.is_empty())
 }
 
 /// Paths a change touches, from its hunks.
@@ -376,11 +505,11 @@ impl VertexBuffer for LineCapture {
 impl Engine {
     /// Create a store at `root` with a fresh store id.
     pub fn init(root: &Path) -> Result<Engine> {
-        Self::init_with_id(root, &random_seed()?)
+        Self::init_with_id(root, &StoreId::generate()?)
     }
 
     /// Create a store whose root change derives from `store_id`.
-    pub fn init_with_id(root: &Path, store_id: &[u8; 32]) -> Result<Engine> {
+    pub fn init_with_id(root: &Path, store_id: &StoreId) -> Result<Engine> {
         let dot = dot_dir(root);
         if dot.join("pristine").exists() {
             return Self::open(root);
@@ -417,6 +546,7 @@ impl Engine {
             pristine,
             changes,
             held: Mutex::new(Weak::new()),
+            store_id: std::sync::OnceLock::new(),
         })
     }
 
@@ -442,6 +572,7 @@ impl Engine {
             pristine,
             changes: ChangeFiles::from_root(root, 256),
             held: Mutex::new(Weak::new()),
+            store_id: std::sync::OnceLock::new(),
         })
     }
 
@@ -937,21 +1068,182 @@ impl Engine {
             }
             hashes
         };
-        hashes
-            .into_iter()
-            .filter(|h| !self.is_root_change(h))
-            .map(|h| self.info(h, with_paths))
-            .collect()
+        let mut out = Vec::new();
+        for hash in hashes {
+            let info = self.info(hash, with_paths)?;
+            if !is_bookkeeping(&info) {
+                out.push(info);
+            }
+        }
+        Ok(out)
     }
 
-    fn is_root_change(&self, hash: &Hash) -> bool {
-        self.changes
-            .get_header(hash)
-            .is_ok_and(|h| h.message == ROOT_MESSAGE && h.authors.len() == 1)
-            && self
-                .changes
-                .get_change(hash)
-                .is_ok_and(|c| matches!(c.changes.first(), Some(Hunk::AddRoot { .. })))
+    /// The store's id, read back from its root change (the first change of
+    /// the channel).
+    pub fn store_id(&self) -> Result<StoreId> {
+        if let Some(id) = self.store_id.get() {
+            return Ok(*id);
+        }
+        let id = self.read_store_id()?;
+        Ok(*self.store_id.get_or_init(|| id))
+    }
+
+    fn read_store_id(&self) -> Result<StoreId> {
+        let root = {
+            let (txn, channel) = self.read_txn()?;
+            let t = txn.read();
+            let first = e!("log", t.log(&*channel.read(), 0))?.next();
+            match first {
+                Some(item) => Hash::from(e!("log", item)?.1 .0),
+                None => return Err(Error::new("the store has no root change")),
+            }
+        };
+        let change = e!("read root change", self.changes.get_change(&root))?;
+        let bytes: [u8; 32] = change.contents.as_slice().try_into().map_err(|_| {
+            Error::new("the store's root change was not made by Runes (no store id)")
+        })?;
+        if change.hashed.header.message != ROOT_MESSAGE {
+            return Err(Error::new("the store's root change was not made by Runes"));
+        }
+        let year = change
+            .hashed
+            .header
+            .timestamp
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .year();
+        Ok(StoreId::new(bytes, year))
+    }
+
+    /// The root change's hash and its root directory's inode position.
+    fn root_inode(&self, txn: &Txn, channel: &Channel) -> Result<Position<Option<Hash>>> {
+        let t = txn.read();
+        let first = e!("log", t.log(&*channel.read(), 0))?.next();
+        let hash = match first {
+            Some(item) => Hash::from(e!("log", item)?.1 .0),
+            None => return Err(Error::new("the store has no root change")),
+        };
+        Ok(Position {
+            change: Some(hash),
+            pos: ChangePosition(1u64.into()),
+        })
+    }
+
+    /// Create directory `path` by its own fixed-content change (rn-ypb): the
+    /// change holds only the directory, author `runes`, the given message and
+    /// timestamp, no signature, and depends only on the change that created
+    /// the parent directory. Every replica that creates the same directory
+    /// under the same parent makes the identical change, so syncing them
+    /// gives no name conflict. The parent must already be tracked (or be the
+    /// store root).
+    ///
+    /// Returns the change that introduced the directory. A directory already
+    /// tracked is left alone, whatever change made it. Safe to repeat, and
+    /// to race with another process: the change file has fixed bytes, and
+    /// the write lock serializes applying it.
+    pub fn ensure_dir(
+        &self,
+        _lock: &WriteLock,
+        path: &Path,
+        message: &str,
+        secs: i64,
+    ) -> Result<ChangeHash> {
+        let name = internal(path)?;
+        fs::create_dir_all(self.root.join(path))?;
+        let (txn, channel) = self.txn()?;
+        if let Some(pos) = Self::file_vertex(&txn, &name)? {
+            let hash: Hash = e!("external", txn.read().get_external(&pos.change))?.into();
+            return Ok(ChangeHash(hash));
+        }
+        let parent_name = Path::new(&name)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let parent = if parent_name.is_empty() {
+            self.root_inode(&txn, &channel)?
+        } else {
+            let pos = Self::file_vertex(&txn, &parent_name)?.ok_or_else(|| {
+                Error::new(format!(
+                    "{parent_name} must be recorded before {name} is created in it"
+                ))
+            })?;
+            let hash: Hash = e!("external", txn.read().get_external(&pos.change))?.into();
+            Position {
+                change: Some(hash),
+                pos: pos.pos,
+            }
+        };
+        let basename = Path::new(&name)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut change = dir_change(parent, &basename, &name, fixed_header(message, secs));
+        let hash = e!(
+            "save change",
+            self.changes.save_change(&mut change, |_, _| Ok::<
+                _,
+                pc::changestore::filesystem::Error,
+            >(()))
+        )?;
+        if e!("has", txn.read().has_change(&channel, &hash))?.is_none() {
+            // Bind the directory's inode in the tree (an existing untracked
+            // entry, else a new one) to the change's inode vertex.
+            let inode = {
+                let mut t = txn.write();
+                match pc::fs::find_inode(&*t, &name) {
+                    Ok(inode) => inode,
+                    Err(_) => e!("add dir", t.add_dir(&name, 0))?,
+                }
+            };
+            let mut updates = HashMap::new();
+            updates.insert(
+                0,
+                pc::InodeUpdate::Add {
+                    pos: ChangePosition(DIR_INODE_POS.into()),
+                    inode,
+                },
+            );
+            e!(
+                "apply",
+                txn.write()
+                    .apply_local_change(&channel, &change, &hash, &updates)
+            )?;
+        } else {
+            // In the channel but missing from the tree: write it out.
+            let wc = WorkingCopy::from_root(&self.root);
+            e!(
+                "output",
+                pc::output::output_repository_no_pending(
+                    &wc,
+                    &self.changes,
+                    &txn,
+                    &channel,
+                    &name,
+                    true,
+                    None,
+                    1,
+                    0
+                )
+            )?;
+        }
+        e!("commit", txn.commit())?;
+        Ok(ChangeHash(hash))
+    }
+
+    /// Where the change file of `hash` lives in this store.
+    #[doc(hidden)]
+    pub fn change_file(&self, hash: ChangeHash) -> PathBuf {
+        self.changes.filename(&hash.0)
+    }
+
+    /// A change's header, dependencies and whether it carries metadata or
+    /// an unhashed section.
+    pub fn change_shape(&self, hash: ChangeHash) -> Result<ChangeShape> {
+        let change = e!("read change", self.changes.get_change(&hash.0))?;
+        Ok(ChangeShape {
+            info: self.info(hash.0, true)?,
+            metadata_empty: change.hashed.metadata.is_empty(),
+            unhashed: change.unhashed.is_some(),
+        })
     }
 
     /// Changes that touched `path`'s file, newest first: its own history,

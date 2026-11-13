@@ -1,9 +1,19 @@
 use crate::{Error, Result};
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-const BASE32: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
+const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+thread_local! {
+    static PARSES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many rune documents this thread has parsed (test hook: resolving an
+/// id must parse none).
+pub fn parse_count() -> usize {
+    PARSES.with(Cell::get)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct RuneDoc {
@@ -16,6 +26,9 @@ pub struct RuneDoc {
     pub relations: Vec<(String, String)>,
     pub deps: Vec<String>,
     pub frontmatter_extra: Vec<String>,
+    /// Archived runes are hidden from lists by default. Archiving is a
+    /// frontmatter flag, so the rune keeps its path (rn-ypb).
+    pub archived: bool,
     pub title: String,
     pub body: String,
     pub path: PathBuf,
@@ -40,17 +53,6 @@ pub fn parse_full_id(id: &str) -> Result<ParsedId> {
         short: short.to_string(),
         full: id.to_string(),
     })
-}
-
-/// File name of a rune: `<short>--<slug>.md`.
-pub fn rune_file_name(short: &str, title: &str) -> String {
-    format!("{short}--{}.md", slugify(title))
-}
-
-/// Where a new top-level rune lives, relative to the store root. The one
-/// placement rule shared by the CLI and the benchmark fixtures.
-pub fn rune_relpath(project: &str, short: &str, title: &str) -> PathBuf {
-    Path::new(project).join(rune_file_name(short, title))
 }
 
 pub fn slugify(title: &str) -> String {
@@ -201,6 +203,11 @@ fn parse_property_line(doc: &mut RuneDoc, trimmed: &str) -> bool {
             return true;
         }
     }
+    if trimmed == "archived" || trimmed.starts_with("archived ") {
+        let value = trimmed.trim_start_matches("archived").trim();
+        doc.archived = matches!(value, "" | "#true" | "true" | "\"true\"");
+        return true;
+    }
     if trimmed.starts_with("deps ") {
         doc.deps.extend(extract_quoted_values(trimmed));
         return true;
@@ -235,6 +242,7 @@ pub fn has_frontmatter(text: &str) -> bool {
 /// supplied to `--file` or a draft held aside after a failed editor edit. `path` is
 /// only used for error messages and the resulting doc's path.
 pub fn parse_doc_text(text: &str, path: &Path) -> Result<RuneDoc> {
+    PARSES.with(|n| n.set(n.get() + 1));
     let mut lines = text.lines();
     let first = lines
         .next()
@@ -331,6 +339,9 @@ pub fn render_doc(doc: &RuneDoc) -> String {
     for dep in &doc.deps {
         out.push_str(&format!("  dep \"{dep}\"\n"));
     }
+    if doc.archived {
+        out.push_str("  archived #true\n");
+    }
     for line in &doc.frontmatter_extra {
         if line.is_empty() {
             out.push('\n');
@@ -369,6 +380,7 @@ pub fn new_rune_doc(
         relations: Vec::new(),
         deps: Vec::new(),
         frontmatter_extra: Vec::new(),
+        archived: false,
         assignee: None,
         title: title.to_string(),
         body,
@@ -387,6 +399,7 @@ pub fn new_milestone_doc(id: &str, title: &str, body_template: &str) -> RuneDoc 
         relations: Vec::new(),
         deps: Vec::new(),
         frontmatter_extra: Vec::new(),
+        archived: false,
         assignee: None,
         title: title.to_string(),
         body,
@@ -470,65 +483,44 @@ fn walk_markdown(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-pub fn resolve_issue_path(store_path: &Path, full_id: &str) -> Result<PathBuf> {
-    let parsed = parse_full_id(full_id)?;
-    let project_root = store_path.join(&parsed.project);
-    let docs = discover_project_docs(&project_root)?;
-    let needle = format!("{}--", parsed.short);
-    let mut matches = Vec::new();
-    for path in docs {
-        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-            if name.starts_with('_') {
-                if let Ok(doc) = parse_doc(&path) {
-                    if doc.id == full_id {
-                        matches.push(path);
-                    }
-                }
-            } else if name.starts_with(&needle) {
-                matches.push(path);
-            }
-        }
+/// Shortest length of a new id: two replicas that each create 100 runes
+/// between syncs then share an id about once in 3,400 syncs (rn-6at).
+pub const MIN_ID_LEN: usize = 5;
+
+/// Length of a new id in a project holding `runes` runes: 5 characters,
+/// 6 from 32^3 = 32,768 runes and 7 from 32^4 = 1,048,576: the project
+/// never holds more than 32^(L-2) runes, so a fresh id's chance of matching
+/// an existing one (unseen on another replica) stays under 1 in 1,024.
+pub fn id_len(runes: usize) -> usize {
+    let mut len = MIN_ID_LEN;
+    while runes >= 1usize << (5 * len - 10) {
+        len += 1;
     }
-    match matches.len() {
-        0 => Err(Error::new(format!("No file found for id '{full_id}'"))),
-        1 => Ok(matches.remove(0)),
-        _ => Err(Error::new(format!(
-            "Multiple files matched id '{full_id}'. Narrow scope first."
-        ))),
-    }
+    len
 }
 
-pub fn next_short_id(project: &str, project_root: &Path, len: usize) -> Result<String> {
-    let docs = discover_project_docs(project_root)?;
-    for _ in 0..500 {
-        let short = random_base32(len)?;
-        let prefix = format!("{project}-{short}");
-        let exists = docs
-            .iter()
-            .any(|path| parse_doc(path).map(|d| d.id == prefix).unwrap_or(false));
-        if !exists {
+/// A random short id of `len` base32 characters, from the OS's randomness.
+pub fn random_short_id(len: usize) -> Result<String> {
+    let mut bytes = vec![0u8; len];
+    crate::engine::os_random(&mut bytes)?;
+    // 32 divides 256, so masking keeps every character equally likely.
+    Ok(bytes
+        .iter()
+        .map(|b| BASE32[(*b & 31) as usize] as char)
+        .collect())
+}
+
+/// A new short id of `len` characters that `taken` does not report.
+pub fn next_short_id(len: usize, taken: &mut dyn FnMut(&str) -> Result<bool>) -> Result<String> {
+    for _ in 0..100 {
+        let short = random_short_id(len)?;
+        if !taken(&short)? {
             return Ok(short);
         }
     }
     Err(Error::new(
         "Failed to generate unique ID after many attempts",
     ))
-}
-
-fn random_base32(len: usize) -> Result<String> {
-    let mut seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| Error::new(e.to_string()))?
-        .as_nanos();
-    let mut out = String::with_capacity(len);
-    for _ in 0..len {
-        seed ^= seed << 7;
-        seed ^= seed >> 9;
-        seed ^= seed << 8;
-        let idx = (seed % BASE32.len() as u128) as usize;
-        out.push(BASE32[idx] as char);
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -584,6 +576,100 @@ Body
     }
 
     #[test]
+    fn new_ids_have_at_least_five_chars() {
+        for runes in [0, 1, 999, 32_767] {
+            assert_eq!(id_len(runes), 5, "{runes}");
+        }
+        for _ in 0..200 {
+            let short = random_short_id(id_len(0)).unwrap();
+            assert_eq!(short.len(), 5);
+            assert!(short.bytes().all(|b| BASE32.contains(&b)), "{short}");
+        }
+    }
+
+    #[test]
+    fn id_length_grows_with_project_size() {
+        assert_eq!(id_len(32_767), 5);
+        assert_eq!(id_len(32_768), 6);
+        assert_eq!(id_len(1_048_575), 6);
+        assert_eq!(id_len(1_048_576), 7);
+    }
+
+    #[test]
+    fn ids_in_same_instant_differ() {
+        // The old generator seeded a xorshift from the clock, so two ids made
+        // in the same nanosecond were equal. OS entropy has no such instant.
+        let ids: Vec<String> = (0..1000).map(|_| random_short_id(5).unwrap()).collect();
+        let distinct: std::collections::HashSet<&String> = ids.iter().collect();
+        // 1000 draws from 32^5: a repeat has probability ~1.5%; two, ~0.01%.
+        assert!(distinct.len() >= 998, "{} distinct of 1000", distinct.len());
+        let threads: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| random_short_id(8).unwrap()))
+            .collect();
+        let ids: std::collections::HashSet<String> =
+            threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(ids.len(), 8);
+    }
+
+    #[test]
+    fn next_short_id_skips_taken_ids() {
+        let mut seen = Vec::new();
+        let short = next_short_id(5, &mut |s| {
+            seen.push(s.to_string());
+            Ok(seen.len() < 3)
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.last(), Some(&short));
+        assert!(next_short_id(5, &mut |_| Ok(true)).is_err());
+    }
+
+    /// Two replicas each create `m` ids between syncs; the expected number
+    /// of ids both made is m^2 / 32^L (rn-6at): 0.31 per sync at L = 3,
+    /// 0.0095 at L = 4, 0.0003 at L = 5. Simulated with the real generator
+    /// at L = 3 and 4, where the rate is measurable in a few seconds; L = 5
+    /// follows from the same arithmetic.
+    #[test]
+    fn cross_replica_id_collision_rate() {
+        let m = 100;
+        let collide = |len: usize, trials: usize| -> usize {
+            let mut hits = 0;
+            let mut a = std::collections::HashSet::with_capacity(m);
+            for _ in 0..trials {
+                a.clear();
+                // Each replica's own ids are unique (local collisions retry).
+                while a.len() < m {
+                    a.insert(random_short_id(len).unwrap());
+                }
+                let mut b = std::collections::HashSet::with_capacity(m);
+                while b.len() < m {
+                    b.insert(random_short_id(len).unwrap());
+                }
+                hits += a.intersection(&b).count();
+            }
+            hits
+        };
+        // L = 3: expected 0.305 per sync; 2,000 trials → ~610 (sd ~25).
+        let short = collide(3, 2_000) as f64 / 2_000.0;
+        assert!((0.25..0.36).contains(&short), "L=3 rate {short}");
+        // L = 4: expected 0.0095 per sync; 10k trials → ~95 (sd ~10).
+        let four = collide(4, 10_000);
+        assert!(
+            (55..=140).contains(&four),
+            "L=4: {four} shared ids in 10k syncs"
+        );
+    }
+
+    #[test]
+    fn archived_flag_round_trips() {
+        let text = "---\ntask \"rn-abcde\" {\n  status \"todo\"\n  archived #true\n}\n---\n\n# T\n";
+        let doc = parse_doc_text(text, Path::new("<test>")).unwrap();
+        assert!(doc.archived);
+        assert!(doc.frontmatter_extra.is_empty());
+        assert_eq!(render_doc(&doc), text);
+    }
+
+    #[test]
     fn has_frontmatter_detects_full_docs() {
         assert!(has_frontmatter(
             "---\ntask \"runes-tfc\" {\n}\n---\n\n# T\n"
@@ -631,6 +717,7 @@ Body
             relations: vec![("blocks".to_string(), "runes-rf1".to_string())],
             deps: vec!["runes-rf2".to_string()],
             frontmatter_extra: vec!["notes \"quarantine\"".to_string()],
+            archived: false,
             title: "test".to_string(),
             body: "# Title\n".to_string(),
             path: PathBuf::new(),
