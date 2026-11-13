@@ -126,10 +126,57 @@ struct SshPeer {
     reader: Option<std::thread::JoinHandle<()>>,
     /// The `runes` run on the far side, for messages.
     remote_runes: String,
+    /// `[user@]host` and port, for messages that say what to run.
+    host: String,
+    port: Option<u16>,
+    /// Whether the far side ever answered (a `hello` reply).
+    answered: bool,
+    _sigpipe: SigpipeIgnored,
 }
 
+/// SIGPIPE ignored while a session lives, the previous disposition back on
+/// drop. `main` makes SIGPIPE kill the process (so `runes list | head`
+/// ends quietly), but ssh may exit before the first request is written (a
+/// refused connection fails in milliseconds), and the write must then fail
+/// with EPIPE and be reported, not kill runes without a word.
+struct SigpipeIgnored(#[cfg(unix)] libc::sighandler_t);
+
+impl SigpipeIgnored {
+    fn new() -> Self {
+        // SAFETY: changing a signal disposition; the previous one is put
+        // back on drop.
+        #[cfg(unix)]
+        unsafe {
+            Self(libc::signal(libc::SIGPIPE, libc::SIG_IGN))
+        }
+        #[cfg(not(unix))]
+        Self()
+    }
+}
+
+impl Drop for SigpipeIgnored {
+    fn drop(&mut self) {
+        // SAFETY: restoring the disposition saved in `new`.
+        #[cfg(unix)]
+        unsafe {
+            libc::signal(libc::SIGPIPE, self.0);
+        }
+    }
+}
+
+/// What ssh prints when it refuses the far side's host key: a changed key,
+/// or none known under `StrictHostKeyChecking` or `BatchMode`.
+const HOST_KEY_SIGNS: &[&str] = &[
+    "Host key verification failed",
+    "REMOTE HOST IDENTIFICATION HAS CHANGED",
+    "host key is known",
+];
+
+/// What ssh prints when the far side refuses every key it offered.
+const AUTH_SIGNS: &[&str] = &["Permission denied", "Too many authentication failures"];
+
 impl SshPeer {
-    fn spawn(argv: &[String]) -> Result<Self> {
+    fn spawn(argv: &[String], host: &str, port: Option<u16>) -> Result<Self> {
         let mut child = Command::new(&argv[0])
             .args(&argv[1..])
             .stdin(Stdio::piped())
@@ -166,7 +213,24 @@ impl SshPeer {
             stderr,
             reader: Some(reader),
             remote_runes: std::env::var("RUNES_REMOTE_RUNES").unwrap_or_else(|_| "runes".into()),
+            host: host.to_string(),
+            port,
+            answered: false,
+            _sigpipe: SigpipeIgnored::new(),
         })
+    }
+
+    /// `ssh-keygen -R` and `ssh` arguments naming this host as ssh's
+    /// known_hosts does (`[host]:port` off port 22).
+    fn host_hint(&self) -> (String, String) {
+        let name = self.host.rsplit('@').next().unwrap_or(&self.host);
+        match self.port {
+            Some(port) if port != 22 => (
+                format!("'[{name}]:{port}'"),
+                format!("-p {port} {}", self.host),
+            ),
+            _ => (name.to_string(), self.host.clone()),
+        }
     }
 
     /// The far side's exit status, if it ends within a second; else it is
@@ -226,9 +290,35 @@ impl SshPeer {
         };
         let msg = err.to_string();
         let code = status.and_then(|s| s.code());
+        let all = {
+            let kept = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+            String::from_utf8_lossy(&kept).into_owned()
+        };
+        let (known_host, ssh_args) = self.host_hint();
+        // ssh ends its last line with a period; these messages go on after it.
+        let said_end = said.trim_end_matches('.');
         match code {
+            Some(255) if HOST_KEY_SIGNS.iter().any(|s| all.contains(s)) => Error::new(format!(
+                "the remote's ssh host key is not trusted here, so nothing was sent \
+                 (ssh exit 255){said_end}. Runes never accepts a host key itself: check the \
+                 key's fingerprint with the server's owner, then add it to known_hosts \
+                 (`ssh {ssh_args}` once; if the key changed, first `ssh-keygen -R {known_host}`)"
+            )),
+            Some(255) if AUTH_SIGNS.iter().any(|s| all.contains(s)) => Error::new(format!(
+                "the remote refused this machine's ssh credentials (ssh exit 255){said_end}. \
+                 Check that `ssh {ssh_args}` logs in without a prompt (runes runs ssh with \
+                 BatchMode=yes: a key with a passphrase must be in ssh-agent) and that the \
+                 key is in the remote's authorized_keys"
+            )),
             Some(255) => Error::new(format!(
                 "cannot reach the remote: ssh failed (exit 255){said}"
+            )),
+            // Killed after the idle timeout without a word from the far side:
+            // ssh never got through (a listener that is not sshd, or a
+            // connection that hangs before ssh's banner).
+            None if !self.answered && msg.contains("(timeout)") => Error::new(format!(
+                "cannot reach the remote: no answer within {} s ({msg}){said}",
+                wire::idle_timeout().as_secs_f64()
             )),
             Some(126 | 127) => Error::new(format!(
                 "the far side has no runes: `{}` could not be run there (exit {}){said}",
@@ -269,7 +359,9 @@ impl Drop for SshPeer {
 impl Peer for SshPeer {
     fn hello(&mut self, store: Option<&StoreId>) -> Result<StoreId> {
         let r = self.wire.hello(store);
-        self.check(r)
+        let r = self.check(r);
+        self.answered |= r.is_ok();
+        r
     }
     fn state(&mut self) -> Result<LogPosition> {
         let r = self.wire.state();
@@ -319,9 +411,11 @@ impl Peer for SshPeer {
 pub fn connect(location: &Location, init: bool) -> Result<Box<dyn Peer>> {
     match location {
         Location::Local(path) => Ok(Box::new(Server::new(path, init))),
-        Location::Ssh { host, port, path } => Ok(Box::new(SshPeer::spawn(&ssh_command(
-            host, *port, path, init,
-        ))?)),
+        Location::Ssh { host, port, path } => Ok(Box::new(SshPeer::spawn(
+            &ssh_command(host, *port, path, init),
+            host,
+            *port,
+        )?)),
     }
 }
 

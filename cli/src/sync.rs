@@ -2,8 +2,10 @@
 //! `serve --stdio` (rn-esd). Exit codes for pull, push and sync: 0 done and
 //! clean; 3 done, with conflicts left (here, or reported by the remote);
 //! 1 failure (the report says what did succeed), or, when the cause can be
-//! told: 4 the remote cannot be reached (ssh failed, or no store at its
-//! path), 5 the far side has no
+//! told: 4 the remote cannot be reached (ssh failed or got no answer, or
+//! no store at its path; error code `unreachable`, or `host-key` when ssh
+//! refused the host key, `auth` when the far side refused the credentials),
+//! 5 the far side has no
 //! `runes`, 6 the peer speaks another protocol version or holds another
 //! store, 7 the peer closed the connection, 8 the store has no remote.
 //! 2 is a usage error, as for every command (docs/schema.md, JSON output).
@@ -43,6 +45,10 @@ pub fn error_kind(msg: &str) -> (&'static str, i32) {
     let has = |s: &str| msg.contains(s);
     if has(NO_REMOTE) {
         ("no-remote", EXIT_NO_REMOTE)
+    } else if has("ssh host key is not trusted here") {
+        ("host-key", EXIT_UNREACHABLE)
+    } else if has("refused this machine's ssh credentials") {
+        ("auth", EXIT_UNREACHABLE)
     } else if has("cannot reach the remote") || has("no runes store at") {
         ("unreachable", EXIT_UNREACHABLE)
     } else if has("the far side has no runes") {
@@ -533,6 +539,14 @@ pub fn publish(store: Option<&str>, remote_name: &str) -> Result<()> {
     let (cfg, user_cfg, cwd) = load_context()?;
     let store = resolve_store_with_context(&cfg, &user_cfg, &cwd, store)?;
     let (name, url) = pick_remote(&store, Some(remote_name))?.expect("named");
+    // The far side creates the store as `<its home>/stores/<name>` and
+    // refuses any other name; refuse it here, before ssh carries it.
+    if let Location::Ssh { path, .. } = Location::parse(&url)? {
+        check_name(
+            "store name",
+            path.trim_end_matches('/').rsplit('/').next().unwrap_or(""),
+        )?;
+    }
     let mut report = Report {
         store: store.name.clone(),
         remote: name.clone(),
@@ -626,6 +640,14 @@ mod tests {
         );
         assert_eq!(error_kind("exchange: the peer closed the connection").1, 7);
         assert_eq!(error_kind("anything else"), ("error", 1));
+        assert_eq!(
+            error_kind("pull: the remote's ssh host key is not trusted here, so"),
+            ("host-key", 4)
+        );
+        assert_eq!(
+            error_kind("push: the remote refused this machine's ssh credentials (ssh"),
+            ("auth", 4)
+        );
         assert_eq!(
             error_kind("store 's' has no remote; add one").1,
             EXIT_NO_REMOTE
