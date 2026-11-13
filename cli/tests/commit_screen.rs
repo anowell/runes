@@ -251,3 +251,35 @@ fn a_draft_outside_a_bucket_is_never_recorded() {
         String::from_utf8_lossy(&listed.stderr)
     );
 }
+
+/// e2e-migration M8: an edit that fails for lack of an author writes
+/// nothing (one id and several).
+#[test]
+fn an_edit_without_an_author_writes_nothing() {
+    let h = Home::new("screen-no-author");
+    let (id, rel) = h.rune("Needs an author");
+    let (id2, rel2) = h.rune("Also");
+    let before = fs::read(h.store().join(&rel)).unwrap();
+    let before2 = fs::read(h.store().join(&rel2)).unwrap();
+    for args in [
+        vec!["edit", id.as_str(), "--label", "oops"],
+        vec!["edit", id.as_str(), id2.as_str(), "--label", "oops"],
+    ] {
+        let mut cmd = h.env.runes();
+        cmd.env_remove("RUNES_USER");
+        cmd.env("CLAUDECODE", "1");
+        let out = cmd.args(&args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("No author configured"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read(h.store().join(&rel)).unwrap(), before, "{args:?}");
+        assert_eq!(
+            fs::read(h.store().join(&rel2)).unwrap(),
+            before2,
+            "{args:?}"
+        );
+    }
+}

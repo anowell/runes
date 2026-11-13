@@ -4572,6 +4572,11 @@ fn run_edit(args: EditArgs) -> Result<()> {
     }
     let id = ids.into_iter().next().expect("one id");
     let (cfg, user_cfg, cwd) = load_context()?;
+    // An edit that will be recorded needs an author: fail before writing
+    // anything (e2e-migration M8).
+    if !no_commit {
+        resolve_commit_author(&user_cfg, None)?;
+    }
     // Flag and file edits read, rewrite and record under the write lock; an
     // editor session must not hold it, and takes it to save (below).
     let (store, path, mut lock) = if edit {
@@ -4842,6 +4847,9 @@ fn run_bulk_edit(
     message: Option<&str>,
 ) -> Result<()> {
     let (cfg, user_cfg, cwd) = load_context()?;
+    if !no_commit {
+        resolve_commit_author(&user_cfg, None)?;
+    }
     let states = user_cfg.state_config()?;
     let mut by_store: Vec<(Store, Vec<String>)> = Vec::new();
     for id in ids {

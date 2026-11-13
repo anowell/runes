@@ -205,14 +205,21 @@ pub fn describe(
         }
     );
     out.push_str(&uncommitted_lines(history, wc, stale_before));
-    let _ = writeln!(
-        out,
-        "config: the definition of store '{}' loses its `backend` key ({})",
-        params.name,
-        params
-            .config
-            .map_or("no global config".into(), |p| p.display().to_string())
-    );
+    let _ = match params.config {
+        Some(config) if defines_backend(config, params.name) => writeln!(
+            out,
+            "config: the definition of store '{}' loses its `backend` key ({})",
+            params.name,
+            config.display()
+        ),
+        Some(config) => writeln!(
+            out,
+            "config: unchanged (no `backend` key for store '{}' in {})",
+            params.name,
+            config.display()
+        ),
+        None => writeln!(out, "config: unchanged (no global config)"),
+    };
     if !refused.is_empty() {
         let _ = writeln!(
             out,
@@ -224,6 +231,24 @@ pub fn describe(
         }
     }
     out
+}
+
+/// Whether the config file defines a `backend` for store `name`
+/// (e2e-migration M3: a discovered store may have no definition at all).
+fn defines_backend(config: &Path, name: &str) -> bool {
+    let Ok(text) = fs::read_to_string(config) else {
+        return false;
+    };
+    let Ok(doc) = text.parse::<kdl::KdlDocument>() else {
+        return true;
+    };
+    doc.nodes().iter().any(|node| {
+        node.name().value() == "store"
+            && node.entries().first().and_then(|e| e.value().as_string()) == Some(name)
+            && node
+                .children()
+                .is_some_and(|c| c.nodes().iter().any(|n| n.name().value() == "backend"))
+    })
 }
 
 /// One line per uncommitted path, with its kind and what each

@@ -544,3 +544,32 @@ fn cli_rollback_after_a_finished_conversion() {
     );
     assert_migrated(&s);
 }
+
+/// e2e-migration M3: the plan names a config change only when the config
+/// defines the store's backend.
+#[test]
+fn cli_migrate_config_line_follows_the_config() {
+    let s = setup("migrate-config-line");
+    let out = run(
+        &s,
+        &["store", "doctor", "proj", "--from-jj", "--dry-run"],
+        None,
+    );
+    assert!(
+        text(&out).contains("loses its `backend` key"),
+        "{}",
+        text(&out)
+    );
+    fs::write(&s.config, "user {\n    email ann@example.com\n}\n").unwrap();
+    let out = run(
+        &s,
+        &["store", "doctor", "proj", "--from-jj", "--dry-run"],
+        None,
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains("config: unchanged (no `backend` key"),
+        "{}",
+        text(&out)
+    );
+}
