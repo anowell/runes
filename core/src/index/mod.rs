@@ -43,8 +43,9 @@ use std::time::Duration;
 
 /// Bumped when the layout changes; any other version is rebuilt. v5: the
 /// index of rn-xzr (checkpoint, drift columns, history, identities,
-/// conflict rows).
-pub const SCHEMA_VERSION: i64 = 5;
+/// conflict rows). v6: `rune_links` (relations and milestone targets, for
+/// backlinks and reference rewrites, rn-eg2).
+pub const SCHEMA_VERSION: i64 = 6;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -272,11 +273,11 @@ fn validity(conn: &Connection, root: &Path) -> Validity {
         }
         let tables: i64 = conn.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN
-             ('meta', 'runes', 'rune_deps', 'rune_fts', 'changes', 'history', 'identities')",
+             ('meta', 'runes', 'rune_deps', 'rune_links', 'rune_fts', 'changes', 'history', 'identities')",
             [],
             |r| r.get(0),
         )?;
-        if tables != 7 {
+        if tables != 8 {
             return Ok(Validity::Stale);
         }
         let stored: Option<String> = conn
@@ -480,6 +481,7 @@ CREATE TABLE runes (
   recorded TEXT
 );
 CREATE TABLE rune_deps (rune INTEGER NOT NULL, dep_id TEXT NOT NULL, PRIMARY KEY (rune, dep_id)) WITHOUT ROWID;
+CREATE TABLE rune_links (rune INTEGER NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY (rune, kind, target)) WITHOUT ROWID;
 CREATE VIRTUAL TABLE rune_fts USING fts5(title, body);
 CREATE TABLE changes (
   seq INTEGER PRIMARY KEY,
@@ -503,12 +505,14 @@ CREATE INDEX idx_runes_touched ON runes(touched DESC, id, path);
 CREATE INDEX idx_runes_scope ON runes(project, archived, state, conflict);
 CREATE INDEX idx_runes_assignee ON runes(assignee);
 CREATE INDEX idx_rune_deps_dep ON rune_deps(dep_id);
+CREATE INDEX idx_rune_links_target ON rune_links(target);
 ";
 
 const DROP: &str = "
 DROP TABLE IF EXISTS meta;
 DROP TABLE IF EXISTS runes;
 DROP TABLE IF EXISTS rune_deps;
+DROP TABLE IF EXISTS rune_links;
 DROP TABLE IF EXISTS rune_fts;
 DROP TABLE IF EXISTS changes;
 DROP TABLE IF EXISTS history;
@@ -686,6 +690,7 @@ struct Inserter<'c> {
     row: rusqlite::Statement<'c>,
     fts: rusqlite::Statement<'c>,
     dep: rusqlite::Statement<'c>,
+    link: rusqlite::Statement<'c>,
 }
 
 impl<'c> Inserter<'c> {
@@ -698,6 +703,9 @@ impl<'c> Inserter<'c> {
             )?,
             fts: conn.prepare("INSERT INTO rune_fts (rowid, title, body) VALUES (?1, ?2, ?3)")?,
             dep: conn.prepare("INSERT OR IGNORE INTO rune_deps (rune, dep_id) VALUES (?1, ?2)")?,
+            link: conn.prepare(
+                "INSERT OR IGNORE INTO rune_links (rune, kind, target) VALUES (?1, ?2, ?3)",
+            )?,
         })
     }
 
@@ -752,6 +760,12 @@ impl<'c> Inserter<'c> {
         for dep in &e.deps {
             self.dep.execute(params![rowid, dep])?;
         }
+        for (kind, target) in &e.relations {
+            self.link.execute(params![rowid, kind, target])?;
+        }
+        if let Some(milestone) = &e.milestone {
+            self.link.execute(params![rowid, "milestone", milestone])?;
+        }
         Ok(rowid)
     }
 }
@@ -795,6 +809,7 @@ const OLD_COLS: &str = "SELECT rowid, id, path, vertex, recorded FROM runes";
 fn delete_row(conn: &Connection, rowid: i64) -> Result<()> {
     conn.execute("DELETE FROM rune_fts WHERE rowid = ?1", [rowid])?;
     conn.execute("DELETE FROM rune_deps WHERE rune = ?1", [rowid])?;
+    conn.execute("DELETE FROM rune_links WHERE rune = ?1", [rowid])?;
     conn.execute("DELETE FROM runes WHERE rowid = ?1", [rowid])?;
     Ok(())
 }
@@ -1571,6 +1586,40 @@ pub fn renamed(store: &Store, old_id: &str) -> Result<Option<(String, PathBuf)>>
         .query_row([&id], |r| r.get(0))
         .optional()?;
     Ok(path.map(|p| (id, PathBuf::from(p))))
+}
+
+/// A reference to a rune from another rune of the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Referrer {
+    /// The referring rune's id.
+    pub id: String,
+    /// Its file, store-relative.
+    pub path: String,
+    /// How it refers: `dep`, `milestone`, or a relation kind (`blocks`,
+    /// `supersedes`, ...), as written in the referrer.
+    pub kind: String,
+}
+
+/// Every rune whose frontmatter names `id` in `dep`, `milestone` or
+/// `relations`, by id then kind (rn-eg2: backlinks and the candidates of
+/// [`crate::refs::rewrite`]). Rows match what was last ingested; the caller
+/// re-reads each file before acting on it.
+pub fn referrers(store: &Store, id: &str) -> Result<Vec<Referrer>> {
+    let index = get(store)?;
+    let mut stmt = index.conn.prepare_cached(
+        "SELECT r.id, r.path, 'dep' FROM rune_deps d JOIN runes r ON r.rowid = d.rune WHERE d.dep_id = ?1
+         UNION
+         SELECT r.id, r.path, l.kind FROM rune_links l JOIN runes r ON r.rowid = l.rune WHERE l.target = ?1
+         ORDER BY 1, 3, 2",
+    )?;
+    let rows = stmt.query_map([id], |r| {
+        Ok(Referrer {
+            id: r.get(0)?,
+            path: r.get(1)?,
+            kind: r.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// The changes of the file at `rel`, newest first, from the history index

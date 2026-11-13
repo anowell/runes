@@ -7,6 +7,7 @@ pub mod identity;
 pub mod layout;
 pub mod model;
 pub mod paths;
+pub mod refs;
 pub mod schema;
 pub mod state;
 

@@ -73,6 +73,9 @@ pub struct Entry {
     pub archived: bool,
     pub conflict: i64,
     pub deps: Vec<String>,
+    /// `(kind, target)` of each relation.
+    pub relations: Vec<(String, String)>,
+    pub milestone: Option<String>,
     /// What full-text search sees besides the title.
     pub body: String,
 }
@@ -134,6 +137,8 @@ pub fn entry(rel: &str, text: &str) -> Entry {
             labels: doc.labels,
             conflict: if markers { MARKERS } else { CLEAN },
             deps: doc.deps,
+            relations: doc.relations,
+            milestone: doc.milestone,
             body: doc.body,
         },
         Err(_) => {
