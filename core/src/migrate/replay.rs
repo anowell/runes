@@ -153,6 +153,7 @@ impl<'a> Replayer<'a> {
             message: commit.message.clone(),
             authors: authors(&commit.author_name, &commit.author_email, person),
             batch: None,
+            timestamp: None,
         };
         self.engine
             .record_dated(&self.lock, &paths, &meta, commit.secs)

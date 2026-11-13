@@ -2,11 +2,13 @@
 //! the old id in the store's other runes are rewritten, and recorded in the
 //! move's own change.
 
-use crate::{engine_for, record_identity, resolve_commit_author, store_relative};
+use crate::authors::{self, CommitAuthor};
+use crate::{
+    engine_for, mailmap_to_record, record_identity, resolve_commit_author, store_relative,
+};
 use runes_core::cache;
 use runes_core::config::Store;
-use runes_core::engine::{self, ChangeMeta};
-use runes_core::identity::Identity;
+use runes_core::engine::ChangeMeta;
 use runes_core::{layout, refs, Result};
 use std::path::{Path, PathBuf};
 
@@ -89,8 +91,8 @@ pub fn record_move(
     }
     rels.extend(rewritten.recorded.iter().cloned());
     let message = user_message.unwrap_or(default_message);
-    let (name, email) = resolve_commit_author(user_cfg, None)?;
-    record_together(store, &rels, message, &name, &email)?;
+    let author = resolve_commit_author(user_cfg, None)?;
+    record_together(store, &rels, message, &author)?;
     Ok(true)
 }
 
@@ -99,18 +101,14 @@ fn record_together(
     store: &Store,
     rels: &[PathBuf],
     message: &str,
-    name: &str,
-    email: &str,
+    author: &CommitAuthor,
 ) -> Result<()> {
     let engine = engine_for(store)?;
     let lock = engine.lock_write()?;
-    record_identity(store, &Identity::from_parts(name, email))?;
+    record_identity(store, &author.person())?;
     let mut group = rels.to_vec();
-    let mailmap = PathBuf::from(runes_core::identity::MAILMAP_FILE);
-    if runes_core::identity::Mailmap::path(&store.path).exists()
-        && engine.is_modified(&mailmap).unwrap_or(true)
-    {
-        group.push(mailmap);
+    if mailmap_to_record(store, &engine, &lock)? {
+        group.push(PathBuf::from(runes_core::identity::MAILMAP_FILE));
     }
     let mut dirs: Vec<&Path> = rels.iter().filter_map(|p| p.parent()).collect();
     dirs.sort();
@@ -118,8 +116,16 @@ fn record_together(
     for dir in dirs {
         layout::prepare_dir(&engine, &lock, dir)?;
     }
-    let meta = ChangeMeta::new(message, engine::Author::new(name, email));
-    let recorded = engine.record(&lock, &group, &meta)?;
+    let (authors, claim) = authors::change_authors(store, &engine, &lock, author)?;
+    let meta = ChangeMeta {
+        message: message.to_string(),
+        authors,
+        batch: None,
+        timestamp: None,
+    };
+    let mut groups: Vec<(Vec<PathBuf>, ChangeMeta)> = claim.into_iter().collect();
+    groups.push((group, meta));
+    let recorded = engine.record_each(&lock, &groups)?.pop().flatten();
     drop(lock);
     let when = recorded.is_some().then(crate::now_epoch_secs);
     cache::refresh(store, rels, when)

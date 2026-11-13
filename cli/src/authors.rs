@@ -4,9 +4,7 @@
 use runes_core::authorship::keys::{load_claims, machine_label, KeyClaim, PersonKeys, CLAIMS_DIR};
 use runes_core::authorship::{self, session, sshsig::PublicKey};
 use runes_core::config::Store;
-use runes_core::engine::{
-    self, ChangeHash, ChangeInfo, ChangeMeta, Engine, KnownKeys, Verdict, WriteLock,
-};
+use runes_core::engine::{self, ChangeHash, ChangeMeta, Engine, KnownKeys, Verdict, WriteLock};
 use runes_core::identity::{Identity, UserDisplay};
 use runes_core::paths::runes_home;
 use runes_core::Result;
@@ -14,6 +12,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use runes_core::engine::store_paths::CLAIMS_DIR_TIMESTAMP;
 
@@ -100,6 +99,7 @@ fn claim_group(
         message: format!("Key of {}", person.canonical()),
         authors: authors.to_vec(),
         batch: None,
+        timestamp: None,
     };
     Ok(Some((vec![rel], meta)))
 }
@@ -139,6 +139,48 @@ impl Verification {
     }
 }
 
+/// A change's signature state, checked the first time it is asked for:
+/// `show` attributes many changes and shows the state of a few.
+#[derive(Clone)]
+pub struct LazyVerification {
+    check: Option<(Rc<Claims>, Option<ChangeHash>)>,
+    cell: OnceCell<Verification>,
+}
+
+impl LazyVerification {
+    /// The state of change `hash` (`None`: not a change hash) against
+    /// `claims`.
+    pub fn new(claims: &Rc<Claims>, hash: Option<ChangeHash>) -> Self {
+        Self {
+            check: Some((claims.clone(), hash)),
+            cell: OnceCell::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn known(state: Verification) -> Self {
+        Self {
+            check: None,
+            cell: OnceCell::from(state),
+        }
+    }
+
+    pub fn get(&self) -> &Verification {
+        self.cell.get_or_init(|| match &self.check {
+            Some((claims, Some(hash))) => claims.verify(*hash),
+            _ => Verification::Invalid("not a change hash".to_string()),
+        })
+    }
+}
+
+impl std::fmt::Debug for LazyVerification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("LazyVerification")
+            .field(&self.cell.get())
+            .finish()
+    }
+}
+
 /// The store's key claims, read once and only if a change needs them, and
 /// the signature check that trusts them.
 pub struct Claims {
@@ -173,9 +215,9 @@ impl Claims {
         self.map().get(key).map(|c| c.person.clone())
     }
 
-    /// Who `info` is attributed to: (name, email, agent).
-    pub fn attribute(&self, info: &ChangeInfo) -> authorship::Attribution {
-        authorship::attribute(&info.authors, &|key| self.person(key))
+    /// Who a change with these author entries is attributed to.
+    pub fn attribute(&self, authors: &[engine::Author]) -> authorship::Attribution {
+        authorship::attribute(authors, &|key| self.person(key))
     }
 
     /// The signature state of change `hash`, against the keys the store's

@@ -18,6 +18,7 @@
 //!   it commits. A process killed in between leaves at most an orphan change
 //!   file and the edit still on disk, which the next record picks up.
 
+use crate::identity::MAILMAP_FILE;
 use crate::{Error, Result};
 use pc::change::{
     Atom, Author as PcAuthor, Change, ChangeHeader, Hashed, Hunk, NewVertex, Offsets,
@@ -44,6 +45,13 @@ pub mod diff;
 pub use diff::{DiffHunk, DiffLine, FileDiff};
 mod feed;
 pub use feed::{history_walks, FedChange, Feed};
+pub mod change_file;
+mod exchange;
+mod signatures;
+pub mod store_paths;
+pub use change_file::MAX_CHANGE_BYTES;
+pub use exchange::{is_state, process_alive, Applied, LogPage, Received};
+pub use signatures::{change_file_authors, verify_change_file, Invalid, KnownKeys, Verdict};
 
 /// The engine pinned by this build (rn-j5m). Benchmark fixtures are cached
 /// per engine version, so bump it with the dependency.
@@ -53,12 +61,16 @@ const DOT_DIR: &str = ".pijul";
 const CHANNEL: &str = "main";
 const LOCK_FILE: &str = "runes.lock";
 /// Author of Runes' own bookkeeping changes (rn-a2j).
-const RUNES_AUTHOR: &str = "runes";
+pub const RUNES_AUTHOR: &str = "runes";
 const ROOT_MESSAGE: &str = "runes: store root";
 /// Messages of Runes' own bookkeeping changes (store root, project and
 /// bucket directories) start with this; with author `runes` alone they are
 /// left out of the log.
 const BOOKKEEPING_PREFIX: &str = "runes: ";
+/// The local list of changes recorded in this store, under `.pijul`.
+const RECORDED_HERE: &str = "runes-recorded";
+/// The local list of drafts left behind by a pull, under `.pijul`.
+const DRAFTS_BEHIND: &str = "runes-drafts-behind";
 
 fn channel_name() -> pc::small_string::SmallString {
     pc::small_string::SmallString::from_str(CHANNEL)
@@ -100,11 +112,16 @@ impl std::fmt::Display for ChangeHash {
     }
 }
 
-/// One author entry of a change.
+/// One author entry of a change: a map of text fields inside the change
+/// hash. `name`, `email` and `key` (an ed25519 public key as Pijul writes
+/// it) have fields of their own; any other field is in `extra`
+/// (`crate::authorship` names them).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Author {
     pub name: String,
     pub email: String,
+    pub key: String,
+    pub extra: BTreeMap<String, String>,
 }
 
 impl Author {
@@ -112,30 +129,47 @@ impl Author {
         Self {
             name: name.into(),
             email: email.into(),
+            ..Self::default()
         }
     }
 
+    /// The author of Runes' own bookkeeping changes: exactly `{name =
+    /// "runes"}`, never signed, so every replica builds the same change.
+    pub fn runes() -> Self {
+        Self::new(RUNES_AUTHOR, "")
+    }
+
     fn to_pijul(&self) -> PcAuthor {
-        let mut map = BTreeMap::new();
-        map.insert("name".to_string(), self.name.clone());
-        if !self.email.is_empty() {
-            map.insert("email".to_string(), self.email.clone());
+        let mut map = self.extra.clone();
+        for (field, value) in [
+            ("name", &self.name),
+            ("email", &self.email),
+            ("key", &self.key),
+        ] {
+            if !value.is_empty() {
+                map.insert(field.to_string(), value.clone());
+            }
         }
         PcAuthor(map)
     }
 
     fn from_pijul(author: &PcAuthor) -> Self {
-        let get = |k: &str| author.0.get(k).cloned().unwrap_or_default();
-        let email = get("email");
-        let mut name = get("name");
+        let mut extra = author.0.clone();
+        let mut take = |k: &str| extra.remove(k).unwrap_or_default();
+        let (mut name, email, key) = (take("name"), take("email"), take("key"));
         if name.is_empty() {
             name = if email.is_empty() {
-                get("key")
+                key.clone()
             } else {
                 email.clone()
             };
         }
-        Self { name, email }
+        Self {
+            name,
+            email,
+            key,
+            extra,
+        }
     }
 }
 
@@ -287,10 +321,10 @@ fn dot_dir(root: &Path) -> PathBuf {
 }
 
 /// The message for a store that still uses jj, named as the config names it
-/// (or by its path). Converting it is rn-uf6, not in this build.
+/// (or by its path). The conversion is `store doctor --from-jj` (rn-uf6).
 pub fn jj_store_message(store: &str) -> String {
     format!(
-        "This store uses jj: `{store}` is not convertible with this build (rn-uf6); use the previous runes binary for it."
+        "This store uses jj: `{store}` needs a one-time conversion with `runes store doctor <store> --from-jj`, in a build with the `migrate-jj` feature (README, \"Converting a jj store\")."
     )
 }
 
@@ -413,7 +447,7 @@ fn fixed_header(message: &str, secs: i64) -> ChangeHeader {
         message: message.to_string(),
         description: None,
         timestamp: timestamp(secs),
-        authors: vec![Author::new(RUNES_AUTHOR, "").to_pijul()],
+        authors: vec![Author::runes().to_pijul()],
     }
 }
 
@@ -450,22 +484,30 @@ const DIR_INODE_POS: u64 = 1;
 /// directory whose inode is `parent`: the shape pijul-core's record gives a
 /// folder, with permissions 0o100 (only that bit enters the hash, so the
 /// umask does not matter). Ported from the WP0.5 spike (`dir_change`).
-fn dir_change(
+/// With `file` (its encoding), an empty file instead: the shape record
+/// gives an empty text file (an empty contents block before the name,
+/// permission bit 0o100 clear).
+fn entry_change(
     parent: Position<Option<Hash>>,
     name: &str,
     path: &str,
     header: ChangeHeader,
+    file: Option<pc::Encoding>,
 ) -> Change {
     let cp = |x: u64| ChangePosition(x.into());
     let mut contents = vec![0u8];
     let inode_pos = cp(contents.len() as u64);
     debug_assert_eq!(contents.len() as u64, DIR_INODE_POS);
     contents.push(0);
+    let is_dir = file.is_none();
+    if !is_dir {
+        contents.push(0);
+    }
     let name_start = cp(contents.len() as u64);
     FileMetadata {
-        metadata: InodeMetadata::new(0o100, true),
+        metadata: InodeMetadata::new(if is_dir { 0o100 } else { 0 }, is_dir),
         basename: name,
-        encoding: None,
+        encoding: file.clone(),
     }
     .write(&mut contents);
     let name_end = cp(contents.len() as u64);
@@ -492,7 +534,7 @@ fn dir_change(
         }),
         contents: None,
         path: path.to_string(),
-        encoding: None,
+        encoding: file,
     };
     let deps = parent
         .change
@@ -502,11 +544,76 @@ fn dir_change(
     fixed_change(header, deps, hunk, contents)
 }
 
-/// Whether a change is Runes' own bookkeeping (store root, project or bucket
-/// directory): author `runes` alone and a `runes: ` message.
-fn is_bookkeeping(info: &ChangeInfo) -> bool {
+/// Whether a change's header claims to be Runes' own bookkeeping: author
+/// `runes` alone and a `runes: ` message. A claim only; see
+/// [`is_genuine_bookkeeping`].
+fn claims_bookkeeping(info: &ChangeInfo) -> bool {
     info.message.starts_with(BOOKKEEPING_PREFIX)
-        && matches!(&info.authors[..], [a] if a.name == RUNES_AUTHOR && a.email.is_empty())
+        && matches!(&info.authors[..], [a] if *a == Author::runes())
+}
+
+/// Whether `change`, named `hash`, is byte for byte a change Runes builds
+/// itself (rn-zoy review finding 4): a store root, or a directory change made
+/// by [`Engine::ensure_dir`]. It is rebuilt from what it says (its message,
+/// timestamp, path, dependency, and for a root its store id) and the hashes
+/// compared, so a content change authored `runes` never passes. A directory
+/// change must also be one Runes makes in a store of epoch `epoch_year`:
+/// its path, message and timestamp those [`store_paths::bookkeeping_entry`]
+/// gives (rn-esd review finding 11), so no peer can pass off a directory of
+/// its choosing, or a canonical one at another time, as bookkeeping.
+pub(crate) fn is_genuine_bookkeeping(change: &Change, hash: &Hash, epoch_year: i16) -> bool {
+    let header = &change.hashed.header;
+    let runes = Author::runes().to_pijul();
+    if header.authors != [runes] || !header.message.starts_with(BOOKKEEPING_PREFIX) {
+        return false;
+    }
+    let rebuilt = match (
+        change.hashed.changes.as_slice(),
+        &change.hashed.dependencies[..],
+    ) {
+        ([Hunk::AddRoot { .. }], []) => {
+            let Ok(bytes) = <[u8; 32]>::try_from(change.contents.as_slice()) else {
+                return false;
+            };
+            let year = header.timestamp.to_zoned(jiff::tz::TimeZone::UTC).year();
+            root_change(&StoreId::new(bytes, year))
+        }
+        (
+            [Hunk::FileAdd {
+                path,
+                add_name: Atom::NewVertex(name),
+                encoding,
+                ..
+            }],
+            [dep],
+        ) => {
+            let canonical = store_paths::bookkeeping_entry(path, epoch_year);
+            if canonical != Some((header.message.clone(), header.timestamp.as_second())) {
+                return false;
+            }
+            let basename = path.rsplit('/').next().unwrap_or_default();
+            // The parent's inode position is whatever the hunk names; the
+            // rebuilt change must still match it byte for byte.
+            let parent = match name.up_context.as_slice() {
+                [p] if p.change == Some(*dep) => *p,
+                _ => return false,
+            };
+            // `.mailmap` is the one file; every other entry a directory.
+            let file = (path == MAILMAP_FILE).then(|| encoding.clone()).flatten();
+            if (path == MAILMAP_FILE) != file.is_some() {
+                return false;
+            }
+            entry_change(
+                parent,
+                basename,
+                path,
+                fixed_header(&header.message, header.timestamp.as_second()),
+                file,
+            )
+        }
+        _ => return false,
+    };
+    rebuilt.hash().ok().as_ref() == Some(hash)
 }
 
 /// Paths a change touches, from its hunks.
@@ -535,12 +642,26 @@ fn change_paths(change: &Change) -> Vec<String> {
 }
 
 /// Collects a file's output as lines tagged with the change that introduced
-/// them.
-#[derive(Default)]
+/// them. Its bytes are exactly what pijul-core's working-copy output writes
+/// for the file (`vertex_buffer::ConflictsWriter`, which is private to it),
+/// conflict markers included, so "the file on disk is what the pristine
+/// outputs" is a byte comparison even for a conflicted file (rn-esd review
+/// finding 2a). `output_matches_pijul` pins this to the engine version.
 struct LineCapture {
     text: Vec<u8>,
     /// (byte offset where a vertex's bytes start, its change).
     starts: Vec<(usize, ChangeId)>,
+    new_line: bool,
+}
+
+impl Default for LineCapture {
+    fn default() -> Self {
+        Self {
+            text: Vec::new(),
+            starts: Vec::new(),
+            new_line: true,
+        }
+    }
 }
 
 impl VertexBuffer for LineCapture {
@@ -556,6 +677,9 @@ impl VertexBuffer for LineCapture {
         let mut buf = vec![0; key.end - key.start];
         contents(&mut buf)?;
         self.starts.push((self.text.len(), key.change));
+        if !buf.is_empty() {
+            self.new_line = buf.ends_with(b"\n");
+        }
         self.text.extend_from_slice(&buf);
         Ok(())
     }
@@ -563,11 +687,28 @@ impl VertexBuffer for LineCapture {
     fn output_conflict_marker<C: ChangeStore>(
         &mut self,
         marker: &str,
-        _id: usize,
-        _sides: Option<(&C, &[&Hash])>,
+        id: usize,
+        sides: Option<(&C, &[&Hash])>,
     ) -> std::result::Result<(), std::io::Error> {
+        use std::io::Write;
+        if !self.new_line {
+            self.text.push(b'\n');
+        }
         self.starts.push((self.text.len(), ChangeId::ROOT));
-        self.text.extend_from_slice(marker.as_bytes());
+        write!(self.text, "{marker} {id}")?;
+        if let Some((changes, sides)) = sides {
+            for side in sides {
+                let h = side.to_base32();
+                write!(
+                    self.text,
+                    " [{} {}]",
+                    h.split_at(8).0,
+                    pc::vertex_buffer::change_message(changes, side)
+                )?;
+            }
+        }
+        self.text.push(b'\n');
+        self.new_line = true;
         Ok(())
     }
 }
@@ -875,15 +1016,42 @@ impl Engine {
         _lock: &WriteLock,
         groups: &[(Vec<PathBuf>, ChangeMeta)],
     ) -> Result<Vec<Option<ChangeHash>>> {
+        self.check_drafts_behind(groups.iter().flat_map(|(paths, _)| paths))?;
         let (txn, channel) = self.txn()?;
         let wc = WorkingCopy::from_root(&self.root);
         let mut out = Vec::new();
         for (paths, meta) in groups {
             out.push(self.record_group(&txn, &channel, &wc, paths, meta)?);
         }
+        // Before the commit: a hash noted for a change that never lands is
+        // harmless, a change that lands unnoted would never be signed.
+        self.note_recorded_here(out.iter().flatten())?;
         crash_point("before-commit");
         e!("commit", txn.commit())?;
         crash_point("after-commit");
+        Ok(out)
+    }
+
+    /// [`Engine::record`] with the change dated `secs` (seconds since the
+    /// epoch) instead of now: for replaying history that keeps its dates
+    /// (the jj migration, rn-uf6). The change is not noted as recorded
+    /// here, so a later push never signs it: nobody signed that history.
+    pub fn record_dated(
+        &self,
+        _lock: &WriteLock,
+        paths: &[PathBuf],
+        meta: &ChangeMeta,
+        secs: i64,
+    ) -> Result<Option<ChangeHash>> {
+        self.check_drafts_behind(paths.iter())?;
+        let (txn, channel) = self.txn()?;
+        let wc = WorkingCopy::from_root(&self.root);
+        let meta = ChangeMeta {
+            timestamp: Some(secs),
+            ..meta.clone()
+        };
+        let out = self.record_group(&txn, &channel, &wc, paths, &meta)?;
+        e!("commit", txn.commit())?;
         Ok(out)
     }
 
@@ -1221,8 +1389,10 @@ impl Engine {
     }
 
     fn info(&self, hash: Hash, with_paths: bool) -> Result<ChangeInfo> {
+        let damaged =
+            |e: &dyn std::fmt::Display| self.note_damaged(ChangeHash(hash), &e.to_string());
         let (header, deps, paths) = if with_paths {
-            let change = e!("read change", self.changes.get_change(&hash))?;
+            let change = self.changes.get_change(&hash).map_err(|e| damaged(&e))?;
             let paths = change_paths(&change);
             (
                 change.hashed.header.clone(),
@@ -1230,21 +1400,24 @@ impl Engine {
                 paths,
             )
         } else {
-            let header = e!("read change header", self.changes.get_header(&hash))?;
+            let header = self.changes.get_header(&hash).map_err(|e| damaged(&e))?;
             (header, Vec::new(), Vec::new())
         };
+        // Messages and paths may come from any peer: control characters are
+        // escaped here, before anything shows them (rn-esd review finding 10).
+        use crate::authorship::{escape, escape_lines};
         Ok(ChangeInfo {
             hash: ChangeHash(hash),
             authors: header.authors.iter().map(Author::from_pijul).collect(),
             timestamp: header.timestamp.as_second(),
-            message: header.message,
+            message: escape_lines(&header.message),
             deps: deps.into_iter().map(ChangeHash).collect(),
-            paths,
+            paths: paths.iter().map(|p| escape(p)).collect(),
             batch: header
                 .description
                 .as_deref()
                 .and_then(|d| d.strip_prefix("batch "))
-                .map(str::to_string),
+                .map(escape),
         })
     }
 
@@ -1269,11 +1442,22 @@ impl Engine {
         let mut out = Vec::new();
         for hash in hashes {
             let info = self.info(hash, with_paths)?;
-            if !is_bookkeeping(&info) {
+            if !(claims_bookkeeping(&info) && self.is_bookkeeping(info.hash)?) {
                 out.push(info);
             }
         }
         Ok(out)
+    }
+
+    /// Whether change `hash` is one of Runes' own bookkeeping changes, as
+    /// Runes would build it (see [`is_genuine_bookkeeping`]).
+    pub fn is_bookkeeping(&self, hash: ChangeHash) -> Result<bool> {
+        let change = e!("read change", self.changes.get_change(&hash.0))?;
+        Ok(is_genuine_bookkeeping(
+            &change,
+            &hash.0,
+            self.store_id()?.epoch_year,
+        ))
     }
 
     /// The store's id, read back from its root change (the first change of
@@ -1340,15 +1524,49 @@ impl Engine {
     /// the write lock serializes applying it.
     pub fn ensure_dir(
         &self,
-        _lock: &WriteLock,
+        lock: &WriteLock,
         path: &Path,
         message: &str,
         secs: i64,
     ) -> Result<ChangeHash> {
+        self.ensure_entry(lock, path, message, secs, None)
+    }
+
+    /// [`Engine::ensure_dir`] for a text file: the change creating `path`
+    /// empty (UTF-8), the same on every replica, so two replicas that
+    /// both write the file first edit one file (an order conflict, shown
+    /// with markers) instead of each adding their own (a name conflict,
+    /// one side hidden; rn-esd review finding 8). A file already on disk
+    /// keeps its text, recorded later as an edit of the empty file.
+    pub fn ensure_file(
+        &self,
+        lock: &WriteLock,
+        path: &Path,
+        message: &str,
+        secs: i64,
+    ) -> Result<ChangeHash> {
+        let utf8: pc::Encoding =
+            serde_json::from_str("\"UTF-8\"").map_err(|e| Error::new(format!("encoding: {e}")))?;
+        self.ensure_entry(lock, path, message, secs, Some(utf8))
+    }
+
+    fn ensure_entry(
+        &self,
+        _lock: &WriteLock,
+        path: &Path,
+        message: &str,
+        secs: i64,
+        file: Option<pc::Encoding>,
+    ) -> Result<ChangeHash> {
         let name = internal(path)?;
-        fs::create_dir_all(self.root.join(path))?;
+        let full = self.root.join(path);
+        if file.is_none() {
+            fs::create_dir_all(&full)?;
+        } else if !full.exists() {
+            fs::write(&full, "")?;
+        }
         {
-            // The common case, an existing directory, needs no write txn.
+            // The common case, an existing entry, needs no write txn.
             let (txn, _) = self.read_txn()?;
             if let Some(pos) = Self::file_vertex(&txn, &name)? {
                 let hash: Hash = e!("external", txn.read().get_external(&pos.change))?.into();
@@ -1382,7 +1600,8 @@ impl Engine {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let mut change = dir_change(parent, &basename, &name, fixed_header(message, secs));
+        let is_dir = file.is_none();
+        let mut change = entry_change(parent, &basename, &name, fixed_header(message, secs), file);
         let hash = e!(
             "save change",
             self.changes.save_change(&mut change, |_, _| Ok::<
@@ -1397,7 +1616,8 @@ impl Engine {
                 let mut t = txn.write();
                 match pc::fs::find_inode(&*t, &name) {
                     Ok(inode) => inode,
-                    Err(_) => e!("add dir", t.add_dir(&name, 0))?,
+                    Err(_) if is_dir => e!("add dir", t.add_dir(&name, 0))?,
+                    Err(_) => e!("add file", t.add_file(&name, 0))?,
                 }
             };
             let mut updates = HashMap::new();
@@ -1433,6 +1653,132 @@ impl Engine {
         }
         e!("commit", txn.commit())?;
         Ok(ChangeHash(hash))
+    }
+
+    /// Files whose unrecorded edit a pull kept while applying changes to the
+    /// file underneath it (store-relative). Recording such a draft as it is
+    /// would undo the pulled changes, so [`Engine::record_each`] refuses it
+    /// until the draft equals the recorded text again or is accepted with
+    /// [`Engine::accept_drafts_behind`]. Until fold (rn-ghj) merges drafts
+    /// over pulled changes, this is what keeps them from being lost.
+    pub fn drafts_behind(&self) -> Result<Vec<PathBuf>> {
+        match fs::read_to_string(dot_dir(&self.root).join(DRAFTS_BEHIND)) {
+            Ok(text) => Ok(text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(PathBuf::from)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn set_drafts_behind(&self, paths: &BTreeSet<PathBuf>) -> Result<()> {
+        let file = dot_dir(&self.root).join(DRAFTS_BEHIND);
+        if paths.is_empty() {
+            return match fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            };
+        }
+        let text: String = paths
+            .iter()
+            .map(|p| format!("{}\n", p.to_string_lossy()))
+            .collect();
+        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &file)?;
+        Ok(())
+    }
+
+    /// Mark `paths` as holding a draft behind pulled changes.
+    pub(crate) fn mark_drafts_behind(&self, _lock: &WriteLock, paths: &[PathBuf]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut all: BTreeSet<PathBuf> = self.drafts_behind()?.into_iter().collect();
+        all.extend(paths.iter().cloned());
+        self.set_drafts_behind(&all)
+    }
+
+    /// Accept the drafts at `paths` as they are now, over the pulled
+    /// changes beneath them: the next record of them may undo those changes.
+    pub fn accept_drafts_behind(&self, _lock: &WriteLock, paths: &[PathBuf]) -> Result<()> {
+        let mut all: BTreeSet<PathBuf> = self.drafts_behind()?.into_iter().collect();
+        let before = all.len();
+        for p in paths {
+            all.remove(p);
+        }
+        if all.len() != before {
+            self.set_drafts_behind(&all)?;
+        }
+        Ok(())
+    }
+
+    /// Refuse to record a draft that a pull left behind (see
+    /// [`Engine::drafts_behind`]); forget those whose file now matches the
+    /// recorded text or is gone.
+    fn check_drafts_behind<'a>(&self, paths: impl Iterator<Item = &'a PathBuf>) -> Result<()> {
+        let behind: BTreeSet<PathBuf> = self.drafts_behind()?.into_iter().collect();
+        if behind.is_empty() {
+            return Ok(());
+        }
+        let mut cleared = BTreeSet::new();
+        let mut refused = Vec::new();
+        for path in paths {
+            let rel = PathBuf::from(internal(path)?);
+            if !behind.contains(&rel) {
+                continue;
+            }
+            let disk = fs::read_to_string(self.root.join(&rel)).ok();
+            if disk.is_none() || disk == self.recorded_text(&rel)? {
+                cleared.insert(rel);
+            } else {
+                refused.push(rel.display().to_string());
+            }
+        }
+        if !cleared.is_empty() {
+            let rest = behind.difference(&cleared).cloned().collect();
+            self.set_drafts_behind(&rest)?;
+        }
+        if refused.is_empty() {
+            return Ok(());
+        }
+        Err(Error::new(format!(
+            "{} changed underneath your uncommitted edit: a pull applied changes to it \
+             after you began editing, and recording your edit as it is would undo them. \
+             The pulled text is what `runes diff` compares against. Fold the pulled \
+             changes into your edit (or discard your edit), then commit; to record your \
+             edit over them anyway, commit with --over-pulled.",
+            refused.join(", ")
+        )))
+    }
+
+    /// Note changes recorded in this store, so that only they are signed
+    /// at push: a change that arrived from a peer naming my key must never
+    /// get my signature. The list is local (under `.pijul`, never sent).
+    fn note_recorded_here<'a>(&self, hashes: impl Iterator<Item = &'a ChangeHash>) -> Result<()> {
+        let lines: String = hashes.map(|h| format!("{h}\n")).collect();
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dot_dir(&self.root).join(RECORDED_HERE))?;
+        std::io::Write::write_all(&mut f, lines.as_bytes())?;
+        Ok(())
+    }
+
+    /// Changes recorded in this store (see [`Engine::note_recorded_here`]).
+    pub fn recorded_here(&self) -> Result<BTreeSet<ChangeHash>> {
+        match fs::read_to_string(dot_dir(&self.root).join(RECORDED_HERE)) {
+            Ok(text) => Ok(text.lines().filter_map(ChangeHash::parse).collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Where the change file of `hash` lives in this store.

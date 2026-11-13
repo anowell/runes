@@ -2613,13 +2613,21 @@ fn quickstart_human_variant_opens_with_the_init_status() {
         "\u{2713} runes is initialized globally".to_string(),
         "\u{2713} repo is configured to use store \"proj\"".to_string(),
         format!("\u{2713} local:  {}", store_path.display()),
-        "\u{2717} remote: not configured".to_string(),
+        "\u{2717} remote: none".to_string(),
     ] {
         assert!(
             after.contains(&expected),
             "status after init missing {expected}: {after}"
         );
     }
+
+    // A remote, once added, is named with its URL (rn-esd).
+    let remote = home.join("elsewhere");
+    let remote = remote.to_str().unwrap();
+    runes_in(&home, &work, &["store", "remote", "add", "origin", remote]);
+    let with_remote = runes_in(&home, &work, &["quickstart", "--human"]);
+    let expected = format!("\u{2713} remote: origin {remote}");
+    assert!(with_remote.contains(&expected), "{with_remote}");
 }
 
 /// Test: bare `runes quickstart` picks the variant from the environment - an

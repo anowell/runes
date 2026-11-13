@@ -891,7 +891,12 @@ impl Engine {
         Ok(out)
     }
 
-    fn has_conflict(&self, txn: &super::Txn, channel: &super::Channel, path: &str) -> Result<bool> {
+    fn has_conflict<T: pc::TxnTExt>(
+        &self,
+        txn: &pc::ArcTxn<T>,
+        channel: &pc::ChannelRef<T>,
+        path: &str,
+    ) -> Result<bool> {
         let Some(pos) = Self::file_vertex(txn, path)? else {
             return Ok(false);
         };
@@ -913,7 +918,8 @@ impl Engine {
                 &all
             }
         };
-        let (txn, channel) = self.txn()?;
+        // A plain read: a read transaction, which never blocks a writer.
+        let (txn, channel) = self.read_txn()?;
         let mut out = Vec::new();
         for p in paths {
             if self.has_conflict(&txn, &channel, &internal(p)?)? {

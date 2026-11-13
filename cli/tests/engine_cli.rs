@@ -403,7 +403,7 @@ fn opening_jj_store_is_refused() {
         .unwrap();
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("This store uses jj: `old` is not convertible with this build"),
+        stderr(&out).contains("This store uses jj: `old` needs a one-time conversion"),
         "{}",
         stderr(&out)
     );
@@ -431,15 +431,18 @@ fn a_jj_store_in_the_config_blocks_only_itself() {
     );
     s.new_rune("Still works");
     s.ok(&["list"]);
-    // `sync --all` reports it and goes on to the other stores.
-    let out = s.run(&["sync", "--all"]);
-    assert!(out.status.success(), "{}", stderr(&out));
+    // `sync` refuses it; the other stores sync as before (this one has no
+    // remote: exit 8, docs/schema.md).
+    let out = s.run(&["sync", "--store", "old"]);
+    assert!(!out.status.success());
     assert!(
-        stdout(&out).contains("test: no remote configured"),
+        stderr(&out).contains("This store uses jj"),
         "{}",
-        stdout(&out)
+        stderr(&out)
     );
-    assert!(stderr(&out).contains("old: skipped"), "{}", stderr(&out));
+    let out = s.run(&["sync"]);
+    assert_eq!(out.status.code(), Some(8), "{}", stderr(&out));
+    assert!(stderr(&out).contains("has no remote"), "{}", stderr(&out));
     // Neither `store info` nor `store doctor` reads or writes anything of it.
     let out = s.run(&["store", "info", "old"]);
     assert!(!out.status.success());
@@ -447,7 +450,7 @@ fn a_jj_store_in_the_config_blocks_only_itself() {
     let out = s.run(&["store", "doctor", "old"]);
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("`old` is not convertible"),
+        stderr(&out).contains("`old` needs a one-time conversion"),
         "{}",
         stderr(&out)
     );

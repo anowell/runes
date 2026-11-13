@@ -1,38 +1,17 @@
 //! The two text rewrites the migration makes.
 //!
-//! [`rewrite`] is a minimal reference rewrite for runes given a new id (the
-//! CLI's `refs::rewrite` of rn-eg2 is not in this build; unify with it when
-//! both exist). [`set_archived`] turns a pre-bucket `_archive/` location
-//! into the frontmatter flag (rn-6at).
+//! [`rewrite`] gives a rune a new id through the core reference rewrite
+//! ([`crate::refs`]). [`set_archived`] turns a pre-bucket `_archive/`
+//! location into the frontmatter flag (rn-6at).
 
-/// Whether `b` can be part of an id (`<project>-<short>`).
-fn id_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
-}
-
-/// `text` with every whole-token occurrence of the id `from` replaced by
-/// `to`: an occurrence counts when the bytes around it cannot be part of an
-/// id, so `rn-abc` is not found inside `rn-abcd` or `xrn-abc`.
+/// A rune's own text with its id changed from `from` to `to`, by
+/// [`crate::refs::reid_text`] (the reference rewrites live in one module,
+/// rn-eg2). Text that is not UTF-8 is left as it is.
 pub fn rewrite(text: &[u8], from: &str, to: &str) -> Vec<u8> {
-    let needle = from.as_bytes();
-    if needle.is_empty() {
-        return text.to_vec();
-    }
-    let mut out = Vec::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        if text[i..].starts_with(needle)
-            && (i == 0 || !id_byte(text[i - 1]))
-            && text.get(i + needle.len()).is_none_or(|b| !id_byte(*b))
-        {
-            out.extend_from_slice(to.as_bytes());
-            i += needle.len();
-        } else {
-            out.push(text[i]);
-            i += 1;
-        }
-    }
-    out
+    std::str::from_utf8(text)
+        .ok()
+        .and_then(|t| crate::refs::reid_text(t, from, to))
+        .map_or_else(|| text.to_vec(), String::into_bytes)
 }
 
 /// The line the flag is written as (as `render_doc` writes it).
@@ -90,22 +69,14 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_whole_tokens_only() {
+    fn rewrite_renames_through_core_refs() {
+        let doc = "---\ntask \"rn-abc\" {\n  dep \"rn-abcd\"\n}\n---\n\nI am rn-abc\n";
         assert_eq!(
-            rw("dep \"rn-abc\"\n", "rn-abc", "rn-xyzzy"),
-            "dep \"rn-xyzzy\"\n"
-        );
-        assert_eq!(
-            rw("rn-abc, rn-abcd, xrn-abc", "rn-abc", "rn-q"),
-            "rn-q, rn-abcd, xrn-abc"
-        );
-        assert_eq!(rw("see rn-abc.", "rn-abc", "rn-q"), "see rn-q.");
-        assert_eq!(rw("rn-abc_x", "rn-abc", "rn-q"), "rn-abc_x");
-        assert_eq!(
-            rw("überrn-abc é rn-abc", "rn-abc", "rn-q"),
-            "überrn-abc é rn-q"
+            rw(doc, "rn-abc", "rn-xyzzy"),
+            "---\ntask \"rn-xyzzy\" {\n  dep \"rn-abcd\"\n}\n---\n\nI am rn-xyzzy\n"
         );
         assert_eq!(rw("", "rn-abc", "rn-q"), "");
+        assert_eq!(rewrite(b"\xff rn-abc", "rn-abc", "rn-q"), b"\xff rn-abc");
     }
 
     #[test]

@@ -130,7 +130,22 @@ const SHOW_EXTRA: &[&str] = &[
     "incoming",
     "fields",
     "revision",
+    "createdBy",
+    "updatedBy",
     "body",
+];
+/// What pull, push and sync print (one object; a failure adds `error`).
+const EXCHANGE: &[&str] = &[
+    "schema",
+    "store",
+    "remote",
+    "pulled",
+    "pushed",
+    "signed",
+    "conflicts",
+    "draftsKept",
+    "signatureProblems",
+    "repaired",
 ];
 const ENVELOPE: &[&str] = &["schema", "items", "total", "offset", "limit"];
 
@@ -207,6 +222,23 @@ fn json_show() {
     );
     let v = s.json_ok(&["show", &b]);
     assert_eq!(keys(&v), with(SUMMARY, &[&["schema"], SHOW_EXTRA].concat()));
+    // The first and last change, attributed and with their signature state
+    // (rn-zoy), in the shape `log` items use.
+    for by in ["createdBy", "updatedBy"] {
+        assert_eq!(
+            keys(&v[by]),
+            set(&["revision", "time", "authors", "verification"]),
+            "{v}"
+        );
+        assert_eq!(
+            v[by]["authors"],
+            serde_json::json!([{"name": "Test User", "email": "test@runes.dev"}])
+        );
+        assert_eq!(v[by]["verification"]["state"], "unsigned");
+    }
+    let draft = s.json_ok(&["new", "--project", "test:proj", "Draft", "--no-commit"]);
+    let draft = s.json_ok(&["show", draft["id"].as_str().unwrap()]);
+    assert!(draft["createdBy"].is_null() && draft["updatedBy"].is_null());
     assert_eq!(v["deps"][0]["id"], a.as_str());
     assert_eq!(v["deps"][0]["status"]["state"], "todo");
     assert_eq!(v["relations"][0]["kind"], "informs");
@@ -254,11 +286,22 @@ fn json_log() {
     for item in items {
         assert_eq!(
             keys(item),
-            set(&["revision", "time", "authors", "message", "runes"])
+            set(&[
+                "revision",
+                "time",
+                "authors",
+                "verification",
+                "message",
+                "runes"
+            ])
         );
         assert_eq!(
             item["authors"],
             serde_json::json!([{"name": "Test User", "email": "test@runes.dev"}])
+        );
+        assert_eq!(
+            item["verification"],
+            serde_json::json!({"state": "unsigned"})
         );
         assert!(item["time"].as_str().unwrap().ends_with('Z'));
     }
@@ -269,15 +312,56 @@ fn json_log() {
     );
 }
 
+/// pull, push and sync print one object; with no remote it is a failure
+/// with code `no-remote` and exit 8 (2 is a usage error), beside the
+/// report.
 #[test]
 fn json_sync() {
     let s = setup("json-sync");
-    let v = s.json_ok(&["sync"]);
-    assert_eq!(keys(&v), set(ENVELOPE));
+    s.new_rune("Synced", &[]);
+    let out = s.run(&["sync", "--json"]);
+    assert_eq!(out.status.code(), Some(8), "{}", text(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(keys(&v), with(EXCHANGE, &["error"]));
+    assert_eq!(v["error"]["code"], "no-remote");
+    assert_eq!(v["store"], "test");
+    assert!(v["remote"].is_null());
+    assert!(text(&out.stderr).contains("has no remote"));
+
+    let mirror = s.env.home().join("mirror");
+    let mirror = mirror.to_str().unwrap();
+    let cloned = s.json_ok(&[
+        "store",
+        "clone",
+        s.path.to_str().unwrap(),
+        "--name",
+        "mirror",
+        "--path",
+        mirror,
+    ]);
     assert_eq!(
-        v["items"][0],
-        serde_json::json!({"store": "test", "result": "no-remote", "message": "no remote configured"})
+        keys(&cloned),
+        set(&["schema", "name", "path", "url", "remote", "fetched", "default", "cloned"])
     );
+    assert_eq!(cloned["default"], false);
+    let added = s.json_ok(&[
+        "store", "remote", "add", "origin", mirror, "--store", "test",
+    ]);
+    assert_eq!(keys(&added), set(&["schema", "store", "name", "url"]));
+    let listed = s.json_ok(&["store", "remote", "list", "--store", "test"]);
+    assert_eq!(keys(&listed), set(ENVELOPE));
+    assert_eq!(
+        listed["items"][0],
+        serde_json::json!({"store": "test", "name": "origin", "url": mirror})
+    );
+    s.new_rune("Pushed", &[]);
+    for cmd in ["pull", "push", "sync"] {
+        let v = s.json_ok(&[cmd, "--store", "test"]);
+        assert_eq!(keys(&v), set(EXCHANGE), "{cmd}: {v}");
+        assert_eq!(v["remote"], "origin");
+    }
+    let removed = s.json_ok(&["store", "remote", "remove", "origin", "--store", "test"]);
+    assert_eq!(keys(&removed), set(&["schema", "store", "name", "removed"]));
 }
 
 #[test]
@@ -317,6 +401,10 @@ fn every_command_prints_one_json_object() {
     .unwrap();
     let other = s.env.home().join("other-store");
     let other = other.to_str().unwrap();
+    let mirror = s.env.home().join("walk-mirror");
+    let mirror = mirror.to_str().unwrap().to_string();
+    let published = s.env.home().join("published");
+    let published = published.to_str().unwrap().to_string();
     let ok: Vec<Vec<&str>> = vec![
         vec!["list", "--project", "test:proj"],
         vec!["list", "--project", "test:proj", "--kind", "milestones"],
@@ -339,7 +427,27 @@ fn every_command_prints_one_json_object() {
             "Doomed draft",
             "--no-commit",
         ],
-        vec!["sync", "--all"],
+        vec![
+            "store",
+            "clone",
+            s.path.to_str().unwrap(),
+            "--name",
+            "walk-mirror",
+            "--path",
+            &mirror,
+        ],
+        vec![
+            "store", "remote", "add", "origin", &mirror, "--store", "test",
+        ],
+        vec!["store", "remote", "list", "--store", "test"],
+        vec!["pull", "--store", "test"],
+        vec!["push", "--store", "test"],
+        vec!["sync", "--store", "test"],
+        vec![
+            "store", "remote", "add", "pub", &published, "--store", "test",
+        ],
+        vec!["store", "publish", "pub", "--store", "test"],
+        vec!["store", "remote", "remove", "pub", "--store", "test"],
         vec!["store", "list"],
         vec!["store", "info", "test"],
         vec!["store", "init", "other", "--path", other],
@@ -378,6 +486,11 @@ fn every_command_prints_one_json_object() {
         assert!(!ok, "runes {} should fail: {v}", args.join(" "));
         assert_eq!(keys(&v), set(&["schema", "error"]));
     }
+    // An exchange that fails keeps its report beside `error`.
+    let (ok, v) = s.json(&["pull", "--store", "test", "--remote", "nope"]);
+    assert!(!ok);
+    assert_eq!(keys(&v), with(EXCHANGE, &["error"]));
+    assert_eq!(v["error"]["code"], "error");
 }
 
 #[test]

@@ -49,8 +49,9 @@ use std::time::Duration;
 /// Bumped when the layout changes; any other version is rebuilt. v5: the
 /// index of rn-xzr (checkpoint, drift columns, history, identities,
 /// conflict rows). v6: `rune_links` (relations and milestone targets, for
-/// backlinks and reference rewrites, rn-eg2).
-pub const SCHEMA_VERSION: i64 = 6;
+/// backlinks and reference rewrites, rn-eg2). v7: `changes.authors` keeps
+/// every field of each author entry (key, agent role, session; rn-zoy).
+pub const SCHEMA_VERSION: i64 = 7;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -532,20 +533,50 @@ fn set_checkpoint(conn: &Connection, position: &engine::LogPosition) -> Result<(
     Ok(())
 }
 
+/// Every field of every author entry (a person's key, an agent's role and
+/// session), so attribution and signature checks read from the index see
+/// what the change says.
 fn authors_text(authors: &[engine::Author]) -> String {
-    authors
+    let entries: Vec<serde_json::Value> = authors
         .iter()
-        .map(|a| format!("{}\u{1f}{}", a.name, a.email))
-        .collect::<Vec<_>>()
-        .join("\u{1e}")
+        .map(|a| {
+            let mut map = serde_json::Map::new();
+            for (k, v) in &a.extra {
+                map.insert(k.clone(), v.clone().into());
+            }
+            map.insert("name".into(), a.name.clone().into());
+            map.insert("email".into(), a.email.clone().into());
+            map.insert("key".into(), a.key.clone().into());
+            serde_json::Value::Object(map)
+        })
+        .collect();
+    serde_json::Value::Array(entries).to_string()
 }
 
 fn authors_from(text: &str) -> Vec<engine::Author> {
-    text.split('\u{1e}')
-        .filter(|s| !s.is_empty())
-        .map(|a| {
-            let (name, email) = a.split_once('\u{1f}').unwrap_or((a, ""));
-            engine::Author::new(name, email)
+    let Ok(serde_json::Value::Array(entries)) = serde_json::from_str(text) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .map(|map| {
+            let mut author = engine::Author::default();
+            for (k, v) in map {
+                let v = v.as_str().unwrap_or_default().to_string();
+                match k.as_str() {
+                    "name" => author.name = v,
+                    "email" => author.email = v,
+                    "key" => author.key = v,
+                    _ => {
+                        author.extra.insert(k, v);
+                    }
+                }
+            }
+            author
         })
         .collect()
 }

@@ -1,10 +1,14 @@
+pub mod authorship;
 pub mod index;
 /// The index's former name; `cache::` callers read the index.
 pub use index as cache;
 pub mod config;
 pub mod engine;
+pub mod exchange;
 pub mod identity;
 pub mod layout;
+#[cfg(feature = "migrate-jj")]
+pub mod migrate;
 pub mod model;
 pub mod paths;
 pub mod refs;

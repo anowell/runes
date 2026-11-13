@@ -162,6 +162,44 @@ pub fn rewrite_text(text: &str, old_id: &str, new_ref: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// A rune's own text when the rune is given a new id: every whole-token
+/// occurrence of `old_id` (its frontmatter node, its references, mentions
+/// in its body) becomes `new_id`. An occurrence counts when the characters
+/// around it cannot be part of an id, so `rn-abc` is not found inside
+/// `rn-abcd` or `xrn-abc`. Other runes' references to it are
+/// [`rewrite_text`]'s. `None` when nothing changed. Used for the jj
+/// migration's duplicate ids (rn-uf6); with the ids swapped it undoes
+/// itself when `new_id` did not occur before.
+pub fn reid_text(text: &str, old_id: &str, new_id: &str) -> Option<String> {
+    fn id_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '-' || c == '_'
+    }
+    if old_id.is_empty() || !text.contains(old_id) {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut changed = false;
+    let mut rest = text;
+    let mut prev: Option<char> = None;
+    while !rest.is_empty() {
+        if rest.starts_with(old_id)
+            && !prev.is_some_and(id_char)
+            && !rest[old_id.len()..].chars().next().is_some_and(id_char)
+        {
+            out.push_str(new_id);
+            prev = old_id.chars().last();
+            rest = &rest[old_id.len()..];
+            changed = true;
+        } else {
+            let c = rest.chars().next().expect("not empty");
+            out.push(c);
+            prev = Some(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    changed.then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +215,30 @@ mod tests {
         assert!(out.contains("See \"rn-old11\" and dep \"rn-old11\"."));
         assert!(out.contains("informs \"rn-other\""));
         assert!(out.contains("deps \"rn-x\" \"ops-new22\""));
+    }
+
+    #[test]
+    fn reid_text_renames_whole_tokens_only() {
+        let rw =
+            |t: &str, from: &str, to: &str| reid_text(t, from, to).unwrap_or_else(|| t.to_string());
+        assert_eq!(
+            rw("dep \"rn-abc\"\n", "rn-abc", "rn-xyzzy"),
+            "dep \"rn-xyzzy\"\n"
+        );
+        assert_eq!(
+            rw("rn-abc, rn-abcd, xrn-abc", "rn-abc", "rn-q"),
+            "rn-q, rn-abcd, xrn-abc"
+        );
+        assert_eq!(rw("see rn-abc.", "rn-abc", "rn-q"), "see rn-q.");
+        assert_eq!(rw("rn-abc_x", "rn-abc", "rn-q"), "rn-abc_x");
+        assert_eq!(
+            rw("überrn-abc é rn-abc", "rn-abc", "rn-q"),
+            "überrn-abc é rn-q"
+        );
+        assert!(reid_text("", "rn-abc", "rn-q").is_none());
+        let doc = "---\ntask \"rn-abc\" {\n}\n---\n\nI am rn-abc\n";
+        let there = reid_text(doc, "rn-abc", "rn-new01").unwrap();
+        assert_eq!(reid_text(&there, "rn-new01", "rn-abc").unwrap(), doc);
     }
 
     #[test]

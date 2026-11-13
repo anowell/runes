@@ -1,11 +1,16 @@
+mod authors;
 mod checks;
 mod color;
+mod doctor_migrate;
 mod links;
 mod moves;
 mod output;
+mod remote;
+mod sync;
 mod table;
 mod user_config;
 use atty::Stream;
+use authors::{Claims, CommitAuthor};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use runes_core::cache;
 use runes_core::config::{discover_stores, ensure_dir, get_store, Store};
@@ -71,8 +76,15 @@ enum CliCommand {
     Diff(DiffArgs),
     /// Restore a rune doc to a previous revision
     Restore(RestoreArgs),
-    /// Sync the store with its remotes
+    /// Pull, then push: exchange changes with the store's remote
     Sync(SyncArgs),
+    /// Fetch the remote's changes and apply them here
+    Pull(ExchangeArgs),
+    /// Send this store's changes to the remote, signing yours first
+    Push(ExchangeArgs),
+    /// Serve the exchange protocol for a store (used over ssh)
+    #[command(hide = true)]
+    Serve(ServeArgs),
     /// Manage stores
     #[command(subcommand)]
     Store(StoreCommand),
@@ -122,13 +134,72 @@ enum StoreCommand {
         /// Store name
         name: String,
     },
+    /// Make a new store that replicates the one at <url> (a path,
+    /// ssh://[user@]host[:port]/path, or host:path); its remote `origin` is <url>
+    Clone {
+        url: String,
+        /// Store name (default: the last part of <url>)
+        #[arg(long)]
+        name: Option<String>,
+        /// Store directory (default <runes home>/stores/<name>)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Set as the default store
+        #[arg(long)]
+        default: bool,
+    },
+    /// Create the store at a remote's location and push everything to it
+    Publish {
+        /// Remote name
+        remote: String,
+        /// Store (default store if omitted)
+        #[arg(long)]
+        store: Option<String>,
+    },
+    /// Manage a store's remotes
+    #[command(subcommand)]
+    Remote(RemoteCommand),
     /// Check store health and fix issues
     Doctor {
         /// Store name
         store: String,
-        /// Convert a jj store to the Pijul engine (not in this build yet)
+        /// Convert a jj store to a Pijul store, once (builds with the
+        /// `migrate-jj` feature). Stop all agents first; afterwards relink
+        /// `runes` to this build before they resume
         #[arg(long = "from-jj")]
         from_jj: bool,
+        /// With --from-jj: print the plan and change nothing
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Undo an interrupted --from-jj (the jj store and config come back)
+        #[arg(long)]
+        rollback: bool,
+        /// With --from-jj: uncommitted jj edits are refused (default),
+        /// carried over as unrecorded edits, or left in the backup
+        #[arg(long, value_name = "refuse|carry|leave", default_value = "refuse")]
+        uncommitted: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RemoteCommand {
+    /// Add a remote (or change its URL)
+    Add {
+        name: String,
+        url: String,
+        #[arg(long)]
+        store: Option<String>,
+    },
+    /// Remove a remote
+    Remove {
+        name: String,
+        #[arg(long)]
+        store: Option<String>,
+    },
+    /// List remotes
+    List {
+        #[arg(long)]
+        store: Option<String>,
     },
 }
 
@@ -448,6 +519,10 @@ struct CommitArgs {
     /// Override commit author (email or "Name <email>")
     #[arg(long)]
     author: Option<String>,
+    /// Record an edit made before a pull changed the same rune, even though
+    /// recording it undoes the pulled changes
+    #[arg(long = "over-pulled")]
+    over_pulled: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -570,9 +645,31 @@ struct SyncArgs {
     /// Store to sync
     #[arg(long)]
     store: Option<String>,
-    /// Sync all configured stores
+    /// Remote to sync with (default `origin`, else the only one)
     #[arg(long)]
-    all: bool,
+    remote: Option<String>,
+}
+
+#[derive(Debug, Parser)]
+struct ExchangeArgs {
+    /// Store (default store if omitted)
+    #[arg(long)]
+    store: Option<String>,
+    /// Remote (default `origin`, else the only one)
+    #[arg(long)]
+    remote: Option<String>,
+}
+
+#[derive(Debug, Parser)]
+struct ServeArgs {
+    /// Speak the protocol on stdin and stdout (the only transport)
+    #[arg(long, required = true)]
+    stdio: bool,
+    /// Create the store if there is none (`store publish`)
+    #[arg(long)]
+    init: bool,
+    /// The store's directory
+    path: PathBuf,
 }
 
 fn main() {
@@ -662,7 +759,22 @@ fn handle_command(command: CliCommand) -> Result<()> {
         CliCommand::Log(args) => run_log(args),
         CliCommand::Diff(args) => run_diff(args),
         CliCommand::Restore(args) => run_restore(args),
-        CliCommand::Sync(args) => run_sync(args),
+        CliCommand::Sync(args) => exit_with(sync::run(
+            sync::Direction::Both,
+            args.store.as_deref(),
+            args.remote.as_deref(),
+        )),
+        CliCommand::Pull(args) => exit_with(sync::run(
+            sync::Direction::Pull,
+            args.store.as_deref(),
+            args.remote.as_deref(),
+        )),
+        CliCommand::Push(args) => exit_with(sync::run(
+            sync::Direction::Push,
+            args.store.as_deref(),
+            args.remote.as_deref(),
+        )),
+        CliCommand::Serve(args) => sync::serve(&args.path, args.init),
         CliCommand::Store(store_cmd) => run_store(store_cmd),
         CliCommand::Config(config_cmd) => run_config(config_cmd),
         CliCommand::Init(args) => run_init(args),
@@ -683,10 +795,12 @@ struct LogEntry {
     author: String,
     /// Author email, the key identities are recorded under. May be empty.
     author_email: String,
+    /// The agent that acted for the author, if any.
+    agent: Option<String>,
+    /// Whether the change's signature checks out.
+    verification: authors::LazyVerification,
     description: String,
     changed_files: Vec<String>,
-    /// Every author of the change, in order (a person, then an agent).
-    authors: Vec<engine::Author>,
 }
 
 impl LogEntry {
@@ -694,18 +808,81 @@ impl LogEntry {
         Identity::from_parts(&self.author, &self.author_email)
     }
 
-    fn from_info(info: ChangeInfo) -> Self {
-        let author = info.author();
+    fn from_info(info: ChangeInfo, claims: &Rc<Claims>) -> Self {
+        Self::from_parts(
+            info.hash.to_string(),
+            info.timestamp,
+            info.authors,
+            info.message,
+            info.paths,
+            claims,
+        )
+    }
+
+    /// An entry attributed and verified against the store's key claims.
+    fn from_parts(
+        revision: String,
+        timestamp: i64,
+        authors: Vec<engine::Author>,
+        description: String,
+        changed_files: Vec<String>,
+        claims: &Rc<Claims>,
+    ) -> Self {
+        let who = claims.attribute(&authors);
+        let verification = authors::LazyVerification::new(claims, ChangeHash::parse(&revision));
         Self {
-            revision: info.hash.to_string(),
-            timestamp: info.timestamp,
-            author: author.name,
-            author_email: author.email,
-            description: info.message,
-            changed_files: info.paths,
-            authors: info.authors,
+            revision,
+            timestamp,
+            author: who.name,
+            author_email: who.email,
+            agent: who.agent,
+            verification,
+            description,
+            changed_files,
         }
     }
+
+    /// The author as `user.format` asks, then `via <agent>`, then the
+    /// signature marker.
+    fn render_author(&self, display: &UserDisplay) -> String {
+        format!(
+            "{}{}",
+            authors::render(
+                display,
+                &self.author,
+                &self.author_email,
+                self.agent.as_deref(),
+            ),
+            self.verification.get().marker()
+        )
+    }
+
+    /// `authors` for `--json`: the person as the store's key claims
+    /// attribute them, then the agent that acted for them, if any.
+    fn authors_json(&self) -> serde_json::Value {
+        authors_json(&self.author, &self.author_email, self.agent.as_deref())
+    }
+
+    /// A change in `show --json` (`createdBy`, `updatedBy`).
+    fn change_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "revision": self.revision,
+            "time": output::time(Some(self.timestamp)),
+            "authors": self.authors_json(),
+            "verification": self.verification.get().json(),
+        })
+    }
+}
+
+/// The `authors` array of a change in `--json` (docs/schema.md): the
+/// attributed person `{name, email}`, then `{name, role: "agent"}` when an
+/// agent acted for them.
+fn authors_json(name: &str, email: &str, agent: Option<&str>) -> serde_json::Value {
+    let mut out = vec![serde_json::json!({ "name": name, "email": email })];
+    if let Some(agent) = agent {
+        out.push(serde_json::json!({ "name": agent, "role": "agent" }));
+    }
+    serde_json::Value::Array(out)
 }
 
 /// The store's engine, opened once per process and shared by every step.
@@ -718,6 +895,7 @@ fn engine_for(store: &Store) -> Result<Rc<Engine>> {
 /// commits.
 fn rich_log(store: &Store, limit: usize) -> Result<Vec<LogEntry>> {
     let engine = engine_for(store)?;
+    let claims = Rc::new(Claims::new(&store.path));
     let mut walk = limit.max(1);
     loop {
         let changes = engine.log(walk, true)?;
@@ -729,7 +907,7 @@ fn rich_log(store: &Store, limit: usize) -> Result<Vec<LogEntry>> {
                 Some((Some(tag), entry)) if batch.as_ref() == Some(tag) => {
                     entry.changed_files.extend(info.paths);
                 }
-                _ => entries.push((batch, LogEntry::from_info(info))),
+                _ => entries.push((batch, LogEntry::from_info(info, &claims))),
             }
         }
         // The last group may continue past the walk unless it is beyond the
@@ -746,20 +924,19 @@ fn rich_log(store: &Store, limit: usize) -> Result<Vec<LogEntry>> {
 /// from the index's history (it follows moves; no history walk).
 fn file_rich_log(store: &Store, rel_path: &Path, limit: usize) -> Result<Vec<LogEntry>> {
     let entries = cache::file_history(store, rel_path, limit)?;
+    let claims = Rc::new(Claims::new(&store.path));
     let path = rel_path.display().to_string();
     Ok(entries
         .into_iter()
         .map(|entry| {
-            let author = entry.authors.first().cloned().unwrap_or_default();
-            LogEntry {
-                revision: entry.hash,
-                timestamp: entry.timestamp,
-                author: author.name,
-                author_email: author.email,
-                description: entry.message,
-                changed_files: vec![path.clone()],
-                authors: entry.authors,
-            }
+            LogEntry::from_parts(
+                entry.hash,
+                entry.timestamp,
+                entry.authors,
+                entry.message,
+                vec![path.clone()],
+                &claims,
+            )
         })
         .collect())
 }
@@ -948,9 +1125,15 @@ fn enforce_store_guard(path: &Path) {
 }
 
 fn load_context() -> Result<(Vec<Store>, UserConfig, PathBuf)> {
-    let mut stores = discover_stores()?;
     let cwd = std::env::current_dir().map_err(|e| Error::new(e.to_string()))?;
     let user_cfg = UserConfig::load_from_dir(&cwd)?;
+    let stores = known_stores(&user_cfg)?;
+    Ok((stores, user_cfg, cwd))
+}
+
+/// The discovered stores, with `user_cfg`'s store definitions merged in.
+fn known_stores(user_cfg: &UserConfig) -> Result<Vec<Store>> {
+    let mut stores = discover_stores()?;
     // Merge store definitions from KDL config (overrides discovered stores)
     for store_def in &user_cfg.stores {
         if store_def.path.is_empty() {
@@ -972,7 +1155,7 @@ fn load_context() -> Result<(Vec<Store>, UserConfig, PathBuf)> {
     for store in &stores {
         enforce_store_guard(&store.path);
     }
-    Ok((stores, user_cfg, cwd))
+    Ok(stores)
 }
 fn split_store_prefix(spec: &str) -> (Option<String>, &str) {
     if let Some((store, rest)) = spec.split_once(':') {
@@ -1002,6 +1185,14 @@ fn refuse_jj_store(user_config: &UserConfig, store: &Store) -> Result<()> {
         && (store.path.join(".jj").is_dir() || is_jj_backend(user_config, &store.name))
     {
         return Err(Error::new(engine::jj_store_message(&store.name)));
+    }
+    // A store mid-swap (rn-uf6) is not used until the swap is finished or
+    // rolled back, so a rollback never has later work to lose.
+    if doctor_migrate::marker_in(&store.path) {
+        return Err(Error::new(format!(
+            "a migration of store '{0}' was interrupted; run `runes store doctor {0}` to finish it, or add --rollback to undo it",
+            store.name
+        )));
     }
     Ok(())
 }
@@ -1323,7 +1514,7 @@ const AGENT_MARKER_VARS: &[(&str, Option<&str>, &str)] = &[
 ];
 
 /// Normalize an env value into an agent slug, or `None` if it can't be one.
-/// The slug lands in the author name and in `<slug>@agents.localhost`, so it
+/// The slug lands in the agent author entry and in `log` output, so it
 /// must be lowercase and match `[a-z0-9][a-z0-9._-]*`; anything else (spaces,
 /// `@`, quotes) is rejected rather than injected into an identity.
 fn agent_slug(value: &str) -> Option<String> {
@@ -1358,17 +1549,8 @@ fn detect_agent(env: EnvLookup) -> Option<String> {
         .find_map(|value| agent_slug(value.split('_').next().unwrap_or_default()))
 }
 
-/// Identity for a detected agent, recording the configured human (if any)
-/// as on-behalf-of unless that identity is the agent itself.
-fn agent_identity(slug: &str, on_behalf_of: Option<&str>) -> (String, String) {
-    let email = format!("{slug}@agents.localhost");
-    match on_behalf_of {
-        Some(human) if !human.eq_ignore_ascii_case(&email) && !human.eq_ignore_ascii_case(slug) => {
-            (format!("{slug} (on behalf of {human})"), email)
-        }
-        _ => (slug.to_string(), email),
-    }
-}
+/// The email domain agents committed under before rn-a2j.
+const LEGACY_AGENT_DOMAIN: &str = "@agents.localhost";
 
 /// Injected so the git-config fallback stays unit-testable.
 type IdentityLookup<'a> = &'a dyn Fn() -> Option<(String, String)>;
@@ -1399,12 +1581,14 @@ fn git_identity(dir: &Path) -> Option<(String, String)> {
     Some((name, email))
 }
 
-/// Resolve commit author from: override flag > `RUNES_USER` > detected agent >
+/// Resolve who a commit is by. The person: override flag > `RUNES_USER` >
 /// runes config > `git config` in the repo that holds the runes config file.
+/// Without an override or `RUNES_USER`, a detected agent acts for the person
+/// found in config (rn-a2j).
 fn resolve_commit_author(
     user_cfg: &UserConfig,
     author_override: Option<&str>,
-) -> Result<(String, String)> {
+) -> Result<CommitAuthor> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let git = || git_identity(&cwd);
     resolve_commit_author_env(user_cfg, author_override, &system_env, &git)
@@ -1415,31 +1599,42 @@ fn resolve_commit_author_env(
     author_override: Option<&str>,
     env: EnvLookup,
     git: IdentityLookup,
-) -> Result<(String, String)> {
-    if let Some(author_str) = author_override {
-        return Ok(parse_author_string(author_str));
+) -> Result<CommitAuthor> {
+    let person = |(name, email): (String, String), agent| CommitAuthor { name, email, agent };
+    // An explicit `<agent>@agents.localhost` (the identity agents were given
+    // before rn-a2j) names the agent, not a person: it acts for the person
+    // found in config.
+    let mut named_agent = None;
+    if let Some(explicit) = author_override
+        .map(str::to_string)
+        .or_else(|| env("RUNES_USER"))
+    {
+        let (name, email) = parse_author_string(&explicit);
+        match email.strip_suffix(LEGACY_AGENT_DOMAIN).and_then(agent_slug) {
+            Some(slug) => named_agent = Some(slug),
+            None => return Ok(person((name, email), None)),
+        }
     }
-    if let Some(env_val) = env("RUNES_USER") {
-        return Ok(parse_author_string(&env_val));
-    }
-    // The human identity doubles as the agent's on-behalf-of, so it is resolved
-    // before agent detection even though it loses to it.
     let configured = user_cfg.identity_email.as_deref().map(|email| {
         let name = user_cfg.identity_name.as_deref().unwrap_or(email);
         (name.to_string(), email.to_string())
     });
-    let human = configured.or_else(git);
-    if user_cfg.attribution_detect() {
-        if let Some(slug) = detect_agent(env) {
-            return Ok(agent_identity(
-                &slug,
-                human.as_ref().map(|(_, email)| email.as_str()),
-            ));
+    let agent = named_agent.or_else(|| {
+        if user_cfg.attribution_detect() {
+            detect_agent(env)
+        } else {
+            None
         }
+    });
+    match configured.or_else(git) {
+        Some(human) => Ok(person(human, agent)),
+        None => Err(Error::new(match agent {
+            Some(agent) => format!(
+                "No author configured: {agent} acts for a person, and none is set. Set user.email in runes config or git config, RUNES_USER env var, or use --author flag."
+            ),
+            None => "No author configured. Set user.email in runes config or git config, RUNES_USER env var, or use --author flag.".to_string(),
+        })),
     }
-    human.ok_or_else(|| Error::new(
-        "No author configured. Set user.email in runes config or git config, RUNES_USER env var, or use --author flag."
-    ))
 }
 
 /// Record `paths` (store-relative), one change per rune, under the store's
@@ -1449,10 +1644,9 @@ fn commit_store_changes(
     store: &Store,
     paths: &[PathBuf],
     message: &str,
-    author_name: &str,
-    author_email: &str,
+    author: &CommitAuthor,
 ) -> Result<()> {
-    commit_scope(store, paths, None, message, author_name, author_email)
+    commit_scope(store, paths, None, message, author)
 }
 
 fn commit_scope(
@@ -1460,12 +1654,11 @@ fn commit_scope(
     paths: &[PathBuf],
     under: Option<&Path>,
     message: &str,
-    author_name: &str,
-    author_email: &str,
+    commit_author: &CommitAuthor,
 ) -> Result<()> {
     let engine = engine_for(store)?;
     let lock = engine.lock_write()?;
-    record_identity(store, &Identity::from_parts(author_name, author_email))?;
+    record_identity(store, &commit_author.person())?;
     let mut paths: Vec<PathBuf> = if paths.is_empty() {
         engine
             .changed_paths()?
@@ -1503,24 +1696,28 @@ fn commit_scope(
         }
         paths.retain(|p| p != &mv.from);
     }
-    let author = engine::Author::new(author_name, author_email);
+    let (change_authors, claim) = authors::change_authors(store, &engine, &lock, commit_author)?;
+    let meta = || ChangeMeta {
+        message: message.to_string(),
+        authors: change_authors.clone(),
+        batch: None,
+        timestamp: None,
+    };
     let batch = (paths.len() > 1).then(|| format!("{:x}", now_epoch_nanos()));
     // One change per rune; the mailmap rides with the first so a rename never
     // lands without it.
     let mut groups: Vec<(Vec<PathBuf>, ChangeMeta)> = paths
         .iter()
         .map(|p| {
-            let mut meta = ChangeMeta::new(message, author.clone());
+            let mut meta = meta();
             meta.batch = batch.clone();
             (vec![p.clone()], meta)
         })
         .collect();
-    let mailmap_changed =
-        Mailmap::path(&store.path).exists() && engine.is_modified(&mailmap_path).unwrap_or(true);
-    if mailmap_changed {
+    if mailmap_to_record(store, &engine, &lock)? {
         match groups.first_mut() {
             Some(group) => group.0.push(mailmap_path),
-            None => groups.push((vec![mailmap_path], ChangeMeta::new(message, author))),
+            None => groups.push((vec![mailmap_path], meta())),
         }
     }
     // Project and bucket directories come from fixed-content changes, made
@@ -1531,10 +1728,67 @@ fn commit_scope(
     for dir in dirs {
         layout::prepare_dir(&engine, &lock, dir)?;
     }
+    // A key's claim is recorded only along with a change that uses it.
+    if !groups.is_empty() {
+        groups.splice(0..0, claim);
+    }
     let recorded = engine.record_each(&lock, &groups)?;
     drop(lock);
     let when = (recorded.iter().any(Option::is_some)).then(now_epoch_secs);
     cache::refresh(store, &paths, when)?;
+    Ok(())
+}
+
+/// Whether `.mailmap` has an edit to record with the next change. Its
+/// first version comes from a fixed-content change, identical on every
+/// replica, so first writes on two machines conflict visibly (rn-esd review
+/// finding 8); that change is made here when the file is not tracked yet.
+fn mailmap_to_record(store: &Store, engine: &Engine, lock: &engine::WriteLock) -> Result<bool> {
+    let mailmap_path = PathBuf::from(MAILMAP_FILE);
+    if !Mailmap::path(&store.path).exists() {
+        return Ok(false);
+    }
+    if !engine.is_tracked(&mailmap_path)? {
+        let epoch_year = engine.store_id()?.epoch_year;
+        if let Some((message, secs)) =
+            engine::store_paths::bookkeeping_entry(MAILMAP_FILE, epoch_year)
+        {
+            engine.ensure_file(lock, &mailmap_path, &message, secs)?;
+        }
+    }
+    Ok(engine.is_modified(&mailmap_path).unwrap_or(true))
+}
+
+/// Before `--over-pulled` records drafts over pulled changes: name each
+/// file and the recorded lines recording it removes, so undoing a pull is
+/// never silent (rn-esd review).
+fn warn_over_pulled(engine: &Engine, store: &Store, chosen: &[PathBuf]) -> Result<()> {
+    for path in chosen {
+        let recorded = engine.recorded_text(path)?;
+        let disk = fs::read_to_string(store.path.join(path)).ok();
+        let diff = engine::FileDiff::new(path, recorded, disk);
+        let removed: Vec<&str> = diff
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter_map(|l| match l {
+                engine::DiffLine::Removed(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        eprintln!(
+            "warning: --over-pulled: recording {} removes {} recorded line(s){}",
+            runes_core::authorship::escape(&path.display().to_string()),
+            removed.len(),
+            if removed.is_empty() { "" } else { ":" }
+        );
+        for line in removed.iter().take(20) {
+            eprintln!("  - {}", runes_core::authorship::escape(line));
+        }
+        if removed.len() > 20 {
+            eprintln!("  ... and {} more", removed.len() - 20);
+        }
+    }
     Ok(())
 }
 
@@ -1773,14 +2027,8 @@ fn maybe_commit(
         return Ok(false);
     }
     let msg = user_message.unwrap_or(default_message);
-    let (author_name, author_email) = resolve_commit_author(user_cfg, None)?;
-    commit_store_changes(
-        store,
-        &store_relative(store, rune_paths),
-        msg,
-        &author_name,
-        &author_email,
-    )?;
+    let author = resolve_commit_author(user_cfg, None)?;
+    commit_store_changes(store, &store_relative(store, rune_paths), msg, &author)?;
     Ok(true)
 }
 
@@ -3213,7 +3461,7 @@ fn run_show(args: ShowArgs) -> Result<()> {
         let rel_path = path
             .strip_prefix(&store.path)
             .map_err(|e| Error::new(e.to_string()))?;
-        let revision = at_revision.as_ref().map(|(hash, _)| hash.to_string());
+        let revision = at_revision.as_ref().map(|(hash, _)| *hash);
         let doc = parse_doc_text(&content, &path)?;
         return print_show_json(&store, rel_path, &doc, revision);
     }
@@ -3223,11 +3471,14 @@ fn run_show(args: ShowArgs) -> Result<()> {
         .map_err(|e| Error::new(e.to_string()))?;
     // At a revision, the rune's history and annotations stop there.
     let history = match &at_revision {
-        Some((hash, _)) => engine_for(&store)?
-            .history_at(rel_path, *hash, 50)?
-            .into_iter()
-            .map(LogEntry::from_info)
-            .collect(),
+        Some((hash, _)) => {
+            let claims = Rc::new(Claims::new(&store.path));
+            engine_for(&store)?
+                .history_at(rel_path, *hash, 50)?
+                .into_iter()
+                .map(|info| LogEntry::from_info(info, &claims))
+                .collect()
+        }
         None => file_rich_log(&store, rel_path, 50)?,
     };
     let display = user_display(&user_cfg, &store)?;
@@ -3289,13 +3540,10 @@ fn run_show(args: ShowArgs) -> Result<()> {
 /// `show --json`: the rune's summary, then its frontmatter fields,
 /// outgoing and incoming references and body (docs/schema.md). At a
 /// revision, the fields and body are that revision's.
-fn print_show_json(
-    store: &Store,
-    rel: &Path,
-    doc: &RuneDoc,
-    revision: Option<String>,
-) -> Result<()> {
+fn print_show_json(store: &Store, rel: &Path, doc: &RuneDoc, at: Option<ChangeHash>) -> Result<()> {
     let mut fields = output::summary_at(store, rel)?.unwrap_or_else(|| serde_json::json!({}));
+    let (created_by, updated_by) = first_and_last_change(store, rel, at)?;
+    let revision = at.map(|hash| hash.to_string());
     let (deps, relations) = links::outgoing_json(store, doc);
     let incoming = links::incoming(store, &doc.id)?;
     let detail = serde_json::json!({
@@ -3315,6 +3563,8 @@ fn print_show_json(
         "incoming": links::incoming_json(store, &incoming),
         "fields": doc.frontmatter_extra,
         "revision": revision,
+        "createdBy": created_by.as_ref().map(LogEntry::change_json),
+        "updatedBy": updated_by.as_ref().map(LogEntry::change_json),
         "body": doc.body.trim_start_matches('\n'),
     });
     if let (serde_json::Value::Object(out), serde_json::Value::Object(more)) = (&mut fields, detail)
@@ -3323,6 +3573,52 @@ fn print_show_json(
     }
     output::object(fields);
     Ok(())
+}
+
+/// The rune's first and last recorded change (at `at`, when given), with
+/// attribution and signature state; `None` before its first commit.
+fn first_and_last_change(
+    store: &Store,
+    rel: &Path,
+    at: Option<ChangeHash>,
+) -> Result<(Option<LogEntry>, Option<LogEntry>)> {
+    let claims = Rc::new(Claims::new(&store.path));
+    let path = rel.display().to_string();
+    let entry = |hash: String, timestamp, authors, message| {
+        LogEntry::from_parts(
+            hash,
+            timestamp,
+            authors,
+            message,
+            vec![path.clone()],
+            &claims,
+        )
+    };
+    let mut history: Vec<LogEntry> = match at {
+        Some(hash) => engine_for(store)?
+            .history_at(rel, hash, usize::MAX)?
+            .into_iter()
+            .map(|info| {
+                entry(
+                    info.hash.to_string(),
+                    info.timestamp,
+                    info.authors,
+                    info.message,
+                )
+            })
+            .collect(),
+        None => cache::file_history(store, rel, usize::MAX)?
+            .into_iter()
+            .map(|e| entry(e.hash, e.timestamp, e.authors, e.message))
+            .collect(),
+    };
+    let created = history.pop();
+    let updated = if history.is_empty() {
+        created.clone()
+    } else {
+        Some(history.swap_remove(0))
+    };
+    Ok((created, updated))
 }
 
 fn split_rune_doc(content: &str) -> (String, String) {
@@ -3393,8 +3689,8 @@ fn print_annotated_rune_doc(
     // Oldest entry = created, newest = last update
     let created = history.last().unwrap();
     let updated = history.first().unwrap();
-    let created_by = display.render_parts(&created.author, &created.author_email);
-    let updated_by = display.render_parts(&updated.author, &updated.author_email);
+    let created_by = created.render_author(display);
+    let updated_by = updated.render_author(display);
 
     let mut injected = String::new();
     if !created_by.is_empty() {
@@ -3429,11 +3725,12 @@ fn print_annotated_rune_doc(
     // Section and comment attribution from the change that introduced
     // each line of the recorded text (one output of the file, no rewind).
     let engine = engine_for(store)?;
+    let claims = Rc::new(Claims::new(&store.path));
     let lookup = |hash: &ChangeHash| -> Result<LogEntry> {
         let revision = hash.to_string();
         match history.iter().find(|entry| entry.revision == revision) {
             Some(entry) => Ok(entry.clone()),
-            None => Ok(LogEntry::from_info(engine.change_info(*hash)?)),
+            None => Ok(LogEntry::from_info(engine.change_info(*hash)?, &claims)),
         }
     };
     let (section_annotations, comment_attributions) =
@@ -3596,7 +3893,7 @@ fn build_annotations(
     display: &UserDisplay,
     lookup: &dyn Fn(&ChangeHash) -> Result<LogEntry>,
 ) -> Result<(Vec<SectionAnnotation>, Vec<CommentAttribution>)> {
-    let render = |entry: &LogEntry| display.render_parts(&entry.author, &entry.author_email);
+    let render = |entry: &LogEntry| entry.render_author(display);
     let current_sections = parse_sections(current_body);
     if current_sections.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -4289,6 +4586,7 @@ fn run_commit(args: CommitArgs) -> Result<()> {
         project: project_flag,
         message,
         author,
+        over_pulled,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
 
@@ -4348,15 +4646,27 @@ fn run_commit(args: CommitArgs) -> Result<()> {
     };
 
     let msg = message.unwrap_or_else(|| format!("Record changes for {scope_label}"));
-    let (author_name, author_email) = resolve_commit_author(&user_cfg, author.as_deref())?;
+    let author = resolve_commit_author(&user_cfg, author.as_deref())?;
+    if over_pulled {
+        // Accept the drafts in scope over the pulled changes beneath them.
+        let engine = engine_for(&store)?;
+        let lock = engine.lock_write()?;
+        let chosen: Vec<PathBuf> = engine
+            .drafts_behind()?
+            .into_iter()
+            .filter(|p| paths.is_empty() || paths.iter().any(|s| p.starts_with(s)))
+            .collect();
+        warn_over_pulled(&engine, &store, &chosen)?;
+        engine.accept_drafts_behind(&lock, &chosen)?;
+    }
     // A single rune names its file; a project or store scope records what
     // changed under it.
     match (targets.is_empty(), paths.first()) {
         (true, Some(dir)) => {
             let dir = dir.clone();
-            commit_scope(&store, &[], Some(&dir), &msg, &author_name, &author_email)?
+            commit_scope(&store, &[], Some(&dir), &msg, &author)?
         }
-        _ => commit_store_changes(&store, &paths, &msg, &author_name, &author_email)?,
+        _ => commit_store_changes(&store, &paths, &msg, &author)?,
     }
     if output::json() {
         output::object(serde_json::json!({
@@ -4667,9 +4977,10 @@ struct MatchedEntry {
     timestamp: i64,
     author: String,
     author_email: String,
+    agent: Option<String>,
+    verification: authors::LazyVerification,
     description: String,
     rune_ids: Vec<String>,
-    authors: Vec<engine::Author>,
 }
 
 /// Filters `entries` and stops at the newest `limit` matching commits.
@@ -4689,7 +5000,11 @@ fn match_log_entries(
         if let Some(author) = author_filter {
             let matches = entry.author.eq_ignore_ascii_case(author)
                 || entry.author_email.eq_ignore_ascii_case(author)
-                || entry.identity().matches_name(author);
+                || entry.identity().matches_name(author)
+                || entry
+                    .agent
+                    .as_deref()
+                    .is_some_and(|agent| agent.eq_ignore_ascii_case(author));
             if !matches {
                 continue;
             }
@@ -4719,9 +5034,10 @@ fn match_log_entries(
             timestamp: entry.timestamp,
             author: entry.author.clone(),
             author_email: entry.author_email.clone(),
+            agent: entry.agent.clone(),
+            verification: entry.verification.clone(),
             description: entry.description.clone(),
             rune_ids,
-            authors: entry.authors.clone(),
         });
     }
     matched
@@ -4789,21 +5105,11 @@ fn print_log_entries_json(entries: &[MatchedEntry], limit: usize) {
     let items: Vec<_> = entries
         .iter()
         .map(|entry| {
-            let mut authors: Vec<serde_json::Value> = entry
-                .authors
-                .iter()
-                .map(|a| serde_json::json!({ "name": a.name, "email": a.email }))
-                .collect();
-            if authors.is_empty() {
-                authors.push(serde_json::json!({
-                    "name": entry.author,
-                    "email": entry.author_email,
-                }));
-            }
             serde_json::json!({
                 "revision": entry.revision,
                 "time": output::time(Some(entry.timestamp)),
-                "authors": authors,
+                "authors": authors_json(&entry.author, &entry.author_email, entry.agent.as_deref()),
+                "verification": entry.verification.get().json(),
                 "message": entry.description.trim_end(),
                 "runes": entry.rune_ids,
             })
@@ -4827,8 +5133,16 @@ fn format_log_entries(
         let ts = output::local_time(entry.timestamp);
         let rev_colored = color::gray(short_rev);
         let ts_colored = color::teal(&ts);
-        let author_colored =
-            color::yellow(&display.render_parts(&entry.author, &entry.author_email));
+        let author_colored = color::yellow(&format!(
+            "{}{}",
+            authors::render(
+                display,
+                &entry.author,
+                &entry.author_email,
+                entry.agent.as_deref(),
+            ),
+            entry.verification.get().marker()
+        ));
 
         if entry.rune_ids.is_empty() {
             let desc = entry.description.lines().next().unwrap_or("").trim();
@@ -5177,48 +5491,12 @@ fn run_restore(args: RestoreArgs) -> Result<()> {
     Ok(())
 }
 
-fn run_sync(args: SyncArgs) -> Result<()> {
-    let SyncArgs { store, all } = args;
-    let (cfg, user_cfg, cwd) = load_context()?;
-    // Remotes arrive with Runes' own exchange (rn-esd); until then a store
-    // has none.
-    let stores = if all {
-        cfg.clone()
-    } else {
-        vec![resolve_store_with_context(
-            &cfg,
-            &user_cfg,
-            &cwd,
-            store.as_deref(),
-        )?]
-    };
-    let mut items = Vec::new();
-    for store in &stores {
-        // A jj store blocks only itself.
-        if let Err(err) = refuse_jj_store(&user_cfg, store).and_then(|_| engine_for(store)) {
-            if !output::json() {
-                eprintln!("{}: skipped: {err}", store.name);
-            }
-            items.push(serde_json::json!({
-                "store": store.name,
-                "result": "skipped",
-                "message": err.to_string(),
-            }));
-            continue;
-        }
-        if !output::json() {
-            println!("{}: no remote configured", store.name);
-        }
-        items.push(serde_json::json!({
-            "store": store.name,
-            "result": "no-remote",
-            "message": "no remote configured",
-        }));
+/// Exit with `code` when it is not 0 (after the command printed its report).
+fn exit_with(code: Result<i32>) -> Result<()> {
+    match code? {
+        0 => Ok(()),
+        code => std::process::exit(code),
     }
-    if output::json() {
-        output::all_items(items);
-    }
-    Ok(())
 }
 
 fn run_store(command: StoreCommand) -> Result<()> {
@@ -5232,11 +5510,29 @@ fn run_store(command: StoreCommand) -> Result<()> {
         StoreCommand::Info { name } => store_info(name),
 
         StoreCommand::Remove { name } => store_remove(name),
-        StoreCommand::Doctor { store, from_jj } => {
-            if from_jj {
-                return Err(Error::new(
-                    "converting a jj store is not in this build yet (rn-uf6); keep using the previous runes binary for jj stores",
-                ));
+        StoreCommand::Clone {
+            url,
+            name,
+            path,
+            default,
+        } => sync::clone(&url, name.as_deref(), path.as_deref(), default),
+        StoreCommand::Publish { remote, store } => sync::publish(store.as_deref(), &remote),
+        StoreCommand::Remote(RemoteCommand::Add { name, url, store }) => {
+            sync::remote_add(store.as_deref(), &name, &url)
+        }
+        StoreCommand::Remote(RemoteCommand::Remove { name, store }) => {
+            sync::remote_remove(store.as_deref(), &name)
+        }
+        StoreCommand::Remote(RemoteCommand::List { store }) => sync::remote_list(store.as_deref()),
+        StoreCommand::Doctor {
+            store,
+            from_jj,
+            dry_run,
+            rollback,
+            uncommitted,
+        } => {
+            if from_jj || rollback || doctor_migrate::interrupted(&store)? {
+                return doctor_migrate::run(&store, from_jj, dry_run, rollback, &uncommitted);
             }
             store_doctor(store)
         }
@@ -5441,13 +5737,12 @@ fn store_doctor(store_name: String) -> Result<()> {
     let migrated = migrate_store_statuses(&store)?;
     let json = output::json();
     if !migrated.is_empty() {
-        let (author_name, author_email) = resolve_commit_author(&user_cfg, None)?;
+        let author = resolve_commit_author(&user_cfg, None)?;
         commit_store_changes(
             &store,
             &migrated,
             "Migrate statuses to todo/wip/closed",
-            &author_name,
-            &author_email,
+            &author,
         )?;
         if !json {
             println!(
@@ -5993,6 +6288,7 @@ fn write_init_status(
     out: &mut impl io::Write,
     has_local: bool,
     active_store: Option<&Store>,
+    user_cfg: &UserConfig,
 ) -> Result<()> {
     const OK: &str = "\u{2713}";
     const NO: &str = "\u{2717}";
@@ -6006,8 +6302,21 @@ fn write_init_status(
                 store.name
             )?;
             writeln!(out, "      {OK} local:  {}", store.path.display())?;
-            // Remotes arrive with rn-esd.
-            writeln!(out, "      {NO} remote: not configured")?;
+            let remotes = user_cfg
+                .stores
+                .iter()
+                .find(|d| d.name == store.name)
+                .map(|d| d.remotes.as_slice())
+                .unwrap_or_default();
+            if remotes.is_empty() {
+                writeln!(
+                    out,
+                    "      {NO} remote: none - `runes store remote add origin <url>`"
+                )?;
+            }
+            for (name, url) in remotes {
+                writeln!(out, "      {OK} remote: {name} {url}")?;
+            }
         }
         (true, None) => {
             writeln!(
@@ -6090,7 +6399,7 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
             )?;
             writeln!(out)?;
         } else {
-            write_init_status(out, has_local, active_store)?;
+            write_init_status(out, has_local, active_store, &user_cfg)?;
         }
     }
 
@@ -6549,7 +6858,23 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         )?;
         writeln!(
             out,
-            "  runes sync                    # sync store with its remote (none yet)"
+            "  runes pull                    # apply the remote's changes here"
+        )?;
+        writeln!(
+            out,
+            "  runes push                    # send this store's changes, signing yours"
+        )?;
+        writeln!(
+            out,
+            "  runes sync                    # pull, then push (exit 3: conflicts, 8: no remote)"
+        )?;
+        writeln!(
+            out,
+            "  runes store remote add origin <url>  # url: path, ssh://host/path or host:path"
+        )?;
+        writeln!(
+            out,
+            "  runes store clone <url>       # replicate a store as a new local store"
         )?;
         writeln!(out)?;
     }
@@ -6701,7 +7026,7 @@ mod tests {
     #[test]
     fn detect_agent_canonical_markers_beat_generic_vars() {
         // The live Claude Code env exports both; the exact marker must win so
-        // commits land on claude@agents.localhost, not claude-code@...
+        // the agent entry is named claude, not claude-code
         let env = env_of(&[
             ("AI_AGENT", "claude-code_2-1-218_agent"),
             ("CLAUDECODE", "1"),
@@ -6757,60 +7082,73 @@ mod tests {
         None
     }
 
+    fn who(author: &crate::CommitAuthor) -> (&str, &str, Option<&str>) {
+        (&author.name, &author.email, author.agent.as_deref())
+    }
+
     #[test]
     fn author_explicit_signals_win_without_decoration() {
         let cfg = cfg_with_email(Some("anowell@gmail.com"));
         let env = env_of(&[("CLAUDECODE", "1"), ("RUNES_USER", "Bot <bot@example.com>")]);
 
-        let (name, email) =
+        let author =
             resolve_commit_author_env(&cfg, Some("Ann <ann@example.com>"), &env, &no_git).unwrap();
-        assert_eq!((name.as_str(), email.as_str()), ("Ann", "ann@example.com"));
+        assert_eq!(who(&author), ("Ann", "ann@example.com", None));
 
-        let (name, email) = resolve_commit_author_env(&cfg, None, &env, &no_git).unwrap();
-        assert_eq!((name.as_str(), email.as_str()), ("Bot", "bot@example.com"));
+        let author = resolve_commit_author_env(&cfg, None, &env, &no_git).unwrap();
+        assert_eq!(who(&author), ("Bot", "bot@example.com", None));
     }
 
     #[test]
     fn author_detected_agent_acts_on_behalf_of_human() {
         let cfg = cfg_with_email(Some("anowell@gmail.com"));
-        let (name, email) =
+        let author =
             resolve_commit_author_env(&cfg, None, &env_of(&[("CLAUDECODE", "1")]), &no_git)
                 .unwrap();
-        assert_eq!(name, "claude (on behalf of anowell@gmail.com)");
-        assert_eq!(email, "claude@agents.localhost");
+        assert_eq!(
+            who(&author),
+            ("anowell@gmail.com", "anowell@gmail.com", Some("claude"))
+        );
     }
 
+    /// `RUNES_USER=claude@agents.localhost`, as agent shells were set up
+    /// before rn-a2j, names the agent; the person comes from config.
+    #[test]
+    fn author_legacy_agent_identity_names_the_agent() {
+        let cfg = cfg_with_email(Some("anowell@gmail.com"));
+        let env = env_of(&[("RUNES_USER", "claude@agents.localhost")]);
+        let author = resolve_commit_author_env(&cfg, None, &env, &no_git).unwrap();
+        assert_eq!(
+            who(&author),
+            ("anowell@gmail.com", "anowell@gmail.com", Some("claude"))
+        );
+        let author =
+            resolve_commit_author_env(&cfg, Some("codex@agents.localhost"), &env, &no_git).unwrap();
+        assert_eq!(author.agent.as_deref(), Some("codex"));
+        assert!(resolve_commit_author_env(&cfg_with_email(None), None, &env, &no_git).is_err());
+    }
+
+    /// An agent acts for a person (rn-a2j): with nobody to act for, it has
+    /// no identity of its own to fall back on.
     #[test]
     fn author_detected_agent_without_human_identity() {
-        let (name, email) = resolve_commit_author_env(
+        let err = resolve_commit_author_env(
             &cfg_with_email(None),
             None,
             &env_of(&[("CLAUDECODE", "1")]),
             &no_git,
         )
-        .unwrap();
-        assert_eq!(
-            (name.as_str(), email.as_str()),
-            ("claude", "claude@agents.localhost")
-        );
-    }
-
-    #[test]
-    fn author_skips_on_behalf_of_when_identity_is_the_agent() {
-        let cfg = cfg_with_email(Some("claude@agents.localhost"));
-        let (name, email) =
-            resolve_commit_author_env(&cfg, None, &env_of(&[("CLAUDECODE", "1")]), &no_git)
-                .unwrap();
-        assert_eq!(
-            (name.as_str(), email.as_str()),
-            ("claude", "claude@agents.localhost")
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("claude acts for a person"),
+            "{err}"
         );
     }
 
     #[test]
     fn author_unusable_agent_slug_falls_back_to_config() {
         let cfg = cfg_with_email(Some("anowell@gmail.com"));
-        let (name, email) = resolve_commit_author_env(
+        let author = resolve_commit_author_env(
             &cfg,
             None,
             &env_of(&[("RUNES_AGENT", "My Tool v2")]),
@@ -6818,8 +7156,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            (name.as_str(), email.as_str()),
-            ("anowell@gmail.com", "anowell@gmail.com")
+            who(&author),
+            ("anowell@gmail.com", "anowell@gmail.com", None)
         );
     }
 
@@ -6831,51 +7169,47 @@ mod tests {
             attribution_detect: Some(false),
             ..UserConfig::default()
         };
-        let (name, email) =
+        let author =
             resolve_commit_author_env(&cfg, None, &env_of(&[("CLAUDECODE", "1")]), &no_git)
                 .unwrap();
-        assert_eq!(
-            (name.as_str(), email.as_str()),
-            ("Anthony", "anowell@gmail.com")
-        );
+        assert_eq!(who(&author), ("Anthony", "anowell@gmail.com", None));
     }
 
     #[test]
     fn author_falls_back_to_git_config() {
         let git = || Some(("Ana Ruiz".to_string(), "ana@example.com".to_string()));
-        let (name, email) =
+        let author =
             resolve_commit_author_env(&cfg_with_email(None), None, &env_of(&[]), &git).unwrap();
-        assert_eq!(
-            (name.as_str(), email.as_str()),
-            ("Ana Ruiz", "ana@example.com")
-        );
+        assert_eq!(who(&author), ("Ana Ruiz", "ana@example.com", None));
     }
 
     #[test]
     fn author_prefers_runes_config_over_git_config() {
         let git = || Some(("Ana Ruiz".to_string(), "ana@example.com".to_string()));
-        let (_, email) = resolve_commit_author_env(
+        let author = resolve_commit_author_env(
             &cfg_with_email(Some("anowell@gmail.com")),
             None,
             &env_of(&[]),
             &git,
         )
         .unwrap();
-        assert_eq!(email, "anowell@gmail.com");
+        assert_eq!(author.email, "anowell@gmail.com");
     }
 
     #[test]
     fn author_agent_acts_on_behalf_of_git_identity() {
         let git = || Some(("Ana Ruiz".to_string(), "ana@example.com".to_string()));
-        let (name, email) = resolve_commit_author_env(
+        let author = resolve_commit_author_env(
             &cfg_with_email(None),
             None,
             &env_of(&[("CLAUDECODE", "1")]),
             &git,
         )
         .unwrap();
-        assert_eq!(name, "claude (on behalf of ana@example.com)");
-        assert_eq!(email, "claude@agents.localhost");
+        assert_eq!(
+            who(&author),
+            ("Ana Ruiz", "ana@example.com", Some("claude"))
+        );
     }
 
     #[test]
@@ -6924,9 +7258,12 @@ mod tests {
             timestamp: 1_700_000_000,
             author: "test@runes.dev".to_string(),
             author_email: "test@runes.dev".to_string(),
+            agent: None,
+            verification: crate::authors::LazyVerification::known(
+                crate::authors::Verification::Unsigned,
+            ),
             description: "some change".to_string(),
             changed_files: files.iter().map(|f| f.to_string()).collect(),
-            authors: Vec::new(),
         }
     }
 

@@ -625,6 +625,7 @@ mod tests {
             message: "edit".into(),
             authors: vec![Author::new("Ann", "ann@example.com")],
             batch: None,
+            timestamp: None,
         };
         for (i, text) in ["v1\n", "v2\n"].iter().enumerate() {
             std::fs::write(root.join(path), text).unwrap();

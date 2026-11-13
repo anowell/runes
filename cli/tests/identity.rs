@@ -483,6 +483,18 @@ fn log_shows_person_via_agent_with_mailmap_display_name() {
         shown.contains("created_by \"Ana Ruiz via claude\""),
         "{shown}"
     );
+    // In JSON: the person as recorded (no display mapping), then the agent
+    // entry (docs/schema.md, `log`).
+    let json: serde_json::Value =
+        serde_json::from_str(&home.ok(&[], &["show", &format!("test:{id}"), "--json"])).unwrap();
+    assert_eq!(
+        json["createdBy"]["authors"],
+        serde_json::json!([
+            {"name": "ana@example.com", "email": "ana@example.com"},
+            {"name": "claude", "role": "agent"}
+        ]),
+        "{json}"
+    );
     // `--changed-by` matches the agent as well as the person.
     let by_agent = home.ok(
         &[],
@@ -535,14 +547,15 @@ fn log_and_show_mark_signature_state() {
     let json: serde_json::Value =
         serde_json::from_str(&home.ok(&[], &["log", "--all", "--json"])).unwrap();
     let state = |id: &str| {
-        json.as_array()
+        json["items"]
+            .as_array()
             .unwrap()
             .iter()
             .find(|e| e["runes"].as_array().unwrap().iter().any(|r| r == id))
             .map(|e| {
                 (
                     e["verification"]["state"].clone(),
-                    e["author"]["email"].clone(),
+                    e["authors"][0]["email"].clone(),
                 )
             })
             .unwrap()
@@ -560,8 +573,8 @@ fn log_and_show_mark_signature_state() {
     let shown: serde_json::Value =
         serde_json::from_str(&home.ok(&[], &["show", &format!("test:{invalid_id}"), "--json"]))
             .unwrap();
-    assert_eq!(shown["created_by"]["verification"]["state"], "invalid");
-    assert_eq!(shown["created_by"]["email"], "ana@example.com");
+    assert_eq!(shown["createdBy"]["verification"]["state"], "invalid");
+    assert_eq!(shown["createdBy"]["authors"][0]["email"], "ana@example.com");
 }
 
 /// Review rn-zoy finding 5: a claim counts only when the key it names

@@ -1,38 +1,46 @@
 //! `runes pull`, `push`, `sync`, `store clone|publish|remote` and the hidden
 //! `serve --stdio` (rn-esd). Exit codes for pull, push and sync: 0 done and
-//! clean; 2 no remote configured; 3 done, with conflicts left (here, or
-//! reported by the remote); 1 failure (the report says what did succeed),
-//! or, when the cause can be told: 4 the remote cannot be reached (ssh
-//! failed), 5 the far side has no `runes`, 6 the peer speaks another
-//! protocol version or holds another store, 7 the peer closed the
-//! connection. With `--json` the report is printed on every outcome,
-//! failures included; `error_kind` names the cause.
+//! clean; 3 done, with conflicts left (here, or reported by the remote);
+//! 1 failure (the report says what did succeed), or, when the cause can be
+//! told: 4 the remote cannot be reached (ssh failed), 5 the far side has no
+//! `runes`, 6 the peer speaks another protocol version or holds another
+//! store, 7 the peer closed the connection, 8 the store has no remote.
+//! 2 is a usage error, as for every command (docs/schema.md, JSON output).
+//! With `--json` the report is one object on every outcome; a failure adds
+//! `error: {code, message}` beside what did succeed, `code` naming the
+//! cause.
 
-use crate::remote::{self, CliHook, Location};
+use crate::output;
+use crate::remote::{self, Location};
 use crate::user_config;
 use crate::{engine_for, load_context, resolve_commit_author, resolve_store_with_context};
 use runes_core::authorship::escape;
 use runes_core::authorship::keys::PersonKeys;
 use runes_core::authorship::sshsig::SecretKey;
-use runes_core::cache;
 use runes_core::config::Store;
-use runes_core::exchange::{self, PullReport, PushReport};
+use runes_core::exchange::{self, PullReport, PushReport, ReportConflicts};
 use runes_core::layout;
 use runes_core::paths::runes_home;
 use runes_core::{Error, Result};
 use std::path::{Path, PathBuf};
 
-pub const EXIT_NO_REMOTE: i32 = 2;
 pub const EXIT_CONFLICTS: i32 = 3;
 pub const EXIT_UNREACHABLE: i32 = 4;
 pub const EXIT_NO_REMOTE_RUNES: i32 = 5;
 pub const EXIT_PROTOCOL: i32 = 6;
 pub const EXIT_CLOSED: i32 = 7;
+pub const EXIT_NO_REMOTE: i32 = 8;
 
-/// What kind of failure an error message reports, and its exit code.
+/// The text every "no remote" failure starts with.
+const NO_REMOTE: &str = "has no remote;";
+
+/// What kind of failure an error message reports (the JSON error `code`),
+/// and its exit code.
 pub fn error_kind(msg: &str) -> (&'static str, i32) {
     let has = |s: &str| msg.contains(s);
-    if has("cannot reach the remote") {
+    if has(NO_REMOTE) {
+        ("no-remote", EXIT_NO_REMOTE)
+    } else if has("cannot reach the remote") {
         ("unreachable", EXIT_UNREACHABLE)
     } else if has("the far side has no runes") {
         ("no-remote-runes", EXIT_NO_REMOTE_RUNES)
@@ -41,7 +49,7 @@ pub fn error_kind(msg: &str) -> (&'static str, i32) {
     } else if has("closed the connection") || has("closed the stream") {
         ("closed", EXIT_CLOSED)
     } else {
-        ("failed", 1)
+        ("error", 1)
     }
 }
 
@@ -55,6 +63,7 @@ pub enum Direction {
 /// What one pull, push or sync did, as `--json` prints it.
 #[derive(Debug, Default)]
 struct Report {
+    store: String,
     remote: String,
     pulled: usize,
     pushed: usize,
@@ -71,20 +80,27 @@ struct Report {
 }
 
 impl Report {
+    /// The `--json` object, without `schema` (docs/schema.md, JSON
+    /// output): a failure adds `error` beside what did succeed.
     fn json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "schema": 1,
-            "remote": self.remote,
+        let mut out = serde_json::json!({
+            "store": if self.store.is_empty() { None } else { Some(&self.store) },
+            "remote": if self.remote.is_empty() { None } else { Some(&self.remote) },
             "pulled": self.pulled,
             "pushed": self.pushed,
             "signed": self.signed,
             "conflicts": self.conflicts,
-            "drafts_kept": self.drafts,
-            "signature_problems": self.signatures,
+            "draftsKept": self.drafts,
+            "signatureProblems": self.signatures,
             "repaired": self.repaired,
-            "errors": self.errors,
-            "error_kind": self.errors.first().map(|e| error_kind(e).0),
-        })
+        });
+        if let Some(first) = self.errors.first() {
+            out["error"] = serde_json::json!({
+                "code": error_kind(first).0,
+                "message": self.errors.join("; "),
+            });
+        }
+        out
     }
 
     fn print(&self, direction: Direction) {
@@ -193,17 +209,15 @@ fn signing_key() -> Result<Option<SecretKey>> {
 }
 
 fn do_pull(store: &Store, url: &str, remote: &str, report: &mut Report) -> Result<()> {
-    let (known, _, _) = load_context()?;
-    let mut peer = remote::connect(&Location::parse(url)?, false, &known)?;
+    let mut peer = remote::connect(&Location::parse(url)?, false)?;
     let engine = engine_for(store)?;
-    let hook = CliHook {
-        store: Some(store.clone()),
-    };
+    // The index needs no refresh here: it catches up from its channel
+    // checkpoint on its next read.
     let PullReport {
         fetched,
         repaired,
         outcome,
-    } = exchange::pull(&engine, peer.as_mut(), remote, &hook)?;
+    } = exchange::pull(&engine, peer.as_mut(), remote, &ReportConflicts)?;
     report.pulled += fetched;
     report.repaired += repaired;
     report.conflicts.extend(labels(&outcome.conflicts));
@@ -218,8 +232,7 @@ fn do_pull(store: &Store, url: &str, remote: &str, report: &mut Report) -> Resul
 }
 
 fn do_push(store: &Store, url: &str, remote: &str, init: bool, report: &mut Report) -> Result<()> {
-    let (known, _, _) = load_context()?;
-    let mut peer = remote::connect(&Location::parse(url)?, init, &known)?;
+    let mut peer = remote::connect(&Location::parse(url)?, init)?;
     let engine = engine_for(store)?;
     let key = signing_key()?;
     let PushReport {
@@ -236,45 +249,37 @@ fn do_push(store: &Store, url: &str, remote: &str, init: bool, report: &mut Repo
 /// `runes pull` / `push` / `sync`: returns the exit code. Every outcome
 /// prints a report under `--json`, an early failure (an unknown store or
 /// remote) included.
-pub fn run(
-    direction: Direction,
-    store: Option<&str>,
-    remote: Option<&str>,
-    json: bool,
-) -> Result<i32> {
+pub fn run(direction: Direction, store: Option<&str>, remote: Option<&str>) -> Result<i32> {
     let mut report = Report::default();
-    let code = match exchange_with(direction, store, remote, &mut report) {
-        Ok(None) => report.exit_code(),
-        Ok(Some(code)) => code,
-        Err(e) => {
-            report.errors.push(e.to_string());
-            report.exit_code()
+    if let Err(e) = exchange_with(direction, store, remote, &mut report) {
+        report.errors.push(e.to_string());
+    }
+    if output::json() {
+        output::object(report.json());
+        for err in &report.errors {
+            eprintln!("error: {err}");
         }
-    };
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report.json()).unwrap());
     } else {
         report.print(direction);
     }
-    Ok(code)
+    Ok(report.exit_code())
 }
 
-/// The exchange itself; `Some(code)` for an outcome that is not a failure
-/// of the exchange (no remote).
+/// The exchange itself.
 fn exchange_with(
     direction: Direction,
     store: Option<&str>,
     remote: Option<&str>,
     report: &mut Report,
-) -> Result<Option<i32>> {
+) -> Result<()> {
     let (cfg, user_cfg, cwd) = load_context()?;
     let store = resolve_store_with_context(&cfg, &user_cfg, &cwd, store)?;
+    report.store = store.name.clone();
     let Some((name, url)) = pick_remote(&store, remote)? else {
-        report.errors.push(format!(
-            "store '{}' has no remote; add one with `runes store remote add origin <url>`",
+        return Err(Error::new(format!(
+            "store '{}' {NO_REMOTE} add one with `runes store remote add origin <url>`",
             store.name
-        ));
-        return Ok(Some(EXIT_NO_REMOTE));
+        )));
     };
     report.remote = name.clone();
     if matches!(direction, Direction::Pull | Direction::Both) {
@@ -293,7 +298,7 @@ fn exchange_with(
     }
     report.conflicts.sort();
     report.conflicts.dedup();
-    Ok(None)
+    Ok(())
 }
 
 /// Store names and URLs are names in config: plain characters only.
@@ -319,7 +324,11 @@ pub fn remote_add(store: Option<&str>, name: &str, url: &str) -> Result<()> {
     let (cfg, user_cfg, cwd) = load_context()?;
     let store = resolve_store_with_context(&cfg, &user_cfg, &cwd, store)?;
     user_config::store_remote_set(&user_config::global_config_path()?, &store.name, name, url)?;
-    println!("Store '{}': remote '{name}' is {url}", store.name);
+    if output::json() {
+        output::object(serde_json::json!({"store": store.name, "name": name, "url": url}));
+    } else {
+        println!("Store '{}': remote '{name}' is {url}", store.name);
+    }
     Ok(())
 }
 
@@ -332,14 +341,28 @@ pub fn remote_remove(store: Option<&str>, name: &str) -> Result<()> {
             store.name
         )));
     }
-    println!("Store '{}': removed remote '{name}'", store.name);
+    if output::json() {
+        output::object(serde_json::json!({"store": store.name, "name": name, "removed": true}));
+    } else {
+        println!("Store '{}': removed remote '{name}'", store.name);
+    }
     Ok(())
 }
 
 pub fn remote_list(store: Option<&str>) -> Result<()> {
     let (cfg, user_cfg, cwd) = load_context()?;
     let store = resolve_store_with_context(&cfg, &user_cfg, &cwd, store)?;
-    for (name, url) in remotes_of(&store)? {
+    let remotes = remotes_of(&store)?;
+    if output::json() {
+        output::all_items(
+            remotes
+                .iter()
+                .map(|(name, url)| serde_json::json!({"store": store.name, "name": name, "url": url}))
+                .collect(),
+        );
+        return Ok(());
+    }
+    for (name, url) in remotes {
         println!("{name}\t{url}");
     }
     Ok(())
@@ -358,16 +381,28 @@ pub fn clone(url: &str, name: Option<&str>, path: Option<&Path>, default: bool) 
                 .cloned()
                 .ok_or_else(|| Error::new(format!("store '{}' has no path", def.name)))?;
             let (remote, _) = def.remotes.iter().find(|(_, u)| u == url).unwrap();
-            println!(
+            let note = format!(
                 "Store '{}' already has {url} as remote '{remote}': pulling instead",
                 store.name
             );
             let mut report = Report {
+                store: store.name.clone(),
                 remote: remote.clone(),
                 ..Report::default()
             };
             do_pull(&store, url, remote, &mut report)?;
-            report.print(Direction::Pull);
+            if output::json() {
+                eprintln!("{note}");
+                let mut fields = report.json();
+                fields["name"] = serde_json::json!(store.name);
+                fields["path"] = serde_json::json!(store.path.display().to_string());
+                fields["url"] = serde_json::json!(url);
+                fields["cloned"] = serde_json::json!(false);
+                output::object(fields);
+            } else {
+                println!("{note}");
+                report.print(Direction::Pull);
+            }
             return Ok(());
         }
     }
@@ -389,12 +424,9 @@ pub fn clone(url: &str, name: Option<&str>, path: Option<&Path>, default: bool) 
         return Err(Error::new(format!("{} is not empty", path.display())));
     }
     crate::enforce_store_guard(&path);
-    let mut peer = remote::connect(&location, false, &known)?;
-    let store = Store {
-        name: name.clone(),
-        path: path.clone(),
-    };
-    let report = exchange::clone(&path, peer.as_mut(), "origin", &CliHook { store: None })?;
+    let mut peer = remote::connect(&location, false)?;
+    // The index of the new store is built on its first read.
+    let report = exchange::clone(&path, peer.as_mut(), "origin", &ReportConflicts)?;
     let global = user_config::global_config_path()?;
     user_config::config_set(
         &global,
@@ -403,15 +435,27 @@ pub fn clone(url: &str, name: Option<&str>, path: Option<&Path>, default: bool) 
     )?;
     user_config::store_remote_set(&global, &name, "origin", url)?;
     let has_default = user_config::config_get(&global, "defaults.store")?.is_some();
-    if default || !has_default {
+    let is_default = default || !has_default;
+    if is_default {
         user_config::config_set(&global, "defaults.store", &name)?;
     }
-    cache::rebuild_cache(&store)?;
-    println!(
-        "Cloned {url} into store '{name}' at {} ({} changes)",
-        path.display(),
-        report.fetched
-    );
+    if output::json() {
+        output::object(serde_json::json!({
+            "name": name,
+            "path": path.display().to_string(),
+            "url": url,
+            "remote": "origin",
+            "fetched": report.fetched,
+            "default": is_default,
+            "cloned": true,
+        }));
+    } else {
+        println!(
+            "Cloned {url} into store '{name}' at {} ({} changes)",
+            path.display(),
+            report.fetched
+        );
+    }
     Ok(())
 }
 
@@ -432,14 +476,25 @@ pub fn publish(store: Option<&str>, remote_name: &str) -> Result<()> {
     let store = resolve_store_with_context(&cfg, &user_cfg, &cwd, store)?;
     let (name, url) = pick_remote(&store, Some(remote_name))?.expect("named");
     let mut report = Report {
+        store: store.name.clone(),
         remote: name.clone(),
         ..Report::default()
     };
     do_push(&store, &url, &name, true, &mut report)?;
-    println!(
-        "Published store '{}' to {url} ({} changes, {} signed)",
-        store.name, report.pushed, report.signed
-    );
+    if output::json() {
+        output::object(serde_json::json!({
+            "store": store.name,
+            "remote": name,
+            "url": url,
+            "pushed": report.pushed,
+            "signed": report.signed,
+        }));
+    } else {
+        println!(
+            "Published store '{}' to {url} ({} changes, {} signed)",
+            store.name, report.pushed, report.signed
+        );
+    }
     Ok(())
 }
 
@@ -450,7 +505,7 @@ pub fn serve(path: &Path, init: bool) -> Result<()> {
     // working directory happens to sit in.
     let known = crate::known_stores(&user_config::UserConfig::load_global()?)?;
     check_served(path, init, &known)?;
-    remote::serve_stdio(path, init, &known)
+    remote::serve_stdio(path, init)
 }
 
 /// What `serve` may serve (rn-esd review finding 15): the path comes from
@@ -512,6 +567,10 @@ mod tests {
             6
         );
         assert_eq!(error_kind("exchange: the peer closed the connection").1, 7);
-        assert_eq!(error_kind("anything else").1, 1);
+        assert_eq!(error_kind("anything else"), ("error", 1));
+        assert_eq!(
+            error_kind("store 's' has no remote; add one").1,
+            EXIT_NO_REMOTE
+        );
     }
 }

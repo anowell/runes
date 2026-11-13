@@ -440,5 +440,6 @@ fn opening_jj_store_is_refused() {
         .expect("a jj store must not open")
         .to_string();
     assert!(err.contains("This store uses jj"), "{err}");
-    assert!(err.contains("not convertible with this build"), "{err}");
+    assert!(err.contains("needs a one-time conversion"), "{err}");
+    assert!(err.contains("--from-jj"), "{err}");
 }

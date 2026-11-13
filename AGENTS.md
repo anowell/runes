@@ -36,9 +36,14 @@ record just that rune.
 - Tests never touch the real `~/.runes`: integration tests spawn every
   process through `cli/tests/support::TestEnv` (temp `HOME` and `RUNES_HOME`,
   `RUNES_TEST_GUARD=1`, which makes the binary exit 70 on the real home).
-- `cli/src/main.rs` holds the commands; `core/` holds the model, schema,
-  layout (`core/src/layout.rs`), index (`core/src/index/`) and the storage
-  engine (`core/src/engine/`, the only code that names `pijul_core`).
+- `cli/src/main.rs` holds the commands (`cli/src/sync.rs` and
+  `cli/src/remote.rs` pull, push, sync and remotes; `cli/src/authors.rs` who
+  a change is by); `core/` holds the model, schema, layout
+  (`core/src/layout.rs`), index (`core/src/index/`), authorship and keys
+  (`core/src/authorship/`), the exchange (`core/src/exchange/`), the
+  one-time jj conversion (`core/src/migrate/`, feature `migrate-jj`; test it
+  with `cargo test --all-features`) and the storage engine
+  (`core/src/engine/`, the only code that names `pijul_core`).
 - Licence: GPL-3.0-or-later. Link no Pijul crate but `pijul-core`, and no
   `thrussh*`; `core/tests/licences.rs` checks every dependency's licence.
   Outside contributions need a contributor agreement.

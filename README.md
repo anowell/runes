@@ -48,9 +48,13 @@ Building needs a Rust toolchain and a C compiler (SQLite is bundled).
 libgit2 when `pkg-config` finds one (the binary then needs that library at run
 time; on macOS with Homebrew it does), and compiles a bundled copy otherwise.
 
-At run time Runes needs no `pijul`, `jj` or `git` command. If `git` is
-installed, Runes reads `git config user.email` as the last fallback for your
-identity (see [docs/configuration.md](docs/configuration.md)).
+At run time Runes needs no `pijul`, `jj` or `git` command (remotes over ssh
+run the system `ssh`). Who you record as is, first hit wins: `--author`,
+`RUNES_USER`, `user.email`/`user.name` in runes config, then `git config
+user.email` if `git` is installed. A detected AI agent acts for that person:
+its changes name the person first and the agent second ("Ana via claude").
+Each person gets an ed25519 key per machine on their first change; changes
+are signed at push (see [docs/configuration.md](docs/configuration.md#keys)).
 
 ## Getting Started
 
@@ -186,7 +190,7 @@ runes move proj-a3xk7 --project otherproject
 # Archive a rune
 runes archive proj-a3xk7
 
-# Sync store with its remote (none yet: remotes come with rn-esd)
+# Exchange changes with the store's remote (see Remotes below)
 runes sync
 ```
 
@@ -214,11 +218,12 @@ See [docs/configuration.md](docs/configuration.md) for the full configuration re
 
 A store is a directory that holds your runes and their history. Runes
 records each change itself, in process, with the Pijul engine
-(`pijul-core`); one rune's change is one Pijul change. Stores live in the
-Runes home (`$RUNES_HOME`, default `~/.runes`) under `stores/<name>/`. A
-store made by an older runes on jj reports `This store uses jj` and is not
-opened by this build: keep using the previous runes binary for it until the
-migration (rn-uf6) lands.
+(`pijul-core`); one rune's change is one Pijul change: no `pijul` or `jj`
+binary is needed. Stores live in the Runes home (`$RUNES_HOME`, default
+`~/.runes`) under `stores/<name>/`. A store made by an older runes on jj
+reports `This store uses jj` and is converted once with
+`runes store doctor <store> --from-jj`, in a build with the `migrate-jj`
+feature (see [Converting a jj store](#converting-a-jj-store)).
 
 `runes init` creates the first store for you, so `store init` is only needed for a second one.
 
@@ -254,6 +259,52 @@ How a store is laid out (details and the rules behind them in
   1,048,576).
 - The index lives in `$RUNES_HOME/cache/<store>.sqlite`; deleting it is safe.
 
+#### Converting a jj store
+
+The conversion replays the store's jj history (main line) into a new Pijul store, verifies it, then swaps it in; the jj store is kept under `~/.runes/backups/<store>-jj-<date>/`.
+
+1. Stop every agent and editor that uses runes.
+2. With the installed (jj-era) `runes`, commit what is not yet recorded (`runes commit`), so nothing is left uncommitted in the jj store. The new build cannot do this for you.
+3. Build into a separate target directory, so the installed binary is not replaced before the conversion succeeds: `CARGO_TARGET_DIR=target/migrate cargo build --release --features migrate-jj`.
+4. Dry run first: `target/migrate/release/runes store doctor <store> --from-jj --dry-run` writes nothing and reports the plan: duplicate ids and which copy is kept, commits off the main line (left in the backup), uncommitted files, and any path a store may not hold (rename or remove those in jj, then run the dry run again).
+5. `target/migrate/release/runes store doctor <store> --from-jj` (uncommitted files are refused; `--uncommitted carry` lays them over the new store as unrecorded edits, `--uncommitted leave` keeps them in the backup only). One conversion runs at a time.
+6. Only after it reports success, relink the installed `runes` to the new build (or rebuild into the usual target directory), then resume agents.
+
+If the run is killed during the swap, `runes store doctor <store>` finishes it and `runes store doctor <store> --rollback` undoes it; until then, other commands refuse that store. A rollback refuses if the new store holds changes made after the conversion.
+
+To undo a completed conversion by hand (nothing does it for you once the swap has finished): stop agents, move `~/.runes/stores/<store>` aside, move `~/.runes/backups/<store>-jj-<date>/store` back to `~/.runes/stores/<store>`, copy `~/.runes/backups/<store>-jj-<date>/config.kdl.before` over `~/.runes/config.kdl` (if it exists), and relink the jj-era `runes`. Changes recorded in the new store after the conversion are not carried back.
+
+### Remotes
+
+A store's replicas exchange changes with Runes' own protocol, over a local
+path or ssh (the far side runs `runes serve --stdio`; no other server). Each
+change keeps its hash on every replica, and the same changes give the same
+files in any order. Details, limits and what is measured:
+[docs/exchange-protocol.md](docs/exchange-protocol.md).
+
+```bash
+# Replicate a store (a path, ssh://[user@]host[:port]/path, or host:path);
+# its remote `origin` is that URL
+runes store clone ana@host:.runes/stores/team --name team
+
+# Or give an existing store a remote, and create the store there
+runes store remote add origin ana@host:.runes/stores/team
+runes store publish origin
+
+runes pull     # apply the remote's changes here
+runes push     # send this store's changes, signing yours first
+runes sync     # pull, then push
+```
+
+Exit codes of `pull`, `push` and `sync`: 0 done; 3 done with conflicts left
+(listed by id); 1 failed (the report says what did succeed); 4 the remote
+cannot be reached; 5 no `runes` on the far side; 6 a protocol or store
+mismatch; 7 the connection closed; 8 the store has no remote. 2 is a usage
+error, as for every command. A pulled change to a rune you have an
+uncommitted edit of is applied beneath it: your edit stays on disk, and
+`runes commit` refuses it until you take the pulled change in (or
+`--over-pulled` records your edit over it, naming what it undoes).
+
 ## What is measured
 
 Latency targets, p95 wall time of the release binary as a fresh process with
@@ -287,7 +338,9 @@ drifts from it.
 | `cache.cold-rebuild` | first `list` with no index | 10000 ms |
 
 Not shown: targets with `gate=#false` in `benches/targets.kdl` (merge,
-fold, bulk edits, sync) and the 1M-rune tier. Some gates above have missed
+fold, bulk edits) and the 1M-rune tier. The exchange (`sync.noop`,
+`pull.100`, `push.100`) is gated at the small tier only; `pull.500` and
+`clone` are measured, not gated ([docs/exchange-protocol.md](docs/exchange-protocol.md)). Some gates above have missed
 in runs made while other work loaded the machine; those runs are recorded
 with the work that made them, not here.
 

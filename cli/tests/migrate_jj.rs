@@ -164,6 +164,38 @@ fn cli_migrate_dry_run_then_run() {
     );
 }
 
+/// `--json` (rn-eg2): stdout carries one object per run, the person's
+/// lines go to stderr; a refusal is the error object.
+#[test]
+fn cli_migrate_json() {
+    let s = setup("migrate-json");
+    let json = |args: &[&str]| -> (bool, serde_json::Value) {
+        let mut all = args.to_vec();
+        all.push("--json");
+        let out = run(&s, &all, None);
+        let value: serde_json::Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&out)));
+        assert_eq!(value["schema"], 1, "{value}");
+        (out.status.success(), value)
+    };
+    let (ok, v) = json(&["store", "doctor", "proj", "--from-jj", "--dry-run"]);
+    assert!(ok, "{v}");
+    assert_eq!(v["action"], "dry-run");
+    assert!(
+        v["plan"].as_str().unwrap().contains("commits to replay: 3"),
+        "{v}"
+    );
+    let (ok, v) = json(&["store", "doctor", "proj", "--from-jj"]);
+    assert!(ok, "{v}");
+    assert_eq!(v["action"], "migrated");
+    assert_eq!(v["verified"]["runes"], 2, "{v}");
+    assert!(PathBuf::from(v["backup"].as_str().unwrap()).is_dir(), "{v}");
+    assert_migrated(&s);
+    let (ok, v) = json(&["store", "doctor", "proj", "--rollback"]);
+    assert!(!ok);
+    assert_eq!(v["error"]["code"], "error", "{v}");
+}
+
 #[test]
 fn cli_migrate_refuses_uncommitted_edits_by_default() {
     let s = setup("migrate-uncommitted");
@@ -350,6 +382,7 @@ fn cli_half_swapped_store_is_not_used_and_rollback_keeps_later_work() {
             message: "late".into(),
             authors: vec![Author::new("Ann", "ann@example.com")],
             batch: None,
+            timestamp: None,
         };
         engine
             .record_dated(&lock, &[PathBuf::from(path)], &meta, T0 + 999)

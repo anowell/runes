@@ -251,8 +251,15 @@ Defines a named store:
 - `path` — absolute path to the store
 - `backend` — no longer used: `"pijul"` is accepted and ignored; any other
   value (a jj store from an older runes) is refused, for that store only,
-  as not convertible with this build (rn-uf6): use the previous runes
-  binary for it. `sync --all` skips it and reports it.
+  until it is converted once with `runes store doctor <store> --from-jj`
+  (README, "Converting a jj store"); the conversion drops the key.
+- `remote "<name>" "<url>"` — one child per remote of the store, in order
+  (rn-esd). `<url>` is a local path, `file://<path>`,
+  `ssh://[user@]host[:port]/path` or `host:path`. Written by
+  `runes store remote add|remove` and `runes store clone` (which adds
+  `origin`); `pull`, `push` and `sync` use `--remote`, else `origin`, else
+  the only one. The protocol is in
+  [docs/exchange-protocol.md](exchange-protocol.md).
 
 ### `new`
 

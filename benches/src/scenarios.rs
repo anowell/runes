@@ -41,7 +41,10 @@ pub const NAMES: &[&str] = &[
     "fold.one",
     "merge.comment-resolve",
     "pull.100",
+    "pull.500",
+    "push.100",
     "sync.noop",
+    "clone",
 ];
 
 pub const WARMUP_RUNS: usize = 3;
@@ -71,6 +74,9 @@ pub fn mutates(name: &str) -> bool {
             | "move.rewrite-refs"
             | "list.all.after-rebuild"
             | "list.fresh.after-touch"
+            | "pull.100"
+            | "pull.500"
+            | "push.100"
     )
 }
 
@@ -81,6 +87,14 @@ enum Prep {
     Touch(Vec<usize>),
     /// Delete the store's cache.
     DropCache,
+    /// Make sure the store has remote `origin`, a replica of it (rn-esd).
+    Mirror,
+    /// Record this many new runes, one change each, in the mirror
+    /// (`true`) or in the store (`false`), after making sure of the mirror.
+    Add(usize, bool),
+    /// Make sure of the mirror; remove the last run's clone and its store
+    /// definition, so `store clone` clones again.
+    FreshClone,
     /// Delete the store's cache and set every rune's mtime to now (a
     /// checkout, clone or migration: files newer than their changes).
     DropCacheTouchAll,
@@ -106,6 +120,10 @@ const MOVE_TO: &str = "{move-to}";
 /// many changes back in its own history.
 pub const REVISIONS_BACK: usize = 100;
 const REVISION: &str = "{revision}";
+/// Arguments standing in for the mirror's path and a clone's target.
+const MIRROR: &str = "{mirror}";
+const CLONE_TARGET: &str = "{clone}";
+const CLONE_NAME: &str = "bclone";
 
 enum Plan {
     Run {
@@ -264,8 +282,38 @@ fn plan(name: &str, spec: &Spec) -> Plan {
         },
         "fold.one" => Plan::Unsupported("no draft fold yet (rn-ghj)"),
         "merge.comment-resolve" => Plan::Unsupported("no comment resolver yet (rn-zzo)"),
-        "pull.100" => Plan::Unsupported("no pull between stores yet (rn-esd)"),
-        "sync.noop" => Plan::Unsupported("no remotes yet (rn-esd)"),
+        // Local-path remote `origin`, a copy of the store (rn-esd).
+        "pull.100" => Plan::Run {
+            args: args(&["pull"]),
+            prep: Prep::Add(100, true),
+        },
+        // A bucket-sized pull (review finding 12): 500 new runes, mostly in
+        // one bucket.
+        "pull.500" => Plan::Run {
+            args: args(&["pull"]),
+            prep: Prep::Add(500, true),
+        },
+        "push.100" => Plan::Run {
+            args: args(&["push"]),
+            prep: Prep::Add(100, false),
+        },
+        // A whole-store clone over a local path.
+        "clone" => Plan::Run {
+            args: args(&[
+                "store",
+                "clone",
+                MIRROR,
+                "--name",
+                CLONE_NAME,
+                "--path",
+                CLONE_TARGET,
+            ]),
+            prep: Prep::FreshClone,
+        },
+        "sync.noop" => Plan::Run {
+            args: args(&["sync"]),
+            prep: Prep::Mirror,
+        },
         _ => Plan::Unsupported("unknown scenario"),
     }
 }
@@ -346,6 +394,26 @@ impl Bench {
             Prep::TouchAll => {
                 set_rune_mtimes(&self.store, std::time::SystemTime::now()).map(|_| ())
             }
+            Prep::Mirror => self.ensure_mirror(),
+            Prep::FreshClone => {
+                self.ensure_mirror()?;
+                let target = self.clone_target();
+                if target.exists() {
+                    fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+                }
+                forget_store(&self.home.join(".runes").join("config.kdl"), CLONE_NAME)
+            }
+            Prep::Add(n, in_mirror) => {
+                self.ensure_mirror()?;
+                let root = if *in_mirror {
+                    self.mirror()
+                } else {
+                    self.store.clone()
+                };
+                // Distinct ids per side and round, past the fixture's.
+                let base = if *in_mirror { 20_000_000 } else { 30_000_000 };
+                add_runes(&root, base + round * 1000, *n)
+            }
             Prep::DropCache => {
                 let cache = self.home.join(".runes").join("cache");
                 for entry in fs::read_dir(&cache).into_iter().flatten().flatten() {
@@ -412,6 +480,16 @@ impl Bench {
             Plan::Resolve => return self.run_resolve(),
             Plan::Run { args, prep } => (args, prep),
         };
+        let args: Vec<String> = args
+            .into_iter()
+            .map(|a| match a.as_str() {
+                // As a `file://` URL: the store's own `origin` names the
+                // bare path, and a URL a store has is pulled, not cloned.
+                MIRROR => format!("file://{}", self.mirror().display()),
+                CLONE_TARGET => self.clone_target().to_string_lossy().to_string(),
+                _ => a,
+            })
+            .collect();
         let revisions = if args.iter().any(|a| a == REVISION) {
             match self.deep_revisions() {
                 Ok(revs) => revs,
@@ -484,6 +562,33 @@ impl Bench {
 }
 
 impl Bench {
+    fn mirror(&self) -> PathBuf {
+        self.home.join("mirror")
+    }
+
+    fn clone_target(&self) -> PathBuf {
+        self.home.join("clone-target")
+    }
+
+    /// A replica of the store at `<home>/mirror`, the store's remote
+    /// `origin`: made once, by copying the store.
+    fn ensure_mirror(&self) -> Result<(), String> {
+        let mirror = self.mirror();
+        if mirror.exists() {
+            return Ok(());
+        }
+        copy_tree(&self.store, &mirror).map_err(|e| format!("copy mirror: {e}"))?;
+        self.runes(&[
+            "store",
+            "remote",
+            "add",
+            "origin",
+            &mirror.to_string_lossy(),
+            "--store",
+            STORE_NAME,
+        ])
+    }
+
     /// The deep rune's changes `REVISIONS_BACK` and `REVISIONS_BACK - 1`
     /// back in its history.
     fn deep_revisions(&self) -> Result<Vec<String>, String> {
@@ -564,6 +669,32 @@ pub fn percentile(samples: &[f64], pct: f64) -> f64 {
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
+/// Record `n` new runes in the store at `root`, one change each, with ids
+/// from `first`.
+fn add_runes(root: &Path, first: usize, n: usize) -> Result<(), String> {
+    use runes_core::engine::{Author, ChangeMeta};
+    use runes_core::model::{new_rune_doc, render_doc};
+    let err = |e: runes_core::Error| e.to_string();
+    let engine = Engine::open(root).map_err(err)?;
+    let lock = engine.lock_write().map_err(err)?;
+    let author = Author::new("Bench", "bench@runes.dev");
+    for i in first..first + n {
+        let id = format!("{PROJECT}-{}", fixture::short_id(i));
+        let rel = fixture::relpath(i);
+        runes_core::layout::prepare(&engine, &lock, &rel).map_err(err)?;
+        let doc = new_rune_doc(&id, "task", &fixture::title(i), "Pulled.\n", None);
+        fs::write(root.join(&rel), render_doc(&doc)).map_err(|e| e.to_string())?;
+        engine
+            .record(
+                &lock,
+                &[rel],
+                &ChangeMeta::new(format!("Add {id}"), author.clone()),
+            )
+            .map_err(err)?;
+    }
+    Ok(())
+}
+
 /// Copy a directory tree (the cached fixture is never run against directly).
 pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::create_dir_all(to)?;
@@ -614,6 +745,19 @@ fn set_rune_mtimes(store: &Path, when: std::time::SystemTime) -> Result<usize, S
         return Err(format!("no runes to age under {}", store.display()));
     }
     Ok(aged)
+}
+
+/// Drop `store "<name>"` from the config file at `path`.
+fn forget_store(path: &Path, name: &str) -> Result<(), String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let mut doc: kdl::KdlDocument = text.parse().map_err(|e| format!("{e}"))?;
+    doc.nodes_mut().retain(|n| {
+        !(n.name().value() == "store"
+            && n.entries().first().and_then(|e| e.value().as_string()) == Some(name))
+    });
+    fs::write(path, doc.to_string()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

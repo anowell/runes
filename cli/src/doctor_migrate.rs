@@ -3,6 +3,8 @@
 //! by an interrupted swap) and `--rollback`. Deleted with the `migrate-jj`
 //! feature once the user's stores are converted.
 
+#[cfg(feature = "migrate-jj")]
+use crate::output;
 use runes_core::paths::runes_home;
 use runes_core::{Error, Result};
 use std::path::{Path, PathBuf};
@@ -51,6 +53,20 @@ pub fn run(_: &str, _: bool, _: bool, _: bool, _: &str) -> Result<()> {
     ))
 }
 
+/// A line for the person: on stdout, or on stderr under `--json` (stdout
+/// then carries one object).
+#[cfg(feature = "migrate-jj")]
+fn tell(line: &str) {
+    if output::json() {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
+}
+
+/// `store doctor --from-jj | --rollback`, and finishing an interrupted
+/// swap. `--json` (docs/schema.md): `{store, action, ...}`, `action` one of
+/// `dry-run`, `migrated`, `resumed`, `rolled-back`.
 #[cfg(feature = "migrate-jj")]
 pub fn run(
     name: &str,
@@ -72,15 +88,29 @@ pub fn run(
         }
         if rollback {
             let swap = cutover::rollback(&marker)?;
-            println!(
+            tell(&format!(
                 "Rolled back: the jj store is at {} again and the config is restored.",
                 swap.store.display()
-            );
+            ));
+            if output::json() {
+                output::object(serde_json::json!({
+                    "store": name,
+                    "action": "rolled-back",
+                    "path": swap.store.display().to_string(),
+                }));
+            }
             return Ok(());
         }
         let swap = cutover::resume(&marker, &rewrite)?;
-        println!("Finished the interrupted migration of '{name}'.");
+        tell(&format!("Finished the interrupted migration of '{name}'."));
         after_swap(&swap);
+        if output::json() {
+            output::object(serde_json::json!({
+                "store": name,
+                "action": "resumed",
+                "backup": swap.backup_store().display().to_string(),
+            }));
+        }
         return Ok(());
     }
     if rollback {
@@ -107,7 +137,13 @@ pub fn run(
                 archived: Some(runes_core::cache::ArchivedMode::Include),
                 ..Default::default()
             };
-            Ok(runes_core::cache::query_cache(&check, &filter)?.len())
+            // The index also keeps a row for a file that does not parse
+            // (marked unparsable or fragment); the count compared with the
+            // files is of the runes that parse.
+            Ok(runes_core::cache::query_cache(&check, &filter)?
+                .iter()
+                .filter(|row| row.conflict < 2)
+                .count())
         })();
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
@@ -134,13 +170,20 @@ pub fn run(
         alloc: None,
     };
     let outcome = migration::migrate(&params, &mut hooks)?;
-    print!("{}", outcome.plan_text);
+    tell(outcome.plan_text.trim_end());
     if dry_run {
-        println!("Dry run: nothing was written. Run again without --dry-run to migrate.");
+        tell("Dry run: nothing was written. Run again without --dry-run to migrate.");
+        if output::json() {
+            output::object(serde_json::json!({
+                "store": name,
+                "action": "dry-run",
+                "plan": outcome.plan_text,
+            }));
+        }
         return Ok(());
     }
     if let Some(report) = &outcome.verify {
-        println!(
+        tell(&format!(
             "Verified: {} runes, {} other files, {} changes (+{} directory changes), {} copies dropped, history of {} runes, {} texts at {} sampled commits, clone equal.",
             report.runes,
             report.other_files,
@@ -150,28 +193,49 @@ pub fn run(
             report.history_checked,
             report.sampled_texts,
             report.samples
-        );
+        ));
     }
-    println!("Migrated in {:.1}s.", outcome.seconds);
+    tell(&format!("Migrated in {:.1}s.", outcome.seconds));
     if let Some(swap) = &outcome.swap {
         after_swap(swap);
+    }
+    if output::json() {
+        output::object(serde_json::json!({
+            "store": name,
+            "action": "migrated",
+            "plan": outcome.plan_text,
+            "seconds": outcome.seconds,
+            "verified": outcome.verify.as_ref().map(|r| serde_json::json!({
+                "runes": r.runes,
+                "otherFiles": r.other_files,
+                "changes": r.changes,
+                "directoryChanges": r.fixed_changes,
+                "droppedCopies": r.dropped_copies,
+                "historyChecked": r.history_checked,
+                "sampledTexts": r.sampled_texts,
+                "samples": r.samples,
+            })),
+            "backup": outcome.swap.as_ref().map(|s| s.backup_store().display().to_string()),
+        }));
     }
     Ok(())
 }
 
 #[cfg(feature = "migrate-jj")]
 fn after_swap(swap: &runes_core::migrate::cutover::Swap) {
-    if let Ok(store) = super::load_store(&swap.name) {
+    let store = super::load_context()
+        .and_then(|(stores, _, _)| runes_core::config::get_store(&stores, &swap.name));
+    if let Ok(store) = store {
         if let Err(e) = runes_core::cache::rebuild_cache(&store) {
-            eprintln!("warning: rebuilding the cache failed: {e}");
+            eprintln!("warning: rebuilding the index failed: {e}");
         }
     }
-    println!(
+    tell(&format!(
         "The jj store is kept at {} (with jj-to-pijul.tsv and MIGRATION-REPORT.txt beside it).",
         swap.backup_store().display()
-    );
-    println!("Next, before any agent runs again:");
-    println!("  1. keep every agent stopped: the previous runes binary cannot read the new store;");
-    println!("  2. relink the installed runes (e.g. ~/bin/runes) to this build;");
-    println!("  3. then resume agents.");
+    ));
+    tell("Next, before any agent runs again:");
+    tell("  1. keep every agent stopped: the previous runes binary cannot read the new store;");
+    tell("  2. relink the installed runes (e.g. ~/bin/runes) to this build;");
+    tell("  3. then resume agents.");
 }

@@ -203,13 +203,17 @@ finished by running it again (Shown: `exchange_idempotent_on_duplicate_put`,
 `cli/tests/remotes.rs::exchange_interrupted_transfer_resumes`, where the
 server's stream is cut mid-transfer). Only the touched
 files are written out. Then the receiver's post-apply hook runs, still under
-the lock: today it reports conflicts and refreshes the index; merge resolvers
-(rn-zzo) and fold (rn-ghj) plug in here (Not shown until they land).
+the lock: today it reports conflicts; merge resolvers (rn-zzo) and fold
+(rn-ghj) plug in here (Not shown until they land). The index needs no step
+here: every index of the store compares its channel checkpoint with the
+store on its next read and ingests the changes since (docs/schema.md, Index),
+whoever applied them, a `serve` for another machine included (Shown:
+`cli/tests/remotes.rs::pulled_changes_reach_the_index_without_fresh`).
 
 ### Drafts (Decided)
 
 A touched file with an unrecorded edit is left exactly as it is; its path is
-reported (`drafts_kept`) and marked locally (`.pijul/runes-drafts-behind`).
+reported (`draftsKept`) and marked locally (`.pijul/runes-drafts-behind`).
 Recording that file is then refused while it differs from the pulled text,
 because recording it would undo the pulled changes; `runes commit
 --over-pulled` accepts it as it is. The mark clears when the file matches the
@@ -228,27 +232,32 @@ Folding the draft over pulled changes is rn-ghj's.
   `push_signs_person_changes_only`, `sign_unsigned_skips_changes_from_elsewhere`.
 - **On receive**, a change is accepted whatever its signature says, and
   invalid signatures are reported (`signatures` in a `put` reply,
-  `signature_problems` in `--json`). A hub may refuse instead (Not shown).
+  `signatureProblems` in `--json`). A hub may refuse instead (Not shown).
 
 ## Commands and exit codes
 
 `runes pull`, `runes push`, `runes sync` (pull, then push, whole store) take
-`--store`, `--remote` (default `origin`, else the only remote) and `--json`:
-`{"schema": 1, "remote", "pulled", "pushed", "signed", "repaired",
-"conflicts": [ids], "drafts_kept": [ids], "signature_problems", "errors",
-"error_kind"}`, printed on every failure, early ones (an unknown store or
-remote) included. Paths a peer names are only labels (by file name, control
+`--store` and `--remote` (default `origin`, else the only remote). With the
+global `--json` they print one object (docs/schema.md, JSON output):
+`{"schema": 1, "store", "remote", "pulled", "pushed", "signed",
+"conflicts": [ids], "draftsKept": [ids], "signatureProblems", "repaired"}`;
+a failure adds `"error": {"code", "message"}` beside what did succeed, early
+ones (an unknown store or remote) included, and the message also goes to
+stderr. Paths a peer names are only labels (by file name, control
 characters escaped); no file is opened for them. `conflicts` lists every
 conflict standing in the store, not only those this exchange made. Exit
-codes: 0 done and clean; 2 no remote configured; 3 done with conflicts left;
-4 the remote cannot be reached (ssh failed, exit 255, or connection refused);
-5 the far side has no `runes` (exit 126/127); 6 a protocol error (version,
-different stores, garbage); 7 the peer closed the connection (with its exit
-status and the tail of its stderr); 1 any other failure. The report says what
-succeeded (a failed push after a good pull reports the pull). Shown:
-`sync_no_remote_exits_2`, `sync_with_conflict_exits_3_and_lists_ids`,
+codes, with the error `code`: 0 done and clean; 3 done with conflicts left
+(no error); 1 `error`, any other failure; 4 `unreachable`, the remote cannot
+be reached (ssh failed, exit 255, or connection refused); 5
+`no-remote-runes`, the far side has no `runes` (exit 126/127); 6 `protocol`,
+a protocol error (version, different stores, garbage); 7 `closed`, the peer
+closed the connection (with its exit status and the tail of its stderr); 8
+`no-remote`, the store has no remote. Exit 2 is a usage error, as for every
+command (it was "no remote" before the exchange met rn-eg2's conventions).
+The report says what succeeded (a failed push after a good pull reports the
+pull). Shown: `sync_no_remote_exits_8`, `sync_with_conflict_exits_3_and_lists_ids`,
 `sync_push_failure_after_pull_reports_partial`, `json_report_on_every_failure`,
-`ssh_failures_are_told_apart`.
+`ssh_failures_are_told_apart`, `cli/tests/json_ux.rs::json_sync`.
 
 Change messages and paths from any peer have their control characters
 escaped before `log`, `show` or `blame` print them (lines stay lines; Shown:
@@ -324,6 +333,10 @@ Sampling `clone`: about half the time goes to finding the path of each
 touched file (`find_path` opens each new file's change file once), the rest
 to applying and writing out. A larger change-file cache (4096 entries) did
 not change it (27.3 s against 26.9 s, single runs) and was not kept.
+
+These numbers were measured before the exchange was integrated with the
+index of rn-xzr (which replaced the cache a pull used to refresh); after it:
+Not shown.
 
 Received change files get a plain `fsync` before they are renamed into
 place (a full `sync_all`, `F_FULLFSYNC` on macOS, took `pull.100` to 991 ms).

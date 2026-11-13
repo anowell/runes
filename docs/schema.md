@@ -60,7 +60,7 @@ Index (not canonical, rebuildable; `core/src/index/`):
 
 ```text
 ~/.runes/cache/
-  <store>.sqlite        # sqlite, WAL; schema version (6) in PRAGMA user_version
+  <store>.sqlite        # sqlite, WAL; schema version (7) in PRAGMA user_version
   <store>.sqlite.lock   # serializes index writers
 ```
 
@@ -80,7 +80,10 @@ Freshness contract (Shown by the tests in `cli/tests/index.rs`):
   `<store>.sqlite.lock`, then `BEGIN IMMEDIATE` (busy timeout 5 s), and
   re-read the checkpoint inside the transaction.
 - **Runes' own writes** (`new`, `edit`, `comment`, `commit`, `move`, …)
-  update their rows in the same command.
+  update their rows in the same command. Changes that arrive by `pull`, or
+  by a `push` to this store, are ingested by the next read through the
+  checkpoint like any other channel change
+  (`cli/tests/remotes.rs::pulled_changes_reach_the_index_without_fresh`).
 - **Direct file edits are expected.** Each row keeps the ingested size,
   mtime (ns) and content hash. A read `stat`s only the rows it returns,
   hashes a file only when size or mtime differ, re-reads it when the hash
@@ -228,6 +231,27 @@ when there is no email. Passing `--assignee "Ana Ruiz <ana@example.com>"` writes
 `runes show` renders it back per `user.format`. See
 [configuration.md](configuration.md#names-and-emails).
 
+Besides runes, a store holds (`core/src/engine/store_paths.rs`, the only
+paths a pull accepts):
+
+- `.mailmap`: canonical email to display name. Its first version is a
+  fixed-content change (empty, `runes: file .mailmap`), the same on every
+  replica, so two first writes conflict visibly instead of adding two files.
+- `.runes/keys/<KEY>-<tag>.kdl`: one key claim per person and machine (the
+  person and a random machine label), recorded with that person's first
+  change from the machine; `.runes` and `.runes/keys` are fixed-content
+  changes. The keys themselves live outside the store:
+  `$RUNES_HOME/keys/<email>-<tag>` and `.pub`
+  ([configuration.md](configuration.md#keys)).
+- `.kinds/` at the root or in a project: `schema.kdl` and `<kind>.md`
+  templates.
+
+Each change records its authors, inside its hash: a person's entry
+`{name, email, key}` (key: their ed25519 public key on that machine), and
+for an agent's change a second entry `{name = <agent>, role = "agent",
+session, on-behalf-of = <person's email>}`. Runes' own bookkeeping changes
+have exactly `{name = "runes"}` and no signature.
+
 ### Body conventions
 
 The `# Title` heading is the source of truth for the document title.
@@ -337,7 +361,8 @@ not rewritten (Not shown, later). Tests: `cli/tests/json_ux.rs`
 
 ## JSON output
 
-Every command but `init` takes `--json` (schema 1, rn-eg2). Shown by
+Every command but `init` and the hidden `serve --stdio` (its stdout is the
+exchange protocol) takes `--json` (schema 1, rn-eg2). Shown by
 `cli/tests/json_ux.rs`, which runs every command with `--json`, failures
 included.
 
@@ -345,13 +370,18 @@ included.
   and notes go to stderr. With `--json` nothing opens an editor (`-e` is an
   error) and nothing prompts.
 - Every object has `"schema": 1` first. A change to any shape below bumps it.
-- **Collections** (`list`, `search`, `log`, `sync`, `store list`,
-  `config list`): `{"schema", "items", "total", "offset", "limit"}`;
-  `limit` is null when there is none.
+- **Collections** (`list`, `search`, `log`, `store list`,
+  `store remote list`, `config list`): `{"schema", "items", "total",
+  "offset", "limit"}`; `limit` is null when there is none.
 - **One result**: its fields beside `"schema"`.
 - **Failure**: `{"schema": 1, "error": {"code", "message"}}` and a non-zero
   exit: code `usage` (exit 2) for arguments the parser rejected, `error`
-  (exit 1) otherwise. The message is also written to stderr.
+  (exit 1) otherwise. The message is also written to stderr. `pull`, `push`
+  and `sync` keep their report beside `error` and name the cause:
+  `no-remote` (exit 8), `unreachable` (4), `no-remote-runes` (5),
+  `protocol` (6), `closed` (7), `error` (1); conflicts left are exit 3 with
+  no `error` ([exchange-protocol.md](exchange-protocol.md#commands-and-exit-codes);
+  `cli/tests/json_ux.rs::json_sync`, `cli/tests/remotes.rs`).
 - Times are RFC 3339 in UTC (`"2026-11-13T02:19:12Z"`), or null. Human
   output shows times in the local time zone (`TZ`), in every command.
 - A status is `{"state": "wip", "substate": "review"}` (`substate` null when
@@ -378,20 +408,26 @@ included.
 
 | Command | Shape |
 |---------|-------|
-| `show` | RuneSummary + `milestone`, `deps` (`[{id, status}]`), `relations` (`[{kind, id, status}]`), `incoming` (`[{kind, id, status}]`, kinds as in [References](#references)), `fields` (other frontmatter lines, as written), `revision` (with `--revision`, else null), `body`. A file that does not parse: its summary + `body` (the raw text). |
+| `show` | RuneSummary + `milestone`, `deps` (`[{id, status}]`), `relations` (`[{kind, id, status}]`), `incoming` (`[{kind, id, status}]`, kinds as in [References](#references)), `fields` (other frontmatter lines, as written), `revision` (with `--revision`, else null), `createdBy` and `updatedBy` (the rune's first and last change, as of `--revision`: `{revision, time, authors, verification}` as in `log`; null for a draft), `body`. A file that does not parse: its summary + `body` (the raw text). |
 | `new`, `edit`, `comment`, `archive`, `restore` | RuneSummary + `committed` |
 | `move` | RuneSummary of the moved rune + `committed`, `previousId`, `rewritten` (ids of the runes whose references were rewritten) |
 | `delete` | `id`, `store`, `path`, `relPath`, `deleted`, `committed` |
 | `commit` | `store`, `scope`, `committed` |
 | `list --kind milestones` | collection of `id`, `kind`, `status`, `title`, `assignee`, `labels`, `store`, `project`, `path`, `relPath`, `archived`, `children` (`{total, closed, wip, todo, completePct}`) |
-| `log` | collection of `revision`, `time`, `authors` (`[{name, email}]`, the person first), `message`, `runes` (ids); with `--section`: `revision`, `time`, `message`, `diff` (lines) |
+| `log` | collection of `revision`, `time`, `authors`, `verification`, `message`, `runes` (ids); with `--section`: `revision`, `time`, `message`, `diff` (lines). `authors`: `[{name, email}]`, the person as the store's key claims attribute them, then `{name, role: "agent"}` when an agent acted for them. `verification`: `{state}`, `state` one of `signed` (with `person`), `unsigned`, `invalid` (with `reason`), `bookkeeping` |
 | `diff` | `id`, `store`, `path`, `relPath`, `revision`, `from`, `to`, `changed`, `diff` (unified text) |
-| `sync` | collection of `store`, `result` (`no-remote`, `skipped`), `message` |
+| `pull`, `push`, `sync` | `store`, `remote`, `pulled`, `pushed`, `signed`, `conflicts` (ids), `draftsKept` (ids), `signatureProblems`, `repaired`; a failure adds `error` (above) beside what did succeed |
+| `store clone` | `name`, `path`, `url`, `remote` (`origin`), `fetched`, `default`, `cloned` (true); a URL a store already has is pulled instead: the `pull` fields + `name`, `path`, `url`, `cloned` (false) |
+| `store publish` | `store`, `remote`, `url`, `pushed`, `signed` |
+| `store remote add` | `store`, `name`, `url` |
+| `store remote remove` | `store`, `name`, `removed` |
+| `store remote list` | collection of `store`, `name`, `url` |
 | `store list` | collection of `name`, `path`, `default` |
 | `store info` | `name`, `path`, `engine`, `changes`, `state`, `uncommitted` (`[{id, relPath}]`) |
 | `store init` | `name`, `path`, `default` |
 | `store remove` | `name`, `path`, `removed` (false: Runes never deletes a store), `message` |
 | `store doctor` | `store`, `migrated`, `indexRebuilt`, `draftsPruned` |
+| `store doctor --from-jj`, `--rollback`, finishing an interrupted conversion | `store`, `action` (`dry-run`, `migrated`, `rolled-back`, `resumed`); `dry-run`: `plan` (text); `migrated`: `plan`, `seconds`, `verified` (`{runes, otherFiles, changes, directoryChanges, droppedCopies, historyChecked, sampledTexts, samples}`), `backup`; `rolled-back`: `path`; `resumed`: `backup` (`cli/tests/migrate_jj.rs::cli_migrate_json`) |
 | `config list` | collection of `key`, `value`, `source` |
 | `config get`, `set`, `unset` | `key`, `value` (null after `unset`), `source` |
 | `quickstart` | `audience`, `text` |

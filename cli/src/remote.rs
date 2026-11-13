@@ -13,11 +13,9 @@
 //!   `RUNES_REMOTE_RUNES` the `runes` run on the far side.
 
 use runes_core::authorship::escape;
-use runes_core::cache;
-use runes_core::config::Store;
-use runes_core::engine::{Applied, ChangeHash, Engine, LogPage, LogPosition, StoreId, WriteLock};
+use runes_core::engine::{ChangeHash, LogPage, LogPosition, StoreId};
 use runes_core::exchange::wire::{self, TimeoutReader, Wire};
-use runes_core::exchange::{Peer, PostApply, PutReport, Server};
+use runes_core::exchange::{Peer, PutReport, ReportConflicts, Server};
 use runes_core::{Error, Result};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -113,35 +111,6 @@ pub fn ssh_command(host: &str, port: Option<u16>, path: &str, init: bool) -> Vec
     argv.push(host.to_string());
     argv.push(format!("{remote} serve --stdio{init} {}", sh_quote(path)));
     argv
-}
-
-/// The store a receiving path belongs to, if this machine's config names
-/// it: its index is refreshed after a batch applies.
-pub struct CliHook {
-    pub store: Option<Store>,
-}
-
-impl PostApply for CliHook {
-    fn after_apply(
-        &self,
-        engine: &Engine,
-        _: &WriteLock,
-        applied: &Applied,
-    ) -> Result<Vec<PathBuf>> {
-        match &self.store {
-            Some(store) => cache::refresh(store, &applied.paths, Some(now()))?,
-            // No index of this store here: whoever indexes it next rebuilds.
-            None => std::fs::write(engine.root().join(cache::REINDEX_MARKER), "")?,
-        }
-        Ok(applied.conflicts.clone())
-    }
-}
-
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or_default()
 }
 
 /// What a session's far side wrote on stderr: the last bytes, kept for
@@ -344,18 +313,12 @@ impl Peer for SshPeer {
 }
 
 /// Open a session with the replica at `location`. `init` creates the store
-/// there on `hello` if there is none (`store publish`). `known` is this
-/// machine's store definitions, to find a local remote's index.
-pub fn connect(location: &Location, init: bool, known: &[Store]) -> Result<Box<dyn Peer>> {
+/// there on `hello` if there is none (`store publish`). A store's index
+/// needs no hook: it catches up from its channel checkpoint when next
+/// opened, whoever applied the changes.
+pub fn connect(location: &Location, init: bool) -> Result<Box<dyn Peer>> {
     match location {
-        Location::Local(path) => {
-            let store = known.iter().find(|s| same_path(&s.path, path)).cloned();
-            Ok(Box::new(Server::new(
-                path,
-                init,
-                Box::new(CliHook { store }),
-            )))
-        }
+        Location::Local(path) => Ok(Box::new(Server::new(path, init, Box::new(ReportConflicts)))),
         Location::Ssh { host, port, path } => Ok(Box::new(SshPeer::spawn(&ssh_command(
             host, *port, path, init,
         ))?)),
@@ -371,9 +334,8 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 
 /// Serve one session of the exchange on stdin and stdout for the store at
 /// `path` (`runes serve --stdio`).
-pub fn serve_stdio(path: &Path, init: bool, known: &[Store]) -> Result<()> {
-    let store = known.iter().find(|s| same_path(&s.path, path)).cloned();
-    let mut server = Server::new(path, init, Box::new(CliHook { store }));
+pub fn serve_stdio(path: &Path, init: bool) -> Result<()> {
+    let mut server = Server::new(path, init, Box::new(ReportConflicts));
     let mut input = TimeoutReader::new(std::io::stdin(), wire::idle_timeout());
     let stdout = std::io::stdout();
     let mut output = stdout.lock();

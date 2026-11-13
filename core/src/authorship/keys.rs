@@ -569,9 +569,7 @@ fn backed_claim(
 ) -> Option<(String, KeyClaim)> {
     use crate::engine::Verdict;
     let rel = Path::new(CLAIMS_DIR).join(name);
-    let history = engine.history(&rel, usize::MAX).ok()?;
-    let added = history.last()?;
-    let text = engine.file_at(&rel, added.hash, true).ok()??;
+    let (added, text) = first_version(engine, &rel)?;
     let (key, claim) = KeyClaim::parse(&text)?;
     if KeyClaim::path(&key, &claim.person) != rel {
         return None;
@@ -597,6 +595,29 @@ fn backed_claim(
         )
     };
     backed.then_some((b64, claim))
+}
+
+/// The change that added the file at `rel` (the one that made its inode),
+/// and the text that change gave it. Read without walking the file's
+/// history (reads never do, rn-xzr) when every recorded line is still
+/// credited to that change: a later change could only have removed lines,
+/// so what parses is what it wrote, and the claim's path must match it
+/// anyway. Any other edit means a history read.
+fn first_version(
+    engine: &crate::engine::Engine,
+    rel: &Path,
+) -> Option<(crate::engine::ChangeInfo, String)> {
+    let key = engine.file_key(rel).ok()??;
+    let hash = crate::engine::ChangeHash::parse(key.split_once('.')?.0)?;
+    let added = engine.change_info(hash).ok()?;
+    let recorded = engine.annotate(rel, None).ok()??;
+    let untouched = recorded.credits.iter().all(|c| c.change == hash);
+    let text = if untouched {
+        recorded.text
+    } else {
+        engine.file_at(rel, hash, true).ok()??
+    };
+    Some((added, text))
 }
 
 /// This machine's label for key claims: a random name made once and kept in

@@ -214,18 +214,23 @@ fn network(name: &str, n: usize) -> (Machine, Vec<Machine>, String) {
     (hub, others, shared)
 }
 
+/// No remote is exit 8 (exit 2 is a usage error for every command,
+/// docs/schema.md "JSON output").
 #[test]
-fn sync_no_remote_exits_2() {
+fn sync_no_remote_exits_8() {
     let m = Machine::new("no-remote", "Ana <ana@example.com>");
     m.init();
     let out = m.run(&["sync"]);
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(8));
     assert!(String::from_utf8_lossy(&out.stderr).contains("no remote"));
     let (code, json) = m.sync_json(&["sync"]);
-    assert_eq!(code, 2);
+    assert_eq!(code, 8);
     assert_eq!(json["schema"], 1);
-    assert_eq!(m.run(&["pull"]).status.code(), Some(2));
-    assert_eq!(m.run(&["push"]).status.code(), Some(2));
+    assert_eq!(json["error"]["code"], "no-remote");
+    assert_eq!(m.run(&["pull"]).status.code(), Some(8));
+    assert_eq!(m.run(&["push"]).status.code(), Some(8));
+    // A usage error stays 2.
+    assert_eq!(m.run(&["sync", "--no-such-flag"]).status.code(), Some(2));
 }
 
 #[test]
@@ -354,9 +359,8 @@ fn sync_push_failure_after_pull_reports_partial() {
     assert_eq!(code, 4, "{json}");
     assert!(json["pulled"].as_u64().unwrap() >= 1, "{json}");
     assert_eq!(json["pushed"], 0);
-    assert_eq!(json["error_kind"], "unreachable", "{json}");
-    let errors = json["errors"].as_array().unwrap();
-    let err = errors[0].as_str().unwrap();
+    assert_eq!(json["error"]["code"], "unreachable", "{json}");
+    let err = json["error"]["message"].as_str().unwrap();
     assert!(err.starts_with("push:"), "{json}");
     assert!(err.contains("Connection refused"), "{json}");
 }
@@ -427,7 +431,7 @@ fn concurrent_pushes_both_land() {
     assert_eq!(others[0].checkout(), hub.checkout());
     let listed: serde_json::Value =
         serde_json::from_str(&hub.ok(&["list", "--all", "--project", "s:proj", "--json"])).unwrap();
-    assert_eq!(listed.as_array().unwrap().len(), 9, "{listed}");
+    assert_eq!(listed["items"].as_array().unwrap().len(), 9, "{listed}");
 }
 
 /// Push signs the pushing person's changes (an agent's change too, with
@@ -484,7 +488,7 @@ fn pulled_change_under_a_draft_is_never_undone_silently() {
     b.edit(&shared, "Shared rune", "Shared rune with my draft", true);
     let (code, json) = b.sync_json(&["pull"]);
     assert_eq!(code, 0, "{json}");
-    let drafts = json["drafts_kept"].as_array().unwrap();
+    let drafts = json["draftsKept"].as_array().unwrap();
     assert!(
         drafts
             .iter()
@@ -609,8 +613,11 @@ fn json_report_on_every_failure() {
     ] {
         let (code, json) = a.sync_json(&args);
         assert_eq!(code, 1, "{args:?}: {json}");
-        assert!(!json["errors"].as_array().unwrap().is_empty(), "{json}");
-        assert_eq!(json["error_kind"], "failed");
+        assert!(
+            !json["error"]["message"].as_str().unwrap().is_empty(),
+            "{json}"
+        );
+        assert_eq!(json["error"]["code"], "error");
     }
 }
 
@@ -671,8 +678,8 @@ fn ssh_failures_are_told_apart() {
         b.extra = vec![(var.to_string(), value)];
         let (got, json) = b.sync_json(&["pull"]);
         assert_eq!(got, code, "{var}: {json}");
-        assert_eq!(json["error_kind"], kind, "{json}");
-        let err = json["errors"][0].as_str().unwrap();
+        assert_eq!(json["error"]["code"], kind, "{json}");
+        let err = json["error"]["message"].as_str().unwrap();
         assert!(err.contains(text), "{err}");
     }
     b.extra.clear();
@@ -766,4 +773,42 @@ fn first_display_names_conflict_visibly_and_stay_reported() {
             "{text}"
         );
     }
+}
+
+/// Changes a pull applies reach the index through its channel catch-up
+/// (`engine/feed.rs`, rn-xzr): `list` and `show` without `--fresh` show
+/// them, with the pulled change's attribution.
+#[test]
+fn pulled_changes_reach_the_index_without_fresh() {
+    let (_hub, others, shared) = network("pull-index", 2);
+    let (a, b) = (&others[0], &others[1]);
+    // b's index exists, and is current, before the pull.
+    let before = b.ok(&["list", "--project", "s:proj"]);
+    assert!(before.contains(&shared), "{before}");
+    let ids: Vec<String> = (0..4).map(|i| a.new_rune(&format!("Pulled {i}"))).collect();
+    a.edit(&shared, "status \"todo\"", "status \"wip\"", false);
+    assert_eq!(a.sync_json(&["push"]).0, 0);
+    let (code, json) = b.sync_json(&["pull"]);
+    assert_eq!(code, 0, "{json}");
+    assert!(json["pulled"].as_u64().unwrap() >= 5, "{json}");
+    let listed: serde_json::Value =
+        serde_json::from_str(&b.ok(&["list", "--project", "s:proj", "--json"])).unwrap();
+    let items = listed["items"].as_array().unwrap();
+    for id in &ids {
+        assert!(
+            items.iter().any(|i| i["id"] == id.as_str()),
+            "{id}: {listed}"
+        );
+    }
+    let row = items.iter().find(|i| i["id"] == shared.as_str()).unwrap();
+    assert_eq!(row["status"]["state"], "wip", "{row}");
+    assert_eq!(row["modified"], false, "{row}");
+    let shown: serde_json::Value =
+        serde_json::from_str(&b.ok(&["show", &format!("s:{}", ids[0]), "--json"])).unwrap();
+    assert_eq!(shown["title"], "Pulled 0");
+    assert_eq!(shown["draft"], false, "{shown}");
+    assert_eq!(
+        shown["createdBy"]["authors"][0]["email"], "u0@example.com",
+        "{shown}"
+    );
 }
