@@ -108,11 +108,12 @@ Freshness contract (Shown by the tests in `cli/tests/index.rs`):
   Runes). Agents that edit files directly run `runes commit <id>` or pass
   `--fresh`.
 - **Modified.** A row is `modified` when its content differs from what was
-  last recorded: known from the hash at record time, read from the channel
-  for every tracked file during a rebuild, or checked once against the
-  recorded text for changes ingested from the channel. A file's mtime is
-  never taken as proof that it holds what was recorded. Drafts (never
-  recorded) are `draft`.
+  last recorded: known from the hash at record time, or read from the
+  channel when the row is written (for every tracked file during a rebuild,
+  and for the files of changes ingested from the channel), so a read never
+  reads recorded text (`first_full_read_after_a_rebuild_reads_no_recorded_text`).
+  A file's mtime is never taken as proof that it holds what was recorded.
+  Drafts (never recorded) are `draft`.
 - **History.** A per-file history (keyed by the file's inode vertex, so it
   follows moves) serves `log <id>` and created/updated times: the earliest
   and the latest time of the file's changes, the same in a rebuilt index as

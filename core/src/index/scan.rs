@@ -297,28 +297,102 @@ fn stat_dir(dir: &Path, rel: &str, out: &mut Vec<(String, Stat)>) {
     }
 }
 
-/// [`scan`] of many files on every core.
-pub fn scan_all(root: &Path, rels: &[String]) -> Vec<Scanned> {
-    // Reads stop scaling past about 8 threads (measured at 100k files).
-    let threads = std::thread::available_parallelism()
+/// Threads for reading many files: reads stop scaling past about 8
+/// (measured at 100k files).
+pub fn read_threads(files: usize) -> usize {
+    std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .min(8);
+        .clamp(1, 8)
+        .min(files.div_ceil(32).max(1))
+}
+
+/// Files a worker hands over at a time.
+const BATCH: usize = 256;
+
+/// [`scan`] of many files on several threads, each file also passed through
+/// `extra` with that thread's state (made by `per_thread`). Batches reach
+/// `sink` on the calling thread while the workers go on reading, so a
+/// writer there overlaps with the reads. Files that are gone are skipped.
+pub fn scan_stream<W, X: Send>(
+    root: &Path,
+    rels: &[String],
+    per_thread: impl Fn() -> W + Sync,
+    extra: impl Fn(&W, &Scanned) -> crate::Result<X> + Sync,
+    mut sink: impl FnMut(Vec<(Scanned, X)>) -> crate::Result<()>,
+) -> crate::Result<()> {
+    let threads = read_threads(rels.len());
+    // Contiguous parts: neighbouring files share change files.
     let chunk = rels.len().div_ceil(threads).max(1);
+    let (per_thread, extra) = (&per_thread, &extra);
     std::thread::scope(|s| {
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<crate::Result<Vec<(Scanned, X)>>>(threads * 4);
         let handles: Vec<_> = rels
             .chunks(chunk)
             .map(|part| {
+                let tx = tx.clone();
                 s.spawn(move || {
-                    part.iter()
-                        .filter_map(|r| scan(root, r))
-                        .collect::<Vec<_>>()
+                    let state = per_thread();
+                    for files in part.chunks(BATCH) {
+                        let batch = files
+                            .iter()
+                            .filter_map(|r| scan(root, r))
+                            .map(|s| {
+                                let x = extra(&state, &s)?;
+                                Ok((s, x))
+                            })
+                            .collect::<crate::Result<Vec<_>>>();
+                        let failed = batch.is_err();
+                        // The receiver hung up: the sink failed.
+                        if tx.send(batch).is_err() || failed {
+                            return;
+                        }
+                    }
                 })
             })
             .collect();
+        drop(tx);
+        let mut result = Ok(());
+        for batch in rx.iter() {
+            if let Err(e) = batch.and_then(&mut sink) {
+                result = Err(e);
+                break;
+            }
+        }
+        drop(rx);
+        for h in handles {
+            if h.join().is_err() && result.is_ok() {
+                result = Err(crate::Error::new("reading the store's files panicked"));
+            }
+        }
+        result
+    })
+}
+
+/// The stat and content hash of each file, read on several threads (stat
+/// before read: a write racing the read leaves a stat that the next read
+/// sees as drift). `None` for a file that is gone.
+pub fn stat_hash_all(root: &Path, rels: &[&str]) -> Vec<Option<(Stat, String)>> {
+    let one = |rel: &str| -> Option<(Stat, String)> {
+        let path = root.join(rel);
+        let st = stat(&path)?;
+        let bytes = fs::read(&path).ok()?;
+        Some((st, hash(&bytes)))
+    };
+    let threads = read_threads(rels.len());
+    if threads == 1 {
+        return rels.iter().map(|r| one(r)).collect();
+    }
+    let chunk = rels.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = rels
+            .chunks(chunk)
+            .map(|part| s.spawn(move || part.iter().map(|r| one(r)).collect::<Vec<_>>()))
+            .collect();
         handles
             .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
             .collect()
     })
 }

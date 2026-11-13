@@ -1347,3 +1347,162 @@ fn invalid_utf8_rune_is_clean_once_recorded() {
     s.remove_index();
     assert_eq!(s.row(&[], &id).unwrap()["modified"], false);
 }
+
+impl S {
+    /// `list --json` with `args`, and the process's counters.
+    fn counted_list(&self, args: &[&str]) -> (serde_json::Value, BTreeMap<String, usize>) {
+        let mut all = vec!["list", "--project", "test:proj", "--json"];
+        all.extend_from_slice(args);
+        let out = self
+            .env
+            .runes()
+            .args(&all)
+            .env("RUNES_TEST_COUNT_OPENS", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        (serde_json::from_slice(&out.stdout).unwrap(), counters(&out))
+    }
+
+    fn unknown_rows(&self) -> i64 {
+        self.db()
+            .query_row("SELECT count(*) FROM runes WHERE recorded = '?'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    fn set_all_mtimes(&self, when: std::time::SystemTime) {
+        for path in md_files(&self.path.join("proj")) {
+            set_mtime(&path, when);
+        }
+    }
+}
+
+/// Ids whose row is `modified`, from a listing.
+fn modified_ids(listing: &serde_json::Value) -> BTreeSet<String> {
+    items(listing)
+        .iter()
+        .filter(|r| r["modified"] == true)
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// rn-xzr H3: a cold rebuild settles what was recorded for every file, so
+/// the first full read after it reads no recorded text, even when every
+/// file is newer than its last change (a checkout, a clone, a migration),
+/// and the modified flags are right.
+#[test]
+fn first_full_read_after_a_rebuild_reads_no_recorded_text() {
+    let s = setup("idx-after-rebuild");
+    let first = s.new_rune("First");
+    let ids = s.bulk(&first, 'r', 40, "todo");
+    for id in &ids[..3] {
+        s.edit_file(id, "# Bulk", "# Edited bulk");
+    }
+    s.set_all_mtimes(std::time::SystemTime::now() + std::time::Duration::from_secs(60));
+    s.ok(&["store", "doctor", "test"]);
+    assert_eq!(s.unknown_rows(), 0);
+    let (listing, counts) = s.counted_list(&["--all"]);
+    assert_eq!(counts["index-recorded-reads"], 0);
+    assert_eq!(items(&listing).len(), 41);
+    let edited: BTreeSet<String> = ids[..3].iter().cloned().collect();
+    assert_eq!(modified_ids(&listing), edited);
+    for row in items(&listing) {
+        let edited = edited.contains(row["id"].as_str().unwrap());
+        assert_eq!(
+            row["title"].as_str().unwrap().starts_with("Edited"),
+            edited,
+            "{row}"
+        );
+    }
+}
+
+/// rn-xzr H3: after every file's mtime moved with its content kept (a
+/// touch, a copy, a restore), a fresh read updates the stats alone: no
+/// recorded text is read, clean rows keep their sort time, and a file
+/// whose content did change in the same sweep (its mtime set back) is
+/// re-ingested and shown modified.
+#[test]
+fn mass_touch_updates_stats_and_keeps_flags() {
+    let s = setup("idx-mass-touch");
+    let first = s.new_rune("First");
+    let ids = s.bulk(&first, 't', 60, "todo");
+    s.edit_file(&ids[0], "# Bulk", "# Edited bulk");
+    s.list(&["--all"]);
+    let touched = |s: &S| -> BTreeMap<String, i64> {
+        let conn = s.db();
+        let mut stmt = conn
+            .prepare("SELECT id, touched FROM runes WHERE recorded = hash")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        rows
+    };
+    let before = touched(&s);
+    assert_eq!(before.len(), 60, "{before:?}");
+    let now = std::time::SystemTime::now();
+    s.set_all_mtimes(now + std::time::Duration::from_secs(120));
+    // Changed content in the same sweep, its mtime set back an hour.
+    s.edit_file(&ids[1], "# Bulk", "# Restored bulk");
+    set_mtime(&s.file(&ids[1]), now - std::time::Duration::from_secs(3600));
+    let (listing, counts) = s.counted_list(&["--fresh", "--all"]);
+    assert_eq!(counts["index-recorded-reads"], 0);
+    let want: BTreeSet<String> = ids[..2].iter().cloned().collect();
+    assert_eq!(modified_ids(&listing), want);
+    let row = s.row(&[], &ids[1]).unwrap();
+    assert_eq!(row["title"], "Restored bulk 1");
+    let mut after = touched(&s);
+    after.remove(&ids[1]);
+    let mut kept = before.clone();
+    kept.remove(&ids[1]);
+    assert_eq!(after, kept, "clean rows keep their sort time");
+    // The stats were taken: the next read finds nothing to do.
+    let (_, counts) = s.counted_list(&[]);
+    assert_eq!(counts["index-recorded-reads"], 0);
+    assert_eq!(s.unknown_rows(), 0);
+}
+
+/// rn-xzr H3: files of changes ingested from the channel get their
+/// recorded hash when they are ingested, so the reads after a catch-up read
+/// no recorded text, and a file edited on top of the ingested change is
+/// still shown modified.
+#[test]
+fn catch_up_reads_recorded_text_once() {
+    let s = setup("idx-catch-up-recorded");
+    let first = s.new_rune("First");
+    let ids = s.bulk(&first, 'c', 30, "todo");
+    s.list(&["--all"]);
+    // Ten runes edited and recorded through the library alone.
+    let rels: Vec<PathBuf> = ids[..10]
+        .iter()
+        .map(|id| s.file(id).strip_prefix(&s.path).unwrap().to_path_buf())
+        .collect();
+    for id in &ids[..10] {
+        s.edit_file(id, "# Bulk", "# Elsewhere bulk");
+    }
+    let engine = s.engine();
+    let lock = engine.lock_write().unwrap();
+    engine
+        .record(
+            &lock,
+            &rels,
+            &ChangeMeta::new("elsewhere", Author::new("Other", "other@x")),
+        )
+        .unwrap()
+        .unwrap();
+    drop(lock);
+    drop(engine);
+    // One of them edited again on disk, not recorded.
+    s.edit_file(&ids[0], "# Elsewhere bulk", "# Local bulk");
+    let (listing, counts) = s.counted_list(&["--all"]);
+    assert_eq!(counts["index-ingests"], 1);
+    assert_eq!(counts["index-recorded-reads"], 10);
+    assert_eq!(s.unknown_rows(), 0);
+    assert_eq!(modified_ids(&listing), BTreeSet::from([ids[0].clone()]));
+    let (_, counts) = s.counted_list(&["--all"]);
+    assert_eq!(counts["index-recorded-reads"], 0);
+}

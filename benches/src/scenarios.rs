@@ -22,6 +22,9 @@ pub const NAMES: &[&str] = &[
     "search.one-match",
     "search.page-all-match",
     "log.one",
+    // Before any scenario that records: its 1000 changes are always the
+    // fixture's own last 1000 edits, whichever scenarios run.
+    "cache.catch-up-1000",
     "diff.one",
     "diff.revision",
     "show.revision",
@@ -37,7 +40,6 @@ pub const NAMES: &[&str] = &[
     "cache.cold-rebuild",
     "list.all.after-rebuild",
     "list.fresh.after-touch",
-    "cache.catch-up-1000",
     "fold.one",
     "apply.place-new",
     "merge.comment-resolve",

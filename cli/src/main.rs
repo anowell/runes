@@ -691,6 +691,7 @@ fn main() {
         eprintln!("engine-opens={}", engine::opens());
         eprintln!("history-walks={}", engine::history_walks());
         eprintln!("index-ingests={}", cache::ingests());
+        eprintln!("index-recorded-reads={}", cache::recorded_reads());
     }
     if let Err(err) = result {
         // Under --json stdout carries the error as JSON; stderr keeps the

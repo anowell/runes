@@ -302,6 +302,60 @@ impl Engine {
     }
 }
 
+/// One read snapshot of the channel that several threads read recorded file
+/// contents from, each through its own [`RecordedReader`].
+pub struct RecordedSnapshot<'e> {
+    engine: &'e Engine,
+    txn: pc::ArcTxn<pc::pristine::sanakirja::Txn>,
+    channel: pc::ChannelRef<pc::pristine::sanakirja::Txn>,
+}
+
+/// Reads recorded contents from a [`RecordedSnapshot`] with a change-file
+/// cache of its own: the engine's cache sits behind one lock that is held
+/// while contents decompress, so threads sharing it take turns.
+pub struct RecordedReader<'s> {
+    txn: &'s pc::ArcTxn<pc::pristine::sanakirja::Txn>,
+    channel: &'s pc::ChannelRef<pc::pristine::sanakirja::Txn>,
+    changes: super::ChangeFiles,
+}
+
+impl Engine {
+    /// A snapshot to read many files' recorded contents from, on as many
+    /// threads as the caller runs.
+    pub fn recorded_snapshot(&self) -> Result<RecordedSnapshot<'_>> {
+        let (txn, channel) = self.read_txn()?;
+        Ok(RecordedSnapshot {
+            engine: self,
+            txn,
+            channel,
+        })
+    }
+}
+
+impl RecordedSnapshot<'_> {
+    /// A reader for one thread.
+    pub fn reader(&self) -> RecordedReader<'_> {
+        RecordedReader {
+            txn: &self.txn,
+            channel: &self.channel,
+            changes: self.engine.changes.clone(),
+        }
+    }
+}
+
+impl RecordedReader<'_> {
+    /// [`Engine::recorded_bytes`] in this reader's snapshot.
+    pub fn bytes(&self, path: &std::path::Path) -> Result<Option<Vec<u8>>> {
+        let Some(pos) = Engine::file_vertex(self.txn, &internal(path)?)? else {
+            return Ok(None);
+        };
+        let mut out = super::LineCapture::default();
+        pc::output::output_file(&self.changes, self.txn, self.channel, pos, &mut out)
+            .map_err(|e| Error::new(format!("output file: {e}")))?;
+        Ok(Some(out.text))
+    }
+}
+
 enum Touched {
     File,
     Dir,
