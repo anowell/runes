@@ -791,3 +791,53 @@ fn move_carries_unrecorded_draft() {
     assert!(text.contains(&format!("task \"{new_id}\"")), "{text}");
     assert_draft_kept(&s, &new_id, &format!("task \"{new_id}\""));
 }
+
+/// `runes edit a b c --label x` records one change per rune, all in one
+/// transaction: a crash before its commit records none of them. A rune
+/// holding a draft that is not the command's keeps it as a draft.
+#[test]
+fn bulk_edit_one_transaction() {
+    let s = setup("mos-bulk");
+    let ids: Vec<String> = (0..12).map(|i| s.new_rune(&format!("Bulk {i}"))).collect();
+    write_draft(&s, &ids[3]);
+    let before = s.engine().log(1000, false).unwrap().len();
+    let mut args = vec!["edit"];
+    args.extend(ids.iter().map(String::as_str));
+    args.extend(["--label", "bulk"]);
+    let out = s
+        .cmd()
+        .env("RUNES_TEST_CRASH_AT", "before-commit")
+        .args(&args)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "did not crash");
+    for (i, id) in ids.iter().enumerate() {
+        if i != 3 {
+            assert!(!s.recorded(id).contains("\"bulk\""), "{id} recorded");
+        }
+    }
+    // Only the draft holder's own save (its own transaction) went in.
+    assert!(s.engine().log(1000, false).unwrap().len() <= before + 1);
+    s.ok(&args);
+    for id in &ids {
+        assert!(s.recorded(id).contains("\"bulk\""), "{}", s.recorded(id));
+    }
+    // One change per rune, each touching that rune (and maybe the mailmap).
+    let log = s.engine().log(1000, true).unwrap();
+    let mut touched: Vec<String> = Vec::new();
+    for info in &log[..log.len() - before] {
+        let runes: Vec<&String> = info.paths.iter().filter(|p| p.ends_with(".md")).collect();
+        assert!(runes.len() <= 1, "{:?}", info.paths);
+        touched.extend(runes.into_iter().cloned());
+    }
+    touched.sort();
+    touched.dedup();
+    assert_eq!(touched.len(), ids.len(), "{touched:?}");
+    let text = s.text(&ids[3]);
+    assert!(
+        text.contains("DRAFT LINE") && text.contains("\"bulk\""),
+        "{text}"
+    );
+    assert!(!s.recorded(&ids[3]).contains("DRAFT LINE"));
+    assert_eq!(s.engine().changed_paths().unwrap(), vec![s.rel(&ids[3])]);
+}

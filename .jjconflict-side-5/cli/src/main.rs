@@ -393,8 +393,10 @@ struct ShowArgs {
 
 #[derive(Debug, Parser)]
 struct EditArgs {
-    /// Rune doc ID (or store:id)
-    id: String,
+    /// Rune doc ID (or store:id); several apply the field flags to each,
+    /// recorded as one change per rune in one transaction
+    #[arg(required = true, num_args = 1..)]
+    ids: Vec<String>,
     /// Set the title
     #[arg(long)]
     title: Option<String>,
@@ -4014,9 +4016,118 @@ fn list_container_children(container: &Path) -> Result<Vec<String>> {
     }
     Ok(rows)
 }
+/// The field flags of `runes edit`.
+struct FieldEdits {
+    title: Option<String>,
+    status: Option<String>,
+    assignee: Option<String>,
+    add_labels: Vec<String>,
+    remove_labels: Vec<String>,
+    milestone: Option<String>,
+    add_relations: Vec<String>,
+    remove_relations: Vec<String>,
+    add_deps: Vec<String>,
+    remove_deps: Vec<String>,
+}
+
+impl FieldEdits {
+    fn any(&self) -> bool {
+        self.title.is_some()
+            || self.status.is_some()
+            || self.assignee.is_some()
+            || !self.add_labels.is_empty()
+            || !self.remove_labels.is_empty()
+            || self.milestone.is_some()
+            || !self.add_relations.is_empty()
+            || !self.remove_relations.is_empty()
+            || !self.add_deps.is_empty()
+            || !self.remove_deps.is_empty()
+    }
+
+    fn apply(
+        &self,
+        doc: &mut RuneDoc,
+        store: &Store,
+        user_cfg: &UserConfig,
+        states: &StateConfig,
+    ) -> Result<()> {
+        let FieldEdits {
+            title,
+            status,
+            assignee,
+            add_labels,
+            remove_labels,
+            milestone,
+            add_relations,
+            remove_relations,
+            add_deps,
+            remove_deps,
+        } = self;
+        let doc = &mut *doc;
+        if let Some(status_value) = status.clone() {
+            doc.status = status_value;
+            normalize_status(doc, states)?;
+        }
+        if let Some(assignee_value) = assignee.clone() {
+            if assignee_value.eq_ignore_ascii_case("none") {
+                doc.assignee = None;
+            } else {
+                let resolved = user_cfg
+                    .resolve_user_alias(&assignee_value)
+                    .unwrap_or(assignee_value);
+                doc.assignee = Some(canonical_user_value(store, &resolved)?);
+            }
+        }
+        for label in add_labels {
+            if !doc.labels.iter().any(|l| l == label) {
+                doc.labels.push(label.clone());
+            }
+        }
+        for label in remove_labels {
+            doc.labels.retain(|l| l != label);
+        }
+        if let Some(milestone_value) = milestone {
+            if milestone_value == "none" {
+                doc.milestone = None;
+            } else {
+                doc.milestone = Some(milestone_value.clone());
+            }
+        }
+        let added = parse_relations(add_relations)?;
+        for (kind, target) in added {
+            if !doc.relations.iter().any(|(existing_kind, existing_id)| {
+                existing_kind == &kind && existing_id == &target
+            }) {
+                doc.relations.push((kind, target));
+            }
+        }
+        let removed = parse_relations(remove_relations)?;
+        for (kind, target) in removed {
+            doc.relations.retain(|(existing_kind, existing_id)| {
+                existing_kind != &kind || existing_id != &target
+            });
+        }
+        for dep in add_deps {
+            if !doc.deps.iter().any(|d| d == dep) {
+                doc.deps.push(dep.clone());
+            }
+        }
+        for dep in remove_deps {
+            doc.deps.retain(|d| d != dep);
+        }
+        if let Some(title_value) = title {
+            if !title_value.is_empty() {
+                doc.title = title_value.clone();
+                doc.body = replace_title(&doc.body, title_value);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn run_edit(args: EditArgs) -> Result<()> {
     let EditArgs {
-        id,
+        ids,
         title,
         status,
         assignee,
@@ -4032,6 +4143,30 @@ fn run_edit(args: EditArgs) -> Result<()> {
         no_commit,
         message,
     } = args;
+    let fields = FieldEdits {
+        title,
+        status,
+        assignee,
+        add_labels,
+        remove_labels,
+        milestone,
+        add_relations,
+        remove_relations,
+        add_deps,
+        remove_deps,
+    };
+    if ids.len() > 1 {
+        if file.is_some() || edit || !fields.any() {
+            return Err(Error::new(
+                "several ids take field flags only (no -e, no -f)",
+            ));
+        }
+        if fields.title.is_some() {
+            return Err(Error::new("--title takes one id"));
+        }
+        return run_bulk_edit(&ids, &fields, no_commit, message.as_deref());
+    }
+    let id = ids.into_iter().next().expect("one id");
     let (cfg, user_cfg, cwd) = load_context()?;
     // Flag and file edits read, rewrite and record under the write lock; an
     // editor session must not hold it, and takes it to save (below).
@@ -4062,16 +4197,7 @@ fn run_edit(args: EditArgs) -> Result<()> {
     };
     let original_doc = doc.clone();
     let original_title = doc.title.clone();
-    let has_field_edits = title.is_some()
-        || status.is_some()
-        || assignee.is_some()
-        || !add_labels.is_empty()
-        || !remove_labels.is_empty()
-        || milestone.is_some()
-        || !add_relations.is_empty()
-        || !remove_relations.is_empty()
-        || !add_deps.is_empty()
-        || !remove_deps.is_empty();
+    let has_field_edits = fields.any();
     if file.is_some() && edit {
         return Err(Error::new("Cannot use both --file and --edit"));
     }
@@ -4111,65 +4237,7 @@ fn run_edit(args: EditArgs) -> Result<()> {
     }
 
     if has_field_edits {
-        if let Some(status_value) = status {
-            doc.status = status_value;
-            normalize_status(&mut doc, &states)?;
-        }
-        if let Some(assignee_value) = assignee {
-            if assignee_value.eq_ignore_ascii_case("none") {
-                doc.assignee = None;
-            } else {
-                let resolved = user_cfg
-                    .resolve_user_alias(&assignee_value)
-                    .unwrap_or(assignee_value);
-                doc.assignee = Some(canonical_user_value(&store, &resolved)?);
-            }
-        }
-        for label in add_labels {
-            if !doc.labels.iter().any(|l| l == &label) {
-                doc.labels.push(label);
-            }
-        }
-        for label in remove_labels {
-            doc.labels.retain(|l| l != &label);
-        }
-        if let Some(milestone_value) = milestone {
-            if milestone_value == "none" {
-                doc.milestone = None;
-            } else {
-                doc.milestone = Some(milestone_value);
-            }
-        }
-        let added = parse_relations(&add_relations)?;
-        for (kind, target) in added {
-            if !doc.relations.iter().any(|(existing_kind, existing_id)| {
-                existing_kind == &kind && existing_id == &target
-            }) {
-                doc.relations.push((kind, target));
-            }
-        }
-        let removed = parse_relations(&remove_relations)?;
-        for (kind, target) in removed {
-            doc.relations.retain(|(existing_kind, existing_id)| {
-                existing_kind != &kind || existing_id != &target
-            });
-        }
-        for dep in add_deps {
-            if !doc.deps.iter().any(|d| d == &dep) {
-                doc.deps.push(dep);
-            }
-        }
-        for dep in remove_deps {
-            doc.deps.retain(|d| d != &dep);
-        }
-        if let Some(title_value) = &title {
-            if title_value.is_empty() {
-                // Empty --title means keep the original title
-            } else {
-                doc.title = title_value.clone();
-                doc.body = replace_title(&doc.body, title_value);
-            }
-        }
+        fields.apply(&mut doc, &store, &user_cfg, &states)?;
     }
 
     if has_field_edits || has_file {
@@ -4355,6 +4423,97 @@ fn run_edit(args: EditArgs) -> Result<()> {
     )?;
     if output::json() {
         return print_written(&store, &final_path, committed, None);
+    }
+    Ok(())
+}
+
+/// `runes edit a b c --label x`: the field flags on each rune, recorded as
+/// one change per rune, all in one transaction with one commit (rn-ghj).
+/// A rune holding a draft that is not this command's is saved alone
+/// through merge on save, so the draft stays a draft.
+fn run_bulk_edit(
+    ids: &[String],
+    fields: &FieldEdits,
+    no_commit: bool,
+    message: Option<&str>,
+) -> Result<()> {
+    let (cfg, user_cfg, cwd) = load_context()?;
+    let states = user_cfg.state_config()?;
+    let mut by_store: Vec<(Store, Vec<String>)> = Vec::new();
+    for id in ids {
+        let (store, _) = resolve_rune_id(&cfg, &user_cfg, &cwd, id)?;
+        match by_store.iter_mut().find(|(s, _)| s.path == store.path) {
+            Some((_, list)) => list.push(id.clone()),
+            None => by_store.push((store, vec![id.clone()])),
+        }
+    }
+    let mut items = Vec::new();
+    for (store, ids) in by_store {
+        let lock = engine_for(&store)?.lock_write()?;
+        let mut plain = Vec::new();
+        let mut saved_paths = Vec::new();
+        for id in &ids {
+            let (_, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, id)?;
+            let draft = if no_commit && message.is_none() {
+                None
+            } else {
+                saving::draft(&store, &path)?
+            };
+            let text = match &draft {
+                Some((base, _)) => base.text.clone(),
+                None => fs::read_to_string(&path)?,
+            };
+            let mut doc = parse_doc_text(&text, &path)?;
+            let original = doc.clone();
+            fields.apply(&mut doc, &store, &user_cfg, &states)?;
+            links::normalize_refs(&store, &mut doc);
+            links::check_added(&store, Some(&original), &doc)?;
+            let rendered = render_doc(&doc);
+            let default_msg = build_commit_message("Update", &doc.id, &[]);
+            match draft {
+                Some((base, disk)) => {
+                    let saved = saving::save(
+                        &store,
+                        &lock,
+                        &user_cfg,
+                        &path,
+                        &base,
+                        &rendered,
+                        Some((&disk, &base)),
+                        message.unwrap_or(&default_msg),
+                    )?;
+                    saving::report(&doc.id, &saved);
+                    saved_paths.push((path, saved.change.is_some()));
+                }
+                None => {
+                    if rendered != text {
+                        write_atomic(&path, &rendered)?;
+                    }
+                    plain.push(path);
+                }
+            }
+        }
+        let default_msg = format!("Update {} runes", plain.len());
+        // (No paths would mean every changed rune to `maybe_commit`.)
+        let committed = !plain.is_empty()
+            && maybe_commit(&store, no_commit, message, &default_msg, &user_cfg, &plain)?;
+        drop(lock);
+        for path in plain {
+            items.push((store.clone(), path, committed));
+        }
+        for (path, committed) in saved_paths {
+            items.push((store.clone(), path, committed));
+        }
+    }
+    if output::json() {
+        let mut list = Vec::new();
+        for (store, path, committed) in items {
+            let rel = store_rel(&store, &path);
+            let mut row = output::summary_at(&store, &rel)?.unwrap_or(serde_json::json!({}));
+            row["committed"] = serde_json::json!(committed);
+            list.push(row);
+        }
+        output::all_items(list);
     }
     Ok(())
 }

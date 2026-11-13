@@ -201,7 +201,6 @@ fn first_position(engine: &Engine, applied: &[ChangeHash]) -> Result<Option<u64>
     for h in applied {
         let h = raw::pijul_hash(*h);
         if let Some(n) = e!("has", t.has_change(&channel, &h))? {
-            let n = u64::from(n);
             first = Some(first.map_or(n, |f: u64| f.min(n)));
         }
     }
@@ -238,6 +237,8 @@ fn fail_point(step: &str) -> Result<()> {
     Ok(())
 }
 
+type Vertices = BTreeSet<Position<ChangeId>>;
+
 /// A file (or directory) the changes touch.
 struct Target {
     v: Position<ChangeId>,
@@ -253,11 +254,7 @@ struct Target {
 /// The inode vertices the changes at log positions `from..` touch: files
 /// whose content they edit (the touched-files table), files they add or
 /// move (their `FileAdd`/`FileMove` hunks). Directories added are noted.
-fn touched(
-    view: &View,
-    txn: &RawTxn,
-    hashes: &[Hash],
-) -> Result<(BTreeSet<Position<ChangeId>>, BTreeSet<Position<ChangeId>>)> {
+fn touched(view: &View, txn: &RawTxn, hashes: &[Hash]) -> Result<(Vertices, Vertices)> {
     let mut files = BTreeSet::new();
     let mut new_dirs = BTreeSet::new();
     let t = txn.read();
@@ -807,10 +804,8 @@ fn execute(engine: &Engine, plan: &Plan) -> Result<Incoming> {
                     e!("tree move", txn.write().move_file(a, b, 0))?;
                 }
             }
-            Op::TreeDel(p) => {
-                if e!("tracked", txn.read().is_tracked(p))? {
-                    e!("tree del", txn.write().remove_file(p))?;
-                }
+            Op::TreeDel(p) if e!("tracked", txn.read().is_tracked(p))? => {
+                e!("tree del", txn.write().remove_file(p))?;
             }
             _ => {}
         }

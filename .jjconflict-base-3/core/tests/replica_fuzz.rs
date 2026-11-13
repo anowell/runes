@@ -812,7 +812,7 @@ impl Trial {
             self.flush(r)?;
         }
         self.opn += 1;
-        if self.opn % 12 == 0 {
+        if self.opn.is_multiple_of(12) {
             // Off the random stream, so the soak baseline is unchanged.
             self.amend_attempt(r)?;
         }
