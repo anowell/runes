@@ -89,6 +89,54 @@ fn isolation_guard_refuses_real_home() {
     }
 }
 
+/// An isolated home is not enough: a store path from a flag or a local config
+/// can still point into the real `~/.runes`.
+#[test]
+fn isolation_guard_refuses_store_paths_in_the_real_home() {
+    let fake_real = TestEnv::new("guard-store-real");
+    let env = TestEnv::new("guard-store");
+    let work = env.home().join("work");
+    fs::create_dir_all(work.join(".runes")).unwrap();
+    let victim = fake_real
+        .home()
+        .join(".runes")
+        .join("stores")
+        .join("victim");
+    let guarded = |args: &[&str]| {
+        env.runes()
+            .env("RUNES_TEST_REAL_HOME", fake_real.home())
+            .current_dir(&work)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let victim_str = victim.to_string_lossy().to_string();
+    let output = guarded(&["store", "init", "victim", "--path", &victim_str]);
+    assert_refused(&output, fake_real.home());
+
+    // A local config naming a store inside the real home.
+    fs::write(
+        work.join(".runes").join("config.kdl"),
+        format!("store \"victim\" {{\n  path \"{victim_str}\"\n  backend \"pijul\"\n}}\n"),
+    )
+    .unwrap();
+    for args in [
+        &[
+            "new",
+            "--store",
+            "victim",
+            "--project",
+            "vp",
+            "Leak",
+            "--commit",
+        ][..],
+        &["list", "--store", "victim"][..],
+    ] {
+        assert_refused(&guarded(args), fake_real.home());
+    }
+}
+
 #[test]
 fn isolation_guard_allows_an_isolated_home() {
     let fake_real = TestEnv::new("guard-allow-real");

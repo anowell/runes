@@ -89,6 +89,26 @@ pub fn test_guard_violation() -> Option<String> {
     None
 }
 
+/// With `RUNES_TEST_GUARD=1`, the reason `store` must not be used: it lies in
+/// the real user's `~/.runes`. Store paths come from config and flags, so an
+/// isolated `RUNES_HOME` alone does not keep a store out of the real home.
+pub fn guard_store_path(store: &Path) -> Option<String> {
+    if std::env::var("RUNES_TEST_GUARD").as_deref() != Ok("1") {
+        return None;
+    }
+    let Some(real_home) = real_user_home() else {
+        return Some("cannot determine the real user's home directory".to_string());
+    };
+    let real_runes = real_home.join(".runes");
+    within(store, &real_runes).then(|| {
+        format!(
+            "the store {} is inside the real user's {}",
+            store.display(),
+            real_runes.display()
+        )
+    })
+}
+
 /// Canonical form where the path exists, else the path made absolute against
 /// its deepest existing ancestor, so `/var` and `/private/var` compare equal.
 fn normalize(path: &Path) -> PathBuf {

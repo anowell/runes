@@ -666,6 +666,14 @@ fn prune_aged_drafts(store_name: &str, max_age: std::time::Duration) -> Result<u
     Ok(removed)
 }
 
+/// Exit like the start-up guard when a store path reaches the real home.
+fn enforce_store_guard(path: &Path) {
+    if let Some(reason) = runes_core::paths::guard_store_path(path) {
+        eprintln!("error: RUNES_TEST_GUARD refuses to run: {reason}");
+        std::process::exit(runes_core::paths::TEST_GUARD_EXIT);
+    }
+}
+
 fn load_context() -> Result<(Vec<Store>, UserConfig, PathBuf)> {
     let mut stores = discover_stores()?;
     let cwd = std::env::current_dir().map_err(|e| Error::new(e.to_string()))?;
@@ -686,6 +694,9 @@ fn load_context() -> Result<(Vec<Store>, UserConfig, PathBuf)> {
                 }
             }
         }
+    }
+    for store in &stores {
+        enforce_store_guard(&store.path);
     }
     Ok((stores, user_cfg, cwd))
 }
@@ -4575,6 +4586,7 @@ fn store_init(
 /// Config records the store because discovery only scans `~/.runes/stores`,
 /// and `--path` can put one anywhere.
 fn create_store(name: &str, backend: &BackendKind, path: &Path, set_default: bool) -> Result<()> {
+    enforce_store_guard(path);
     backend::init_store(path, backend.clone())?;
     let global_path = user_config::global_config_path()?;
     user_config::config_set(
