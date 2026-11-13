@@ -571,13 +571,13 @@ pub fn publish(store: Option<&str>, remote_name: &str) -> Result<()> {
 }
 
 /// `runes serve --stdio [--init] <path>`.
-pub fn serve(path: &Path, init: bool) -> Result<()> {
+pub fn serve(path: &Path, init: bool, read_only: bool) -> Result<()> {
     crate::enforce_store_guard(path);
     // Only this home's stores: the global config, never a local one the
     // working directory happens to sit in.
     let known = crate::known_stores(&user_config::UserConfig::load_global()?)?;
     check_served(path, init, &known)?;
-    remote::serve_stdio(path, init)
+    remote::serve_stdio(path, init, read_only)
 }
 
 /// What `serve` may serve (rn-esd review finding 15): the path comes from

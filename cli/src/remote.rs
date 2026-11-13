@@ -428,8 +428,15 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 
 /// Serve one session of the exchange on stdin and stdout for the store at
 /// `path` (`runes serve --stdio`).
-pub fn serve_stdio(path: &Path, init: bool) -> Result<()> {
-    let mut server = Server::new(path, init);
+pub fn serve_stdio(path: &Path, init: bool, read_only: bool) -> Result<()> {
+    let mut server = Server::with_options(
+        path,
+        runes_core::exchange::ServeOptions {
+            init,
+            read_only,
+            ..Default::default()
+        },
+    );
     let mut input = TimeoutReader::new(std::io::stdin(), wire::idle_timeout());
     let stdout = std::io::stdout();
     let mut output = stdout.lock();

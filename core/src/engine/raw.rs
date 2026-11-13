@@ -7,7 +7,10 @@ use std::cell::Cell;
 
 pub(crate) type RawTxn = Txn;
 pub(crate) type RawChannel = Channel;
-pub(crate) type RawChanges = ChangeFiles;
+/// The change files as the merge code reads them: the files alone
+/// ([`Engine::raw_changes`]), or a received batch over them
+/// ([`batch_store::BatchStore::overlay`]).
+pub(crate) type RawChanges = super::batch_store::BatchStore;
 
 /// Author name of Runes' own changes (bookkeeping and resolutions).
 pub(crate) const AUTHOR: &str = RUNES_AUTHOR;
@@ -18,8 +21,8 @@ impl Engine {
         self.txn()
     }
 
-    pub(crate) fn raw_changes(&self) -> &ChangeFiles {
-        &self.changes
+    pub(crate) fn raw_changes(&self) -> &RawChanges {
+        &self.raw
     }
 
     /// The inode vertex of the tracked file `path`.

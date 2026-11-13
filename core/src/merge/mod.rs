@@ -30,7 +30,7 @@ mod save;
 #[doc(hidden)]
 pub mod testing;
 
-use crate::engine::raw::{self, RawChannel, RawTxn};
+use crate::engine::raw::{self, RawChanges, RawChannel, RawTxn};
 use crate::engine::{ChangeHash, Engine, StoreId, WriteLock};
 use crate::{Error, Result};
 use build::Outcome;
@@ -811,8 +811,14 @@ fn describe(view: &View, hist: &History, span: &[Item]) -> Result<String> {
 /// what they depend on), never committed: where it was built. Errors for a change Runes did not author or a
 /// protocol version this build does not know.
 pub fn rebuild(engine: &Engine, change: ChangeHash) -> Result<ChangeHash> {
+    rebuild_on(engine, engine.raw_changes(), change)
+}
+
+/// [`rebuild`], reading changes through `changes`: the store's change
+/// files, or a received batch over them.
+fn rebuild_on(engine: &Engine, changes: &RawChanges, change: ChangeHash) -> Result<ChangeHash> {
     let h = raw::pijul_hash(change);
-    let c = e!("read change", engine.raw_changes().get_change(&h))?;
+    let c = e!("read change", changes.get_change(&h))?;
     if !history::is_runes_author(&c) {
         return Err(Error::new(format!(
             "{change} is not authored by runes alone"
@@ -867,7 +873,7 @@ pub fn rebuild(engine: &Engine, change: ChangeHash) -> Result<ChangeHash> {
                 "{change} was made by merge protocol v{version}; this build rebuilds v{PROTOCOL_VERSION}"
             )));
         }
-        rebuild_resolution(engine, &c, &kind)?
+        rebuild_resolution(engine, changes, &c, &kind)?
     } else {
         return Err(Error::new(format!(
             "{change} is not a change Runes builds ({msg:?})"
@@ -876,14 +882,30 @@ pub fn rebuild(engine: &Engine, change: ChangeHash) -> Result<ChangeHash> {
     Ok(raw::change_hash(rebuilt))
 }
 
-/// Whether `change` is a resolution (its message says so) that rebuilds to
-/// itself from the changes it names: a genuine Runes change, though not one
-/// of the fixed directory changes (rn-zoy review finding 11).
-pub(crate) fn is_genuine_resolution(engine: &Engine, change: ChangeHash) -> bool {
-    let Ok(c) = engine.raw_changes().get_change(&raw::pijul_hash(change)) else {
+/// Whether `change`, which this store holds (applied, or saved and not
+/// yet applied), is a merge resolution (its message says so) that rebuilds
+/// to itself from the changes it names: a genuine Runes change, though not
+/// one of the fixed directory changes, which [`crate::engine::Verdict`]
+/// judges from the file alone (rn-zoy review finding 11). False for any
+/// other change, and for a resolution whose inputs this store lacks.
+pub fn is_genuine_resolution(engine: &Engine, change: ChangeHash) -> bool {
+    genuine_resolution_on(engine, engine.raw_changes(), change)
+}
+
+/// [`is_genuine_resolution`] of `change`, read through `changes`: a
+/// received batch over the store's change files, so a resolution is judged
+/// before any of its batch is saved, its inputs taken from the store and
+/// the batch alike (whatever their order in the batch).
+pub(crate) fn genuine_resolution_on(
+    engine: &Engine,
+    changes: &RawChanges,
+    change: ChangeHash,
+) -> bool {
+    let Ok(c) = changes.get_change(&raw::pijul_hash(change)) else {
         return false;
     };
-    build::parse_message(&c.header.message).is_some() && verify(engine, change).is_ok()
+    build::parse_message(&c.hashed.header.message).is_some()
+        && rebuild_on(engine, changes, change).is_ok_and(|r| r == change)
 }
 
 /// Whether `change` rebuilds to itself.
@@ -898,7 +920,12 @@ pub fn verify(engine: &Engine, change: ChangeHash) -> Result<()> {
 
 /// Rebuild resolution `c` on the canonical replay of the inputs it
 /// declares (its dependencies and `extra_known`, with what they depend on).
-fn rebuild_resolution(engine: &Engine, c: &pc::change::Change, kind: &str) -> Result<Hash> {
+fn rebuild_resolution(
+    engine: &Engine,
+    changes: &RawChanges,
+    c: &pc::change::Change,
+    kind: &str,
+) -> Result<Hash> {
     let mut inode = None;
     for hunk in &c.changes {
         for a in hunk.iter() {
@@ -912,11 +939,11 @@ fn rebuild_resolution(engine: &Engine, c: &pc::change::Change, kind: &str) -> Re
     let inode = inode.ok_or_else(|| Error::new("a resolution has no hunk"))?;
     let (txn, main): (RawTxn, RawChannel) = engine.raw_txn()?;
     let order = replay::order(
-        &View::new(engine.raw_changes(), &txn, &main),
+        &View::new(changes, &txn, &main),
         c.dependencies.iter().chain(&c.extra_known).copied(),
     )?;
-    let scratch = replay::channel(engine.raw_changes(), &txn, replay::REBUILD_CHANNEL, &order)?;
-    let view = View::new(engine.raw_changes(), &txn, &scratch);
+    let scratch = replay::channel(changes, &txn, replay::REBUILD_CHANNEL, &order)?;
+    let view = View::new(changes, &txn, &scratch);
     let owner = inode
         .change
         .ok_or_else(|| Error::new("a resolution's file is not named by hash"))?;

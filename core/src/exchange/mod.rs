@@ -13,7 +13,10 @@
 //! stream for `runes serve --stdio` and ssh. Applying is idempotent, so an
 //! interrupted exchange is finished by running it again.
 
+mod policy;
 pub mod wire;
+
+pub use policy::{AcceptAll, PushContext, ReceivePolicy, ReceivedChange, Refusal, ServeOptions};
 
 use crate::authorship::keys::load_claims;
 use crate::authorship::sshsig::SecretKey;
@@ -87,6 +90,37 @@ pub struct ApplyOutcome {
     /// Applied changes whose signature does not verify (see
     /// [`signature_problems`]).
     pub signatures: Vec<(ChangeHash, String)>,
+}
+
+/// Check, judge with `policy`, then save and apply received change files
+/// as one batch (the order and guarantees are in [`ReceivePolicy`]'s
+/// module docs: a refusal writes nothing).
+pub fn receive_batch_with(
+    engine: &Engine,
+    changes: &[(ChangeHash, Vec<u8>)],
+    ctx: &PushContext<'_>,
+    policy: &dyn ReceivePolicy,
+) -> Result<ApplyOutcome> {
+    let batch: Vec<(ChangeHash, &[u8])> = changes.iter().map(|(h, b)| (*h, b.as_slice())).collect();
+    let checked = engine.check_received(&batch)?;
+    let judged = engine.judge_received(&checked)?;
+    policy.review(ctx, &judged).map_err(|r| r.to_error())?;
+    drop(judged);
+    let mut saved = Vec::new();
+    let result = (|| {
+        for r in engine.save_received(checked, Saving::Atomic)? {
+            if r.saved {
+                saved.push(r.hash);
+            }
+        }
+        let hashes: Vec<ChangeHash> = changes.iter().map(|(h, _)| *h).collect();
+        apply_batch(engine, &hashes)
+    })();
+    if result.is_err() {
+        let lock = engine.lock_write()?;
+        engine.discard_received(&lock, &saved)?;
+    }
+    result
 }
 
 /// Check, save and apply received change files as one batch.
@@ -178,26 +212,75 @@ fn signature_problems_of(engine: &Engine, applied: &Applied) -> Result<Vec<(Chan
 }
 
 /// The serving side of a session, for one store.
+///
+/// An embedder (a hub) builds one per session with
+/// [`Server::with_options`] and runs it with [`wire::serve`]: the options
+/// carry who the peer is, whether it may write, and the
+/// [`ReceivePolicy`] every `put` is judged by before anything is written.
+/// Messages sent to the peer never name a path on the server.
 pub struct Server {
     root: PathBuf,
     engine: Option<Engine>,
-    /// Create the store on `hello` when there is none (`store publish`).
-    init: bool,
+    options: ServeOptions,
     version: Option<u64>,
 }
 
+/// What a read-only server tells a peer that pushes.
+pub const READ_ONLY: &str =
+    "push refused (read-only): this store is served read-only to you; nothing was pushed";
+
 impl Server {
     pub fn new(root: &Path, init: bool) -> Self {
+        Self::with_options(
+            root,
+            ServeOptions {
+                init,
+                ..ServeOptions::default()
+            },
+        )
+    }
+
+    pub fn with_options(root: &Path, options: ServeOptions) -> Self {
         Self {
             root: root.to_path_buf(),
             engine: None,
-            init,
+            options,
             version: None,
         }
     }
 
     pub fn greeted(&self) -> bool {
         self.version.is_some()
+    }
+
+    /// Whether `put` is refused ([`ServeOptions::read_only`]).
+    pub fn read_only(&self) -> bool {
+        self.options.read_only
+    }
+
+    /// The store, once `hello` opened it.
+    pub fn store(&self) -> Option<&Engine> {
+        self.engine.as_ref()
+    }
+
+    /// `message` as the peer may see it: the store's path on this side
+    /// (as given and as resolved) replaced by `<store>`, so no error names
+    /// where the server keeps its stores.
+    pub fn public_message(&self, message: &str) -> String {
+        let mut out = message.to_string();
+        let mut roots = vec![self.root.clone()];
+        if let Ok(real) = self.root.canonicalize() {
+            roots.push(real);
+        }
+        // Longest first, so a resolved path is not left half replaced.
+        roots.sort_by_key(|r| std::cmp::Reverse(r.as_os_str().len()));
+        for root in roots {
+            let text = root.to_string_lossy();
+            if text.len() > 1 {
+                out = out.replace(text.as_ref(), "<store>");
+            }
+        }
+        out
     }
 
     fn engine(&self) -> Result<&Engine> {
@@ -214,18 +297,19 @@ impl Server {
                 "exchange: protocol version mismatch: this runes speaks {PROTOCOL_MIN} to {PROTOCOL_MAX}, the peer {lo} to {hi}"
             )));
         }
-        let engine = match (crate::engine::is_store(&self.root), self.init, id) {
+        if self.options.init && self.options.read_only {
+            return Err(Error::new(
+                "publish refused (read-only): this store is served read-only to you; it cannot be created or pushed to",
+            ));
+        }
+        let engine = match (crate::engine::is_store(&self.root), self.options.init, id) {
             (true, _, _) => Engine::open(&self.root)?,
             (false, true, Some(id)) => Engine::init_with_id(&self.root, id)?,
             (false, true, None) => {
                 return Err(Error::new("exchange: creating a store needs its store id"))
             }
-            (false, false, _) => {
-                return Err(Error::new(format!(
-                    "no runes store at {}",
-                    self.root.display()
-                )))
-            }
+            // Never the path: the peer is told what it asked for is not here.
+            (false, false, _) => return Err(Error::new("no runes store at the path served")),
         };
         let mine = engine.store_id()?;
         if let Some(id) = id {
@@ -290,13 +374,25 @@ impl Server {
     }
 
     pub fn put(&self, changes: &[(ChangeHash, Vec<u8>)]) -> Result<PutReport> {
+        if self.options.read_only {
+            return Err(Error::new(READ_ONLY));
+        }
         let total: usize = changes.iter().map(|(_, b)| b.len()).sum();
         if total > MAX_PUT_BYTES {
             return Err(Error::new("exchange: the push is larger than allowed"));
         }
         let engine = self.engine()?;
         put_barrier();
-        let out = receive_batch(engine, changes)?;
+        let out = match &self.options.policy {
+            None => receive_batch(engine, changes)?,
+            Some(policy) => {
+                let ctx = PushContext {
+                    pusher: self.options.pusher.as_deref(),
+                    engine,
+                };
+                receive_batch_with(engine, changes, &ctx, policy.as_ref())?
+            }
+        };
         Ok(PutReport {
             applied: out.applied.applied,
             paths: out.applied.paths,

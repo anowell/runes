@@ -678,6 +678,10 @@ struct ServeArgs {
     /// Create the store if there is none (`store publish`)
     #[arg(long)]
     init: bool,
+    /// Serve reads only: refuse every push, and `--init` (for a forced
+    /// ssh command that gives a key read access)
+    #[arg(long, conflicts_with = "init")]
+    read_only: bool,
     /// The store's directory
     path: PathBuf,
 }
@@ -802,7 +806,7 @@ fn handle_command(command: CliCommand) -> Result<()> {
             args.store.as_deref(),
             args.remote.as_deref(),
         )),
-        CliCommand::Serve(args) => sync::serve(&args.path, args.init),
+        CliCommand::Serve(args) => sync::serve(&args.path, args.init, args.read_only),
         CliCommand::Store(store_cmd) => run_store(store_cmd),
         CliCommand::Config(config_cmd) => run_config(config_cmd),
         CliCommand::Init(args) => run_init(args),

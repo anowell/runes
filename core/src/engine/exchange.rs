@@ -9,7 +9,7 @@
 //! at all.
 
 use super::batch_store::BatchStore;
-use super::{internal, ChangeHash, Engine, LineCapture, WriteLock};
+use super::{internal, Author, ChangeHash, Engine, LineCapture, WriteLock};
 use crate::{Error, Result};
 use pc::change::{Atom, Change, Hunk};
 use pc::changestore::{ChangeStore, FileMetadata};
@@ -213,6 +213,13 @@ pub struct Received {
     pub deps: Vec<ChangeHash>,
     /// Whether this call saved a new file (a refused batch removes it).
     pub saved: bool,
+}
+
+/// A received change file, parsed and checked, not yet saved.
+pub(crate) struct Checked<'a> {
+    pub hash: ChangeHash,
+    pub bytes: &'a [u8],
+    pub change: Arc<Change>,
 }
 
 /// What applying a batch did.
@@ -449,6 +456,18 @@ impl Engine {
         changes: &[(ChangeHash, &[u8])],
         saving: Saving,
     ) -> Result<Vec<Received>> {
+        let checked = self.check_received(changes)?;
+        self.save_received(checked, saving)
+    }
+
+    /// The first half of [`Engine::receive_changes`]: parse each received
+    /// change file with Runes' checked reader and check the change itself
+    /// (hunk count, safe paths and names, vertices inside its contents).
+    /// Nothing is written.
+    pub(crate) fn check_received<'a>(
+        &self,
+        changes: &[(ChangeHash, &'a [u8])],
+    ) -> Result<Vec<Checked<'a>>> {
         let mut checked = Vec::with_capacity(changes.len());
         for (hash, bytes) in changes {
             let change = crate::profile::time("receive.parse", || {
@@ -460,17 +479,86 @@ impl Engine {
                 // removes its file (rn-ghj, review M7).
                 Ok::<_, Error>(change)
             })?;
-            checked.push((*hash, *bytes, change));
+            checked.push(Checked {
+                hash: *hash,
+                bytes,
+                change: Arc::new(change),
+            });
         }
+        Ok(checked)
+    }
+
+    /// Judge checked received changes for a receive policy, writing
+    /// nothing: their signatures, whether each is genuine bookkeeping (a
+    /// resolution rebuilt from the store with the batch served from memory
+    /// over it), held, or amended.
+    pub(crate) fn judge_received(
+        &self,
+        checked: &[Checked<'_>],
+    ) -> Result<Vec<crate::exchange::ReceivedChange>> {
+        let epoch_year = self.store_id()?.epoch_year;
+        let hashes: Vec<ChangeHash> = checked.iter().map(|c| c.hash).collect();
+        let lacking: HashSet<ChangeHash> = self.lacks(&hashes)?.into_iter().collect();
+        let overlay = self.raw.overlay(
+            checked
+                .iter()
+                .map(|c| (c.hash.0, c.change.clone()))
+                .collect(),
+        );
+        let none = super::KnownKeys::new();
+        let mut out = Vec::with_capacity(checked.len());
+        for c in checked {
+            let bookkeeping =
+                match super::signatures_verdict_on(&c.change, c.hash, &none, epoch_year) {
+                    super::Verdict::Bookkeeping => true,
+                    super::Verdict::Invalid(super::Invalid::NotBookkeeping) => {
+                        crate::merge::genuine_resolution_on(self, &overlay, c.hash)
+                    }
+                    _ => false,
+                };
+            out.push(crate::exchange::ReceivedChange {
+                hash: c.hash,
+                authors: c
+                    .change
+                    .hashed
+                    .header
+                    .authors
+                    .iter()
+                    .map(Author::from_pijul)
+                    .collect(),
+                message: c.change.hashed.header.message.clone(),
+                signature: super::signature_state(&c.change, &c.hash.0),
+                bookkeeping,
+                held: !lacking.contains(&c.hash),
+                amended: crate::merge::refuse_if_amended(&c.change, &c.hash.0).is_err(),
+                change: c.change.clone(),
+                epoch_year,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The second half of [`Engine::receive_changes`]: save checked change
+    /// files.
+    pub(crate) fn save_received(
+        &self,
+        checked: Vec<Checked<'_>>,
+        saving: Saving,
+    ) -> Result<Vec<Received>> {
         let mut clock = crate::profile::clock();
-        let hashes: Vec<ChangeHash> = changes.iter().map(|(h, _)| *h).collect();
+        let hashes: Vec<ChangeHash> = checked.iter().map(|c| c.hash).collect();
         let lacking: HashSet<ChangeHash> = self.lacks(&hashes)?.into_iter().collect();
         let incoming = incoming_dir(&self.root);
         fs::create_dir_all(&incoming)?;
         // (hash, bytes, change, replace an existing file)
         let mut plan = Vec::with_capacity(checked.len());
         let mut claim = String::new();
-        for (hash, bytes, change) in checked {
+        for Checked {
+            hash,
+            bytes,
+            change,
+        } in checked
+        {
             let dest = self.changes.filename(&hash.0);
             let (exists, replace) = match fs::read(&dest) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, false),

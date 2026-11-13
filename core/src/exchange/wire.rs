@@ -383,7 +383,8 @@ pub fn serve(server: &mut Server, r: &mut impl FrameRead, w: &mut impl Write) ->
         let (reply, extra) = match result {
             Ok(pair) => pair,
             Err(err) => {
-                let _ = write_json(&mut w, &json!({"error": err.to_string()}));
+                let msg = server.public_message(&err.to_string());
+                let _ = write_json(&mut w, &json!({ "error": msg }));
                 let _ = w.flush();
                 return Err(err);
             }
@@ -464,6 +465,7 @@ fn handle(
         }
         "put" => {
             let hashes = parse_hashes(req, "hashes")?;
+            let read_only = server.read_only();
             let mut changes = Vec::with_capacity(hashes.len());
             // The totals are bounded as the frames arrive, not after.
             let mut total = 0usize;
@@ -475,7 +477,15 @@ fn handle(
                 })?;
                 total += bytes.len();
                 *budget = budget.saturating_sub(bytes.len() as u64);
-                changes.push((h, bytes));
+                // Read-only: the frames are read (within the same bounds)
+                // and dropped, so the client, which sends them all before
+                // it reads the reply, gets the refusal, not a broken pipe.
+                if !read_only {
+                    changes.push((h, bytes));
+                }
+            }
+            if read_only {
+                return Err(Error::new(super::READ_ONLY));
             }
             let report = server.put(&changes)?;
             (put_json(&report), vec![])

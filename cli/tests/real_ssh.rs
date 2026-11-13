@@ -766,6 +766,43 @@ fn forced_command_serves_the_pinned_store() {
     assert_eq!(tree(&a.store()), tree(&far));
 }
 
+/// A forced command with `serve --read-only` (what a hub gives a key with
+/// read access): clone and pull work; a push is refused with the far
+/// side's reason (exit 1, code `error`) and leaves the far store as it was.
+#[test]
+fn read_only_forced_command_refuses_pushes() {
+    let Some(sshd) = Sshd::start_with(
+        "read-only",
+        Options {
+            forced: Some(format!(
+                "command=\"{BIN} serve --stdio --read-only @FAR@/.runes/stores/s\",restrict"
+            )),
+            ..Options::default()
+        },
+    ) else {
+        return;
+    };
+    let far = sshd.far_store_with_a_rune();
+    let a = sshd.client("ro-a", "ana@example.com");
+    a.clone_from(&sshd.url(&far));
+    assert_eq!(changes(&a.store()), changes(&far));
+    let before = tree(&far);
+    a.new_rune("Never lands");
+    let (code, json) = a.json(&["push"]);
+    assert_eq!(code, 1, "{json}");
+    let (kind, msg) = error_of(&json);
+    assert_eq!(kind, "error", "{json}");
+    assert!(
+        msg.contains("remote: push refused (read-only): this store is served read-only to you"),
+        "{msg}"
+    );
+    assert!(!msg.contains(&far.to_string_lossy().to_string()), "{msg}");
+    sshd.wait_sessions_end(Duration::from_secs(10));
+    assert_eq!(tree(&far), before);
+    let (code, json) = a.json(&["pull"]);
+    assert_eq!(code, 0, "{json}");
+}
+
 /// 2,000 changes pushed and pulled over ssh (timings printed, not gated).
 #[test]
 fn two_thousand_changes_push_and_pull() {

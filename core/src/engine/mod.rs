@@ -57,7 +57,11 @@ pub use exchange::{
 };
 #[doc(hidden)]
 pub use raw::set_test_clock;
-pub use signatures::{change_file_authors, verify_change_file, Invalid, KnownKeys, Verdict};
+pub use signatures::{
+    change_file_authors, verify_change_bytes, verify_change_file, Invalid, KnownKeys,
+    SignatureState, Verdict,
+};
+pub(crate) use signatures::{signature_state, verdict_on as signatures_verdict_on};
 
 /// The engine pinned by this build (rn-j5m). Benchmark fixtures are cached
 /// per engine version, so bump it with the dependency.
@@ -316,6 +320,8 @@ pub struct Engine {
     root: PathBuf,
     pristine: Pristine,
     changes: ChangeFiles,
+    /// `changes` as the merge code reads them ([`Engine::raw_changes`]).
+    raw: batch_store::BatchStore,
     held: Mutex<Weak<fs::File>>,
     store_id: std::sync::OnceLock<StoreId>,
 }
@@ -794,6 +800,7 @@ impl Engine {
         Ok(Engine {
             root: root.to_path_buf(),
             pristine,
+            raw: batch_store::BatchStore::plain(changes.clone()),
             changes,
             held: Mutex::new(Weak::new()),
             store_id: std::sync::OnceLock::new(),
@@ -817,10 +824,12 @@ impl Engine {
             Pristine::new(dot.join("pristine").join("db"))
         )?;
         OPENS.fetch_add(1, Ordering::Relaxed);
+        let changes = ChangeFiles::from_root(root, 256);
         Ok(Engine {
             root: root.to_path_buf(),
             pristine,
-            changes: ChangeFiles::from_root(root, 256),
+            raw: batch_store::BatchStore::plain(changes.clone()),
+            changes,
             held: Mutex::new(Weak::new()),
             store_id: std::sync::OnceLock::new(),
         })

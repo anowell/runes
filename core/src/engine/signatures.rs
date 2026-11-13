@@ -189,13 +189,88 @@ pub fn verify_change_file(
     known: &KnownKeys,
     epoch_year: i16,
 ) -> Result<Verdict> {
-    Ok(match change_file::read(path, &hash.0)? {
+    Ok(verdict_of_parse(
+        change_file::read(path, &hash.0)?,
+        hash,
+        known,
+        epoch_year,
+    ))
+}
+
+/// [`verify_change_file`] of a change file's bytes, before it has a path
+/// anywhere: what a server runs on a change it was sent, with the keys it
+/// trusts. The bytes are parsed by Runes' checked reader (header bounds,
+/// both hashes), so bytes that are not the change `hash` are
+/// [`Invalid::Tampered`] or [`Invalid::Malformed`].
+///
+/// Judged from the bytes alone: a merge resolution (authored `runes`, built
+/// from the changes it names) is [`Invalid::NotBookkeeping`] here, since
+/// telling a genuine one needs its inputs; [`Engine::verify`] judges it in
+/// a store, and an exchange server's receive policy
+/// ([`crate::exchange::ReceivePolicy`]) gets it judged against the store
+/// and the rest of its batch.
+pub fn verify_change_bytes(
+    bytes: &[u8],
+    hash: ChangeHash,
+    known: &KnownKeys,
+    epoch_year: i16,
+) -> Verdict {
+    verdict_of_parse(change_file::parse(bytes, &hash.0), hash, known, epoch_year)
+}
+
+fn verdict_of_parse(
+    parsed: std::result::Result<Change, ChangeFileError>,
+    hash: ChangeHash,
+    known: &KnownKeys,
+    epoch_year: i16,
+) -> Verdict {
+    match parsed {
         Ok(change) => verdict(&change, &hash.0, known, epoch_year),
         Err(ChangeFileError::Tampered) => Verdict::Invalid(Invalid::Tampered),
         Err(ChangeFileError::Malformed(why)) => {
             Verdict::Invalid(Invalid::Malformed(format!("change file: {why}")))
         }
-    })
+    }
+}
+
+/// What a change's signature itself shows, before asking whose key it is:
+/// none, valid over this change by `key` (base64, as author entries carry
+/// keys), or not valid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignatureState {
+    Unsigned,
+    Valid { key: String },
+    Invalid(Invalid),
+}
+
+/// The signature state of `change` (whose hash is `hash`, checked).
+pub(crate) fn signature_state(change: &Change, hash: &pc::Hash) -> SignatureState {
+    let armored = match signature_of(change) {
+        None => return SignatureState::Unsigned,
+        Some(Err(())) => {
+            return SignatureState::Invalid(Invalid::Malformed("signature is not text".into()))
+        }
+        Some(Ok(armored)) => armored,
+    };
+    match sshsig::verify(armored, NAMESPACE, &hash.to_bytes()) {
+        Ok(key) => SignatureState::Valid {
+            key: key.to_base64(),
+        },
+        Err(SigError::Malformed(why)) => SignatureState::Invalid(Invalid::Malformed(why)),
+        Err(SigError::WrongNamespace(ns)) => SignatureState::Invalid(Invalid::WrongNamespace(ns)),
+        Err(SigError::BadSignature) => SignatureState::Invalid(Invalid::BadSignature),
+    }
+}
+
+/// The verdict on a parsed change, judged from the change alone (see
+/// [`verify_change_bytes`]).
+pub(crate) fn verdict_on(
+    change: &Change,
+    hash: ChangeHash,
+    known: &KnownKeys,
+    epoch_year: i16,
+) -> Verdict {
+    verdict(change, &hash.0, known, epoch_year)
 }
 
 /// The author entries of the change file at `path`, which must hold the

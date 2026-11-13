@@ -30,7 +30,9 @@ type Names = Arc<Mutex<HashMap<Vertex<ChangeId>, Vec<u8>>>>;
 pub(crate) struct BatchStore {
     disk: ChangeFiles,
     held: Arc<HashMap<Hash, Arc<Change>>>,
-    names: Arc<Mutex<HashMap<Vertex<ChangeId>, Vec<u8>>>>,
+    /// `None`: names are not remembered (the engine's long-lived view of
+    /// its change files, [`BatchStore::plain`]).
+    names: Option<Names>,
 }
 
 impl BatchStore {
@@ -38,8 +40,34 @@ impl BatchStore {
         Self {
             disk,
             held: Arc::new(held),
-            names: Arc::default(),
+            names: Some(Arc::default()),
         }
+    }
+
+    /// The change files alone, nothing held and no names remembered: what
+    /// the engine's own reads go through ([`super::Engine::raw_changes`]).
+    pub(crate) fn plain(disk: ChangeFiles) -> Self {
+        Self {
+            disk,
+            held: Arc::default(),
+            names: None,
+        }
+    }
+
+    /// The change files with `held` (parsed, checked against their hashes)
+    /// served from memory over them: a received batch judged before any of
+    /// it is saved (a resolution rebuilt from the store and the batch).
+    pub(crate) fn overlay(&self, held: HashMap<Hash, Arc<Change>>) -> Self {
+        Self {
+            disk: self.disk.clone(),
+            held: Arc::new(held),
+            names: None,
+        }
+    }
+
+    /// Where the change file of `h` is kept.
+    pub(crate) fn filename(&self, h: &Hash) -> std::path::PathBuf {
+        self.disk.filename(h)
     }
 
     fn held(&self, h: &Hash) -> Option<&Change> {
@@ -193,12 +221,16 @@ impl ChangeStore for BatchStore {
         vertex: Vertex<ChangeId>,
         buf: &'a mut [u8],
     ) -> Result<FileMetadata<'a>, Self::Error> {
-        let known = self.names.lock().ok().and_then(|n| n.get(&vertex).cloned());
+        let Some(names) = &self.names else {
+            self.get_contents(hash, vertex, buf)?;
+            return Ok(FileMetadata::read(buf));
+        };
+        let known = names.lock().ok().and_then(|n| n.get(&vertex).cloned());
         match known {
             Some(bytes) if bytes.len() == buf.len() => buf.copy_from_slice(&bytes),
             _ => {
                 self.get_contents(hash, vertex, buf)?;
-                if let Ok(mut names) = self.names.lock() {
+                if let Ok(mut names) = names.lock() {
                     if names.len() < MAX_NAMES {
                         names.insert(vertex, buf.to_vec());
                     }
