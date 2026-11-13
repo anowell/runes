@@ -24,6 +24,10 @@ target "show.deep" tier="small" p95-ms=27 gate=#true owner="rn-cjn"
 target "show.revision" tier="small" p95-ms=50 gate=#true owner="rn-cjn"
 target "diff.revision" tier="small" p95-ms=62 gate=#true owner="rn-cjn"
 target "restore.one" tier="small" p95-ms=53 gate=#true owner="rn-cjn"
+// rn-eg2: a rune with 10 referrers moves to another project and back; the
+// move rewrites their deps and records them in its change. Worse of two
+// runs (18.2ms) + 50%.
+target "move.rewrite-refs" tier="small" p95-ms=28 gate=#true owner="rn-eg2"
 
 // standard. rn-cjn rows: the worse of two runs + 50%, within the rn-cjn caps (commit.one
 // stays at its 50ms cap; measured 42-52ms; startup ranged 3.8-7.2ms). Steady
@@ -66,6 +70,7 @@ target "commit.one" tier="standard" p95-ms=50 gate=#true owner="rn-cjn"
 target "commit.100" tier="standard" p95-ms=760 gate=#true owner="rn-6at"
 target "diff.one" tier="standard" p95-ms=20 gate=#true owner="rn-6at"
 target "commit.one" tier="smoke-1m" p95-ms=80 gate=#false owner="rn-6at"
+target "move.rewrite-refs" tier="standard" p95-ms=50 gate=#false owner="rn-eg2"
 target "comment.one" tier="standard" gate=#false owner="rn-ghj"
 target "fold.one" tier="standard" p95-ms=20 gate=#false owner="rn-ghj"
 target "bulk.1000" tier="standard" p95-ms=1000 gate=#false owner="rn-ghj"

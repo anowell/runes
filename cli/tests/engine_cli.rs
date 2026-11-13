@@ -71,8 +71,11 @@ impl Store {
     /// The rune's revisions, newest first.
     fn revisions(&self, id: &str) -> Vec<String> {
         let out = self.ok(&["log", &format!("test:{id}"), "--json", "--no-pager"]);
-        let json: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
-        json.iter()
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
             .map(|e| e["revision"].as_str().unwrap().to_string())
             .collect()
     }

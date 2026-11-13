@@ -48,6 +48,13 @@ holder's pid and since when); after `RUNES_LOCK_TIMEOUT` seconds (default 60)
 it gives up with that in the error. A holder that exits, even by `kill -9`,
 releases the lock.
 
+### Output width and time zone
+
+`list` and `search` fit their table to the terminal and cut nothing when
+stdout is not one; `RUNES_WIDTH=<columns>` fits to that width either way
+(see [schema.md](schema.md#listing-width)). Human output shows times in the
+local time zone (`TZ`); `--json` gives them in UTC.
+
 ## Reading and writing config
 
 ```bash

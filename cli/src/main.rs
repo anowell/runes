@@ -1,4 +1,9 @@
+mod checks;
 mod color;
+mod links;
+mod moves;
+mod output;
+mod table;
 mod user_config;
 use atty::Stream;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -32,6 +37,10 @@ use user_config::UserConfig;
     propagate_version = true
 )]
 struct Cli {
+    /// Print one JSON object (schema 1, docs/schema.md) on stdout instead of
+    /// text; failures too, as {"schema": 1, "error": {...}}
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Option<CliCommand>,
 }
@@ -224,9 +233,6 @@ struct NewArgs {
     /// Commit message (implies commit)
     #[arg(short = 'm', long = "message")]
     message: Option<String>,
-    /// Emit {id, path, committed} as JSON instead of the human-readable summary
-    #[arg(long)]
-    json: bool,
 }
 
 /// Built-in views, in the order they are listed to users.
@@ -309,9 +315,6 @@ struct ListArgs {
     /// Show runes that block a specific rune ID
     #[arg(long)]
     blocks: Option<String>,
-    /// Output as JSON
-    #[arg(long)]
-    json: bool,
     /// Rows per page (default 50)
     #[arg(long, conflicts_with = "all")]
     limit: Option<usize>,
@@ -325,6 +328,9 @@ struct ListArgs {
     /// Re-read every rune file first, so filters see edits made outside runes
     #[arg(long)]
     fresh: bool,
+    /// Columns to show, in order: id,kind,status,assignee,labels,title,updated,created
+    #[arg(long, value_name = "LIST")]
+    columns: Option<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -349,9 +355,6 @@ struct SearchArgs {
     /// Include archived docs in results
     #[arg(long = "with-archived", conflicts_with = "archived")]
     with_archived: bool,
-    /// Output as JSON
-    #[arg(long)]
-    json: bool,
     /// Every match, no page limit (stats every file first, like --fresh)
     #[arg(long = "all")]
     all: bool,
@@ -367,6 +370,9 @@ struct SearchArgs {
     /// Re-read every rune file first, so filters see edits made outside runes
     #[arg(long)]
     fresh: bool,
+    /// Columns to show, in order: id,kind,status,assignee,labels,title,updated,created
+    #[arg(long, value_name = "LIST")]
+    columns: Option<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -376,9 +382,6 @@ struct ShowArgs {
     /// Show rune at a specific revision
     #[arg(long)]
     revision: Option<String>,
-    /// Output as JSON
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -509,9 +512,6 @@ struct LogArgs {
     /// Filter by change author
     #[arg(long = "changed-by")]
     changed_by: Option<String>,
-    /// Output as JSON
-    #[arg(long)]
-    json: bool,
     /// Disable pager
     #[arg(long)]
     no_pager: bool,
@@ -582,6 +582,7 @@ fn main() {
     }
     restore_default_sigpipe();
     let cli = parse_cli();
+    output::set_json(cli.json);
     let command = cli.command.unwrap_or(CliCommand::List(ListArgs::default()));
     let result = handle_command(command);
     if std::env::var_os("RUNES_TEST_COUNT_OPENS").is_some() {
@@ -590,6 +591,11 @@ fn main() {
         eprintln!("index-ingests={}", cache::ingests());
     }
     if let Err(err) = result {
+        // Under --json stdout carries the error as JSON; stderr keeps the
+        // line a person reads either way.
+        if output::json() {
+            output::error("error", &err.to_string());
+        }
         eprintln!("error: {err}");
         std::process::exit(1);
     }
@@ -605,8 +611,31 @@ fn parse_cli() -> Cli {
             command = command.mut_subcommand("init", |init| init.after_help(text));
         }
     }
-    let matches = command.get_matches();
-    Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit())
+    let parsed = command
+        .try_get_matches()
+        .and_then(|matches| Cli::from_arg_matches(&matches));
+    parsed.unwrap_or_else(|err| {
+        use clap::error::ErrorKind;
+        let informational = matches!(
+            err.kind(),
+            ErrorKind::DisplayHelp
+                | ErrorKind::DisplayVersion
+                | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        );
+        // A usage error under --json is JSON too (exit 2, as clap's).
+        if output::args_want_json() && !informational {
+            let message = err.render().to_string();
+            let first = message
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("error: ");
+            output::error("usage", first);
+            eprint!("{message}");
+            std::process::exit(2);
+        }
+        err.exit()
+    })
 }
 
 /// Rust ignores SIGPIPE, so writing past a closed pipe (`runes show <id> | head -3`)
@@ -656,6 +685,8 @@ struct LogEntry {
     author_email: String,
     description: String,
     changed_files: Vec<String>,
+    /// Every author of the change, in order (a person, then an agent).
+    authors: Vec<engine::Author>,
 }
 
 impl LogEntry {
@@ -672,6 +703,7 @@ impl LogEntry {
             author_email: author.email,
             description: info.message,
             changed_files: info.paths,
+            authors: info.authors,
         }
     }
 }
@@ -726,6 +758,7 @@ fn file_rich_log(store: &Store, rel_path: &Path, limit: usize) -> Result<Vec<Log
                 author_email: author.email,
                 description: entry.message,
                 changed_files: vec![path.clone()],
+                authors: entry.authors,
             }
         })
         .collect())
@@ -1730,14 +1763,14 @@ fn maybe_commit(
     default_message: &str,
     user_cfg: &UserConfig,
     rune_paths: &[PathBuf],
-) -> Result<()> {
+) -> Result<bool> {
     if no_commit && user_message.is_none() {
         // list/search read the cache, not the store files, so it tracks drafts too.
         cache::refresh(store, &store_relative(store, rune_paths), None)?;
         eprintln!(
             "hint: uncommitted changes pending. Will be included in next commit or `runes commit`."
         );
-        return Ok(());
+        return Ok(false);
     }
     let msg = user_message.unwrap_or(default_message);
     let (author_name, author_email) = resolve_commit_author(user_cfg, None)?;
@@ -1747,7 +1780,14 @@ fn maybe_commit(
         msg,
         &author_name,
         &author_email,
-    )
+    )?;
+    Ok(true)
+}
+
+/// `--json` result of a command that wrote the rune at `path` (absolute).
+fn print_written(store: &Store, path: &Path, committed: bool) -> Result<()> {
+    let rel = path.strip_prefix(&store.path).unwrap_or(path);
+    output::written(store, rel, committed, serde_json::json!({}))
 }
 
 fn store_relative(store: &Store, paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -1949,7 +1989,9 @@ fn truncate_show_trailers(lines: &mut Vec<&str>) {
             return;
         };
         let end = end + 1;
-        let start = if is_milestone_counts_line(lines[end - 1]) {
+        let start = if is_milestone_counts_line(lines[end - 1])
+            || lines[end - 1].starts_with("path: /")
+        {
             end - 1
         } else {
             // A `deps:`/`children:` header followed by nothing but its entries
@@ -1957,7 +1999,11 @@ fn truncate_show_trailers(lines: &mut Vec<&str>) {
             while idx > 0 && is_dep_list_entry(lines[idx - 1]) {
                 idx -= 1;
             }
-            if idx == end || idx == 0 || !matches!(lines[idx - 1], "deps:" | "children:") {
+            let header = lines.get(idx.wrapping_sub(1)).copied().unwrap_or("");
+            if idx == end
+                || idx == 0
+                || !(matches!(header, "deps:" | "children:") || links::is_incoming_header(header))
+            {
                 return;
             }
             idx - 1
@@ -2165,7 +2211,6 @@ fn run_new(args: NewArgs) -> Result<()> {
         commit,
         no_commit,
         message,
-        json,
     } = args;
     let relation_inputs = relations;
     let (cfg, user_cfg, cwd) = load_context()?;
@@ -2237,6 +2282,21 @@ fn run_new(args: NewArgs) -> Result<()> {
     states.validate(&kind, &status)?;
     if let Some(doc) = &incoming {
         schema.validate_custom_fields(&kind, &doc.frontmatter_extra)?;
+    }
+    // References resolve in this store, any project (rn-eg2).
+    let mut planned = RuneDoc {
+        relations,
+        deps: deps.clone(),
+        milestone: milestone.clone(),
+        ..RuneDoc::default()
+    };
+    links::normalize_refs(&store, &mut planned);
+    links::check_added(&store, None, &planned)?;
+    let relations = planned.relations;
+    if edit && output::json() {
+        return Err(Error::new(
+            "--edit opens an editor, which --json output cannot share; write the doc with -f instead",
+        ));
     }
 
     // Allocating the id, checking it is free, writing the file and recording
@@ -2320,6 +2380,13 @@ fn run_new(args: NewArgs) -> Result<()> {
             let _ = fs::remove_file(&doc_path);
             return Err(Error::new("Validation failed after editor edit"));
         }
+        links::normalize_refs(&store, &mut edited_doc);
+        if let Err(e) = links::check_added(&store, None, &edited_doc) {
+            eprintln!("error: {e}");
+            eprintln!("Your edits are saved in: {}", tmp_path.display());
+            let _ = fs::remove_file(&doc_path);
+            return Err(Error::new("Validation failed after editor edit"));
+        }
         let mut doc = edited_doc;
         let (body, effective_title) = ensure_title(&doc.body, &title);
         doc.body = body;
@@ -2349,14 +2416,14 @@ fn run_new(args: NewArgs) -> Result<()> {
     }
     drop(lock);
     let abs_path = absolute_path(&final_path, &cwd);
-    if json {
-        let out = serde_json::json!({
-            "id": identifier,
-            "path": abs_path.display().to_string(),
-            "committed": should_commit,
-        });
-        println!("{}", serde_json::to_string_pretty(&out).unwrap());
-        return Ok(());
+    if output::json() {
+        let rel = final_path.strip_prefix(&store.path).unwrap_or(&final_path);
+        return output::written(
+            &store,
+            rel,
+            should_commit,
+            serde_json::json!({ "path": abs_path.display().to_string() }),
+        );
     }
     if should_commit {
         println!("Created {identifier}");
@@ -2501,12 +2568,14 @@ fn run_list(args: ListArgs) -> Result<()> {
         ready,
         blocked_by,
         blocks,
-        json,
         limit,
         offset,
         sort,
         fresh,
+        columns,
     } = args;
+    let json = output::json();
+    let columns = columns.as_deref().map(table::parse_columns).transpose()?;
     let page = list_page(all, limit, offset, sort.as_deref(), fresh)?;
     let archived_mode = if archived {
         ArchivedMode::Only
@@ -2615,8 +2684,24 @@ fn run_list(args: ListArgs) -> Result<()> {
         }
     }
     filters.archived = Some(archived_mode);
+    // A filter that can match nothing is an error, not an empty list.
+    if project_flag_present {
+        if let Some(project) = &filters.project {
+            checks::project_exists(&store, project)?;
+        }
+    }
     if let Some(ListKind::Rows(kind_name)) = &list_kind {
-        filters.kind = Some(kind_name.clone());
+        filters.kind = Some(checks::kind_filter(
+            &store,
+            filters.project.as_deref(),
+            kind_name,
+        )?);
+    }
+    if let Some(id) = &filters.blocked_by {
+        checks::rune_filter(&store, "--blocked-by", id)?;
+    }
+    if let Some(id) = &filters.blocks {
+        checks::rune_filter(&store, "--blocks", id)?;
     }
     // When no project context could be determined (no --project flag, no repo-local
     // config, no default project), the repo likely hasn't been initialized for
@@ -2633,7 +2718,7 @@ fn run_list(args: ListArgs) -> Result<()> {
     match list_kind {
         Some(ListKind::Rows(_)) | None => {
             let listing = cache::list(&store, &filters, &page)?;
-            output_issue_rows(&store, &listing, &page, json, &display);
+            output_issue_rows(&store, &listing, &page, columns.as_deref(), &display);
             if !json {
                 warn_if_modified(&listing.rows);
             }
@@ -2653,9 +2738,7 @@ fn run_list(args: ListArgs) -> Result<()> {
             }
             rows.sort_by(|a, b| (&a.project, &a.id).cmp(&(&b.project, &b.id)));
             if json {
-                let json_rows: Vec<serde_json::Value> =
-                    rows.iter().map(|row| row.to_json(&store.name)).collect();
-                println!("{}", serde_json::to_string_pretty(&json_rows).unwrap());
+                output::all_items(rows.iter().map(|row| row.to_json(&store)).collect());
             } else {
                 if rows.is_empty() {
                     return Err(Error::new("No milestones found"));
@@ -2703,54 +2786,21 @@ fn list_page(
 const DEFAULT_PAGE: usize = 50;
 
 /// Render rune rows in the shared list/search shape, in the order given.
-/// JSON is the envelope `{"schema": 1, "items", "total", "offset", "limit"}`;
-/// a truncated table ends with how to see the rest.
+/// JSON is the envelope `{"schema": 1, "items", "total", "offset", "limit"}`
+/// of `RuneSummary` items; a truncated table ends with how to see the rest.
 fn output_issue_rows(
     store: &Store,
     listing: &cache::Listing,
     page: &cache::Page,
-    json: bool,
+    columns: Option<&[table::Col]>,
     display: &UserDisplay,
 ) {
     let rows = &listing.rows;
-    if json {
-        let items: Vec<serde_json::Value> = rows
-            .iter()
-            .map(|row| {
-                serde_json::json!({
-                    "kind": row.kind,
-                    "id": row.id,
-                    "title": row.title,
-                    "store": store.name,
-                    "project": row.project,
-                    "path": row.path,
-                    "status": cache::conflict_label(row.conflict).unwrap_or(&row.status),
-                    "assignee": if row.assignee.is_empty() { None } else { Some(&row.assignee) },
-                    "labels": row.labels,
-                    "created": row.created,
-                    "updated": row.updated,
-                    "uncommitted": row.uncommitted(),
-                    "modified": row.modified,
-                    "conflict": row.conflict != 0,
-                    "blocked": row.blocked,
-                })
-            })
-            .collect();
-        let envelope = serde_json::json!({
-            "schema": 1,
-            "items": items,
-            "total": listing.total,
-            "offset": page.offset,
-            "limit": page.limit,
-        });
-        println!("{}", serde_json::to_string_pretty(&envelope).unwrap());
+    if output::json() {
+        let items = rows.iter().map(|row| output::summary(store, row)).collect();
+        output::items(items, listing.total, page.offset, page.limit);
     } else {
-        let uncommitted: std::collections::HashSet<String> = rows
-            .iter()
-            .filter(|r| r.uncommitted())
-            .map(|r| r.id.clone())
-            .collect();
-        print_issue_table(rows, &uncommitted, display);
+        print_issue_table(rows, columns, display);
         let shown_to = page.offset + rows.len();
         if !rows.is_empty() && (page.offset > 0 || shown_to < listing.total) {
             let next = if shown_to < listing.total {
@@ -2772,13 +2822,15 @@ fn run_search(args: SearchArgs) -> Result<()> {
         labels,
         archived,
         with_archived,
-        json,
         all,
         limit,
         offset,
         sort,
         fresh,
+        columns,
     } = args;
+    let json = output::json();
+    let columns = columns.as_deref().map(table::parse_columns).transpose()?;
     let (cfg, user_cfg, cwd) = load_context()?;
     let project_flag_present = project.is_some();
     let effective_project = project.filter(|p| !p.is_empty());
@@ -2789,6 +2841,9 @@ fn run_search(args: SearchArgs) -> Result<()> {
         store.as_deref(),
         effective_project.as_ref(),
     )?;
+    if let Some(project) = project_proj.as_ref().filter(|_| project_flag_present) {
+        checks::project_exists(&store, project)?;
+    }
     // `--project ''` searches every project; no flag falls back to the default.
     if project_proj.is_none() && !project_flag_present {
         if let Some(default_spec) = user_cfg.default_project.as_deref() {
@@ -2824,7 +2879,7 @@ fn run_search(args: SearchArgs) -> Result<()> {
     let page = list_page(all, limit, offset, sort.as_deref(), fresh)?;
     let listing = cache::search(&store, &term, &filters, &page)?;
     let display = user_display(&user_cfg, &store)?;
-    output_issue_rows(&store, &listing, &page, json, &display);
+    output_issue_rows(&store, &listing, &page, columns.as_deref(), &display);
     if !json && listing.rows.is_empty() {
         println!("No runes match '{term}'.");
     }
@@ -2886,23 +2941,26 @@ impl MilestoneRow {
         )
     }
 
-    fn to_json(&self, store_name: &str) -> serde_json::Value {
+    fn to_json(&self, store: &Store) -> serde_json::Value {
         serde_json::json!({
-            "kind": "milestone",
             "id": self.id,
+            "kind": "milestone",
+            "status": output::status(&self.status),
             "title": self.title,
-            "store": store_name,
-            "project": self.project,
-            "path": self.path,
-            "status": self.status,
             "assignee": self.assignee,
             "labels": self.labels,
+            "store": store.name,
+            "project": self.project,
+            "path": store.path.join(&self.path).display().to_string(),
+            "relPath": self.path,
             "archived": self.archived,
-            "child_total": self.total,
-            "child_closed": self.closed,
-            "child_wip": self.wip,
-            "child_todo": self.todo,
-            "complete_pct": (self.complete_pct() * 10.0).round() / 10.0,
+            "children": {
+                "total": self.total,
+                "closed": self.closed,
+                "wip": self.wip,
+                "todo": self.todo,
+                "completePct": (self.complete_pct() * 10.0).round() / 10.0,
+            },
         })
     }
 }
@@ -2997,160 +3055,93 @@ fn format_updated(updated: Option<i64>, is_uncommitted: bool) -> String {
     }
 }
 
-fn terminal_width() -> Option<usize> {
-    terminal_size::terminal_size().map(|(w, _)| w.0 as usize)
-}
-
-fn truncate_to_width(s: &str, max: usize) -> String {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-    if s.width() <= max {
-        return s.to_string();
-    }
-    let budget = max.saturating_sub(3);
-    let mut out = String::new();
-    let mut width = 0;
-    for c in s.chars() {
-        let cw = c.width().unwrap_or(0);
-        if width + cw > budget {
-            break;
-        }
-        out.push(c);
-        width += cw;
-    }
-    out.push_str("...");
-    out
-}
-
+/// The `list` / `search` table: `columns` when given (kept whatever the
+/// width), else the default set; fitted to the output width (table.rs).
 fn print_issue_table(
     rows: &[cache::CacheRow],
-    uncommitted_ids: &std::collections::HashSet<String>,
+    columns: Option<&[table::Col]>,
     display: &UserDisplay,
 ) {
-    use unicode_width::UnicodeWidthStr;
+    use table::Col;
     if rows.is_empty() {
         return;
     }
     let has_labels = rows.iter().any(|r| !r.labels.is_empty());
-    let _has_blocked = rows.iter().any(|r| r.blocked);
-    // Build display strings
-    let updated_strs: Vec<String> = rows
-        .iter()
-        .map(|r| format_updated(r.updated, uncommitted_ids.contains(&r.id)))
-        .collect();
-    let id_strs: Vec<String> = rows
-        .iter()
-        .map(|r| {
-            if uncommitted_ids.contains(&r.id) {
-                format!("{} *", r.id)
-            } else {
-                r.id.clone()
+    let cols: Vec<Col> = match columns {
+        Some(cols) => cols.to_vec(),
+        None => table::DEFAULT
+            .iter()
+            .copied()
+            .filter(|c| *c != Col::Labels || has_labels)
+            .collect(),
+    };
+    let cell = |row: &cache::CacheRow, col: Col| -> String {
+        match col {
+            Col::Id if row.uncommitted() => format!("{} *", row.id),
+            Col::Id => row.id.clone(),
+            Col::Kind => row.kind.clone(),
+            Col::Status => {
+                let status = cache::conflict_label(row.conflict).unwrap_or(&row.status);
+                if row.blocked {
+                    format!("{status} [blocked]")
+                } else {
+                    status.to_string()
+                }
             }
-        })
-        .collect();
-    let status_strs: Vec<String> = rows
+            Col::Assignee => display.render(&row.assignee),
+            Col::Labels => format_labels(&row.labels, 3),
+            Col::Title => row.title.clone(),
+            Col::Updated => format_updated(row.updated, row.uncommitted()),
+            Col::Created => format_updated(row.created, row.uncommitted()),
+        }
+    };
+    let cells: Vec<Vec<String>> = rows
         .iter()
-        .map(|r| {
-            let status = cache::conflict_label(r.conflict).unwrap_or(&r.status);
-            if r.blocked {
-                format!("{status} [blocked]")
-            } else {
-                status.to_string()
+        .map(|row| cols.iter().map(|c| cell(row, *c)).collect())
+        .collect();
+    let style = |col: Col, r: usize, text: &str| -> String {
+        let row = &rows[r];
+        match col {
+            Col::Updated | Col::Created => color::gray(text),
+            Col::Id => {
+                let id = text.trim_end();
+                let pad = &text[id.len()..];
+                match id.strip_suffix(" *") {
+                    Some(bare) => {
+                        format!("{} {}{pad}", color::colored_id(bare), color::yellow("*"))
+                    }
+                    None if id == row.id => format!("{}{pad}", color::colored_id(id)),
+                    None => text.to_string(),
+                }
             }
-        })
-        .collect();
-    // Calculate column widths
-    let mut w_updated = "updated".len();
-    let mut w_id = "id".len();
-    let mut w_kind = "kind".len();
-    let mut w_status = "status".len();
-    let mut w_assignee = "assignee".len();
-    let mut w_labels = if has_labels { "labels".len() } else { 0 };
-    let mut w_title = "title".len();
-    let label_strs: Vec<String> = rows.iter().map(|r| format_labels(&r.labels, 3)).collect();
-    let assignee_strs: Vec<String> = rows.iter().map(|r| display.render(&r.assignee)).collect();
-    for (i, row) in rows.iter().enumerate() {
-        w_updated = w_updated.max(updated_strs[i].len());
-        w_id = w_id.max(id_strs[i].len());
-        w_kind = w_kind.max(row.kind.len());
-        w_status = w_status.max(status_strs[i].len());
-        w_assignee = w_assignee.max(assignee_strs[i].chars().count());
-        if has_labels {
-            w_labels = w_labels.max(label_strs[i].len());
+            Col::Status => {
+                let status = text.trim_end();
+                let pad = &text[status.len()..];
+                if cache::conflict_label(row.conflict).is_some() {
+                    format!("{}{pad}", color::red(status))
+                } else if let Some(base) = status.strip_suffix(" [blocked]") {
+                    format!(
+                        "{} {}{pad}",
+                        color::status_color(base),
+                        color::yellow("[blocked]")
+                    )
+                } else if status == row.status {
+                    format!("{}{pad}", color::status_color(status))
+                } else {
+                    text.to_string()
+                }
+            }
+            _ => text.to_string(),
         }
-        w_title = w_title.max(row.title.width());
-    }
-    // Cap the title column so rows fit the viewport; wider titles get truncated.
-    if let Some(term_width) = terminal_width() {
-        let fixed = w_updated
-            + w_id
-            + w_kind
-            + w_status
-            + w_assignee
-            + if has_labels { w_labels + 2 } else { 0 }
-            + 5 * 2; // two-space separators between columns
-        w_title = w_title.min(term_width.saturating_sub(fixed).max("title".len()));
-    }
-    let title_strs: Vec<String> = rows
-        .iter()
-        .map(|r| truncate_to_width(&r.title, w_title))
-        .collect();
-    // Header
-    if has_labels {
-        println!(
-            "{:<w_updated$}  {:<w_id$}  {:<w_kind$}  {:<w_status$}  {:<w_assignee$}  {:<w_labels$}  title",
-            "updated", "id", "kind", "status", "assignee", "labels"
-        );
-        println!(
-            "{:-<w_updated$}  {:-<w_id$}  {:-<w_kind$}  {:-<w_status$}  {:-<w_assignee$}  {:-<w_labels$}  {:-<w_title$}",
-            "", "", "", "", "", "", ""
-        );
-    } else {
-        println!(
-            "{:<w_updated$}  {:<w_id$}  {:<w_kind$}  {:<w_status$}  {:<w_assignee$}  title",
-            "updated", "id", "kind", "status", "assignee"
-        );
-        println!(
-            "{:-<w_updated$}  {:-<w_id$}  {:-<w_kind$}  {:-<w_status$}  {:-<w_assignee$}  {:-<w_title$}",
-            "", "", "", "", "", ""
-        );
-    }
-    for (i, row) in rows.iter().enumerate() {
-        let updated_display = color::gray(&format!("{:<w_updated$}", updated_strs[i]));
-        let id_display = if uncommitted_ids.contains(&row.id) {
-            let colored = color::colored_id(&row.id);
-            format!("{} {}", colored, color::yellow("*"))
-        } else {
-            color::colored_id(&row.id)
-        };
-        let status_display = if let Some(label) = cache::conflict_label(row.conflict) {
-            color::red(label)
-        } else if row.blocked {
-            let base = color::status_color(&row.status);
-            format!("{} {}", base, color::yellow("[blocked]"))
-        } else {
-            color::status_color(&row.status)
-        };
-        // Pad based on raw (uncolored) lengths
-        let id_pad = w_id.saturating_sub(id_strs[i].len());
-        let status_pad = w_status.saturating_sub(status_strs[i].len());
-        if has_labels {
-            println!(
-                "{}  {}{:id_pad$}  {:<w_kind$}  {}{:status_pad$}  {:<w_assignee$}  {:<w_labels$}  {}",
-                updated_display, id_display, "", row.kind, status_display, "", assignee_strs[i], label_strs[i], title_strs[i]
-            );
-        } else {
-            println!(
-                "{}  {}{:id_pad$}  {:<w_kind$}  {}{:status_pad$}  {:<w_assignee$}  {}",
-                updated_display,
-                id_display,
-                "",
-                row.kind,
-                status_display,
-                "",
-                assignee_strs[i],
-                title_strs[i]
-            );
-        }
+    };
+    for line in table::render(
+        &cols,
+        &cells,
+        table::output_width(),
+        columns.is_some(),
+        &style,
+    ) {
+        println!("{line}");
     }
 }
 
@@ -3171,7 +3162,7 @@ fn run_show(args: ShowArgs) -> Result<()> {
             let annotated = engine_for(&store)?
                 .annotate(rel_path, Some(hash))?
                 .ok_or_else(|| Error::new(format!("{} did not exist at {revision}", args.id)))?;
-            if !args.json {
+            if !output::json() {
                 println!("revision={}", &revision[..revision.len().min(12)]);
             }
             Some((hash, annotated))
@@ -3190,15 +3181,19 @@ fn run_show(args: ShowArgs) -> Result<()> {
         } else {
             "conflict (fragment)"
         };
-        if args.json {
-            let json = serde_json::json!({
-                "id": layout::path_id(rel),
-                "store": store.name,
-                "path": rel.display().to_string(),
-                "status": label,
-                "description": content,
+        if output::json() {
+            let mut fields = output::summary_at(&store, rel)?.unwrap_or_else(|| {
+                serde_json::json!({
+                    "id": layout::path_id(rel),
+                    "store": store.name,
+                    "path": path.display().to_string(),
+                    "relPath": rel.display().to_string(),
+                    "status": null,
+                    "conflict": if label == "conflict" { "unparsable" } else { "fragment" },
+                })
             });
-            println!("{}", serde_json::to_string_pretty(&json).unwrap());
+            fields["body"] = serde_json::Value::String(content.clone());
+            output::object(fields);
         } else {
             eprintln!(
                 "note: {} does not parse ({label}); shown as it is",
@@ -3209,43 +3204,13 @@ fn run_show(args: ShowArgs) -> Result<()> {
         return Ok(());
     }
 
-    if args.json {
-        let doc = parse_doc(&path)?;
+    if output::json() {
         let rel_path = path
             .strip_prefix(&store.path)
-            .map_err(|e| Error::new(e.to_string()))?
-            .display()
-            .to_string();
-        let project = doc.id.split('-').next().unwrap_or("").to_string();
-        let meta = content.split("---").nth(1).map(|s| s.trim()).unwrap_or("");
-        // Resolve dep statuses
-        let deps_resolved: Vec<serde_json::Value> = doc
-            .deps
-            .iter()
-            .map(|dep_id| {
-                let dep_status = cache::lookup_status(&store, dep_id).ok().flatten();
-                serde_json::json!({
-                    "id": dep_id,
-                    "status": dep_status,
-                })
-            })
-            .collect();
-        let json = serde_json::json!({
-            "kind": doc.kind,
-            "id": doc.id,
-            "title": doc.title,
-            "store": store.name,
-            "project": project,
-            "path": rel_path,
-            "status": doc.status,
-            "assignee": doc.assignee,
-            "deps": deps_resolved,
-            "labels": doc.labels,
-            "meta": meta,
-            "description": doc.body.trim(),
-        });
-        println!("{}", serde_json::to_string_pretty(&json).unwrap());
-        return Ok(());
+            .map_err(|e| Error::new(e.to_string()))?;
+        let revision = at_revision.as_ref().map(|(hash, _)| hash.to_string());
+        let doc = parse_doc_text(&content, &path)?;
+        return print_show_json(&store, rel_path, &doc, revision);
     }
 
     let rel_path = path
@@ -3274,7 +3239,7 @@ fn run_show(args: ShowArgs) -> Result<()> {
         args.revision.is_some(),
         recorded.as_ref(),
     )?;
-    let doc = parse_doc(&path)?;
+    let doc = parse_doc_text(&content, &path)?;
     // Display dep status inline
     if !doc.deps.is_empty() {
         println!("deps:");
@@ -3306,11 +3271,52 @@ fn run_show(args: ShowArgs) -> Result<()> {
             }
         }
     }
+    links::print_incoming(&store, &links::incoming(&store, &doc.id)?);
+    println!("path: {}", path.display());
     // Only a rune that reached history can carry unrecorded modifications;
     // `show` already marks a draft as `<not committed>` in its frontmatter.
     if !history.is_empty() && has_drifted(&store, rel_path) {
         warn_modified(&[&doc.id]);
     }
+    Ok(())
+}
+
+/// `show --json`: the rune's summary, then its frontmatter fields,
+/// outgoing and incoming references and body (docs/schema.md). At a
+/// revision, the fields and body are that revision's.
+fn print_show_json(
+    store: &Store,
+    rel: &Path,
+    doc: &RuneDoc,
+    revision: Option<String>,
+) -> Result<()> {
+    let mut fields = output::summary_at(store, rel)?.unwrap_or_else(|| serde_json::json!({}));
+    let (deps, relations) = links::outgoing_json(store, doc);
+    let incoming = links::incoming(store, &doc.id)?;
+    let detail = serde_json::json!({
+        "id": doc.id,
+        "kind": doc.kind,
+        "status": output::status(&doc.status),
+        "title": doc.title,
+        "assignee": doc.assignee,
+        "labels": doc.labels,
+        "store": store.name,
+        "path": store.path.join(rel).display().to_string(),
+        "relPath": rel.display().to_string(),
+        "archived": doc.archived,
+        "milestone": doc.milestone,
+        "deps": deps,
+        "relations": relations,
+        "incoming": links::incoming_json(store, &incoming),
+        "fields": doc.frontmatter_extra,
+        "revision": revision,
+        "body": doc.body.trim_start_matches('\n'),
+    });
+    if let (serde_json::Value::Object(out), serde_json::Value::Object(more)) = (&mut fields, detail)
+    {
+        out.extend(more);
+    }
+    output::object(fields);
     Ok(())
 }
 
@@ -4029,7 +4035,13 @@ fn run_edit(args: EditArgs) -> Result<()> {
     }
 
     if has_field_edits || has_file {
+        links::normalize_refs(&store, &mut doc);
+        links::check_added(&store, Some(&original_doc), &doc)?;
         write_atomic(&path, render_doc(&doc))?;
+    } else if output::json() {
+        return Err(Error::new(
+            "an editor session cannot share --json output; pass field flags or -f",
+        ));
     } else if edit || editor_available() {
         // Use a draft file for editor-based edits so we can validate before writing
         let original_content = render_doc(&original_doc);
@@ -4053,6 +4065,17 @@ fn run_edit(args: EditArgs) -> Result<()> {
         if let Err(e) =
             schema.validate_custom_fields(&edited_doc.kind, &edited_doc.frontmatter_extra)
         {
+            eprintln!("error: {e}");
+            eprintln!("Your edits are saved in: {}", tmp_path.display());
+            eprintln!(
+                "Fix and apply with: runes edit {} -f {}",
+                id,
+                tmp_path.display()
+            );
+            return Err(Error::new("Validation failed after editor edit"));
+        }
+        links::normalize_refs(&store, &mut edited_doc);
+        if let Err(e) = links::check_added(&store, Some(&original_doc), &edited_doc) {
             eprintln!("error: {e}");
             eprintln!("Your edits are saved in: {}", tmp_path.display());
             eprintln!(
@@ -4095,7 +4118,7 @@ fn run_edit(args: EditArgs) -> Result<()> {
     prune_drafts_for_rune(&store.name, &doc.id);
     let snippets = edit_change_snippets(&original_doc, &doc);
     let default_msg = build_commit_message("Update", &doc.id, &snippets);
-    maybe_commit(
+    let committed = maybe_commit(
         &store,
         no_commit,
         message.as_deref(),
@@ -4103,6 +4126,9 @@ fn run_edit(args: EditArgs) -> Result<()> {
         &user_cfg,
         std::slice::from_ref(&final_path),
     )?;
+    if output::json() {
+        return print_written(&store, &final_path, committed);
+    }
     Ok(())
 }
 
@@ -4125,7 +4151,7 @@ fn run_comment(args: CommentArgs) -> Result<()> {
         } else {
             fs::read_to_string(&file_path)?
         }
-    } else if editor_available() {
+    } else if editor_available() && !output::json() {
         // Only to name the draft; the rune is read again under the lock.
         let doc = parse_doc(&path)?;
         let tmp_path = draft_path(&store.name, &doc.id, &format!("comment {}", doc.title), "")?;
@@ -4237,7 +4263,7 @@ fn run_comment(args: CommentArgs) -> Result<()> {
     write_atomic(&path, render_doc(&doc))?;
     prune_drafts_for_rune(&store.name, &doc.id);
     let default_msg = build_commit_message("Comment on", &doc.id, &[]);
-    maybe_commit(
+    let committed = maybe_commit(
         &store,
         no_commit,
         None,
@@ -4245,6 +4271,9 @@ fn run_comment(args: CommentArgs) -> Result<()> {
         &user_cfg,
         std::slice::from_ref(&path),
     )?;
+    if output::json() {
+        return print_written(&store, &path, committed);
+    }
     Ok(())
 }
 
@@ -4324,7 +4353,15 @@ fn run_commit(args: CommitArgs) -> Result<()> {
         }
         _ => commit_store_changes(&store, &paths, &msg, &author_name, &author_email)?,
     }
-    println!("Committed changes in {}", store.name);
+    if output::json() {
+        output::object(serde_json::json!({
+            "store": store.name,
+            "scope": scope_label,
+            "committed": true,
+        }));
+    } else {
+        println!("Committed changes in {}", store.name);
+    }
     Ok(())
 }
 /// The directory a child of `full_id` goes in: a milestone's container, or
@@ -4387,7 +4424,9 @@ fn move_rune(
         write_atomic(&target_path, render_doc(&target_doc))?;
         fs::remove_file(source_path)?;
     }
-    println!("Moved {}", target_doc.id);
+    if !output::json() {
+        println!("Moved {}", target_doc.id);
+    }
     Ok(target_path)
 }
 fn run_move(args: MoveArgs) -> Result<()> {
@@ -4421,15 +4460,20 @@ fn run_move(args: MoveArgs) -> Result<()> {
         parent.as_deref(),
     )?;
     let move_msg = format!("Move {} to {project}", source_doc.id);
-    if from_store.name == to_store.name {
-        maybe_commit(
+    let new_id = parse_doc(&target_path)?.id;
+    // References to the old id follow it (rn-7up), in the move's change.
+    let (committed, rewritten) = if from_store.name == to_store.name {
+        let rewritten = moves::rewrite_refs(&from_store, &source_doc.id, &new_id)?;
+        let committed = moves::record_move(
             &from_store,
             no_commit,
             message.as_deref(),
             &move_msg,
             &user_cfg,
-            &[target_path],
+            std::slice::from_ref(&target_path),
+            &rewritten,
         )?;
+        (committed, rewritten)
     } else {
         let move_in_msg = format!("Move in {} from {}", source_doc.id, from_store.name);
         maybe_commit(
@@ -4440,16 +4484,41 @@ fn run_move(args: MoveArgs) -> Result<()> {
             &user_cfg,
             std::slice::from_ref(&target_path),
         )?;
-        // Record the removal from the source store
+        // The source store's references name the rune in its new store.
+        let rewritten = moves::rewrite_refs(
+            &from_store,
+            &source_doc.id,
+            &format!("{}:{new_id}", to_store.name),
+        )?;
         let default_from_msg = format!("Move out {} to {}", source_doc.id, to_store.name);
-        maybe_commit(
+        let committed = moves::record_move(
             &from_store,
             no_commit,
             message.as_deref(),
             &default_from_msg,
             &user_cfg,
             &[source_path],
+            &rewritten,
         )?;
+        (committed, rewritten)
+    };
+    if output::json() {
+        let rel = target_path
+            .strip_prefix(&to_store.path)
+            .unwrap_or(&target_path);
+        return output::written(
+            &to_store,
+            rel,
+            committed,
+            serde_json::json!({
+                "previousId": source_doc.id,
+                "rewritten": rewritten.ids(),
+            }),
+        );
+    }
+    let rewritten_ids = rewritten.ids();
+    if !rewritten_ids.is_empty() {
+        println!("Rewrote references in {}", rewritten_ids.join(", "));
     }
     Ok(())
 }
@@ -4463,7 +4532,7 @@ fn run_archive(args: ArchiveArgs) -> Result<()> {
     let (store, path, _lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
     let (doc, paths) = archive_rune(&path)?;
     let default_msg = format!("Archive {}", doc.id);
-    maybe_commit(
+    let committed = maybe_commit(
         &store,
         no_commit,
         message.as_deref(),
@@ -4471,6 +4540,9 @@ fn run_archive(args: ArchiveArgs) -> Result<()> {
         &user_cfg,
         &paths,
     )?;
+    if output::json() {
+        return print_written(&store, &path, committed);
+    }
     Ok(())
 }
 
@@ -4519,20 +4591,32 @@ fn run_delete(args: DeleteArgs) -> Result<()> {
         return Err(Error::new("Use --force to delete runes"));
     }
     let (doc, removed) = delete_rune(&store, &path)?;
-    if !committed {
-        return cache::refresh(&store, &store_relative(&store, &removed), None);
+    let recorded = if committed {
+        let default_msg = format!("Delete {}", doc.id);
+        // Scoped to what this delete removed: other pending drafts stay pending
+        // instead of riding along in the "Delete <id>" commit.
+        maybe_commit(
+            &store,
+            no_commit,
+            message.as_deref(),
+            &default_msg,
+            &user_cfg,
+            &removed,
+        )?
+    } else {
+        cache::refresh(&store, &store_relative(&store, &removed), None)?;
+        false
+    };
+    if output::json() {
+        output::object(serde_json::json!({
+            "id": doc.id,
+            "store": store.name,
+            "path": path.display().to_string(),
+            "relPath": rel_path.display().to_string(),
+            "deleted": true,
+            "committed": recorded,
+        }));
     }
-    let default_msg = format!("Delete {}", doc.id);
-    // Scoped to what this delete removed: other pending drafts stay pending
-    // instead of riding along in the "Delete <id>" commit.
-    maybe_commit(
-        &store,
-        no_commit,
-        message.as_deref(),
-        &default_msg,
-        &user_cfg,
-        &removed,
-    )?;
     Ok(())
 }
 
@@ -4552,67 +4636,11 @@ fn delete_rune(store: &Store, source_path: &Path) -> Result<(RuneDoc, Vec<PathBu
         source_path.to_path_buf()
     };
     let _ = store;
-    println!("Deleted {}", doc.id);
+    if !output::json() {
+        println!("Deleted {}", doc.id);
+    }
     Ok((doc, vec![removed]))
 }
-fn format_log_timestamp(epoch_secs: i64) -> String {
-    use std::time::{Duration, UNIX_EPOCH};
-    let dt = UNIX_EPOCH + Duration::from_secs(epoch_secs as u64);
-    let elapsed = dt
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_secs();
-    // Simple UTC formatting: YYYY-MM-DD HH:MM
-    let secs_per_day = 86400u64;
-    let days = elapsed / secs_per_day;
-    let day_secs = elapsed % secs_per_day;
-    let hours = day_secs / 3600;
-    let minutes = (day_secs % 3600) / 60;
-    // Days since epoch to date (simplified)
-    let mut y = 1970i64;
-    let mut remaining = days as i64;
-    loop {
-        let year_days = if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) {
-            366
-        } else {
-            365
-        };
-        if remaining < year_days {
-            break;
-        }
-        remaining -= year_days;
-        y += 1;
-    }
-    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-    let month_days = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let mut m = 0usize;
-    for &md in &month_days {
-        if remaining < md as i64 {
-            break;
-        }
-        remaining -= md as i64;
-        m += 1;
-    }
-    format!(
-        "{y:04}-{:02}-{:02} {hours:02}:{minutes:02}",
-        m + 1,
-        remaining + 1
-    )
-}
-
 fn rune_id_from_path(file_path: &str) -> Option<String> {
     layout::path_id(Path::new(file_path))
 }
@@ -4636,6 +4664,7 @@ struct MatchedEntry {
     author_email: String,
     description: String,
     rune_ids: Vec<String>,
+    authors: Vec<engine::Author>,
 }
 
 /// Filters `entries` and stops at the newest `limit` matching commits.
@@ -4687,6 +4716,7 @@ fn match_log_entries(
             author_email: entry.author_email.clone(),
             description: entry.description.clone(),
             rune_ids,
+            authors: entry.authors.clone(),
         });
     }
     matched
@@ -4749,20 +4779,33 @@ fn collect_log_entries(
     )
 }
 
-fn print_log_entries_json(entries: &[MatchedEntry]) {
-    let json_entries: Vec<_> = entries
+/// `log --json`: the envelope of one item per commit, `limit` as asked.
+fn print_log_entries_json(entries: &[MatchedEntry], limit: usize) {
+    let items: Vec<_> = entries
         .iter()
         .map(|entry| {
-            let comment = entry.description.lines().next().unwrap_or("").trim();
+            let mut authors: Vec<serde_json::Value> = entry
+                .authors
+                .iter()
+                .map(|a| serde_json::json!({ "name": a.name, "email": a.email }))
+                .collect();
+            if authors.is_empty() {
+                authors.push(serde_json::json!({
+                    "name": entry.author,
+                    "email": entry.author_email,
+                }));
+            }
             serde_json::json!({
                 "revision": entry.revision,
-                "committed_at": entry.timestamp,
+                "time": output::time(Some(entry.timestamp)),
+                "authors": authors,
+                "message": entry.description.trim_end(),
                 "runes": entry.rune_ids,
-                "comment": comment,
             })
         })
         .collect();
-    println!("{}", serde_json::to_string_pretty(&json_entries).unwrap());
+    let total = items.len();
+    output::items(items, total, 0, Some(limit));
 }
 
 fn format_log_entries(
@@ -4776,7 +4819,7 @@ fn format_log_entries(
     let project_prefix = project_filter.map(|p| format!("{p}-"));
     for entry in entries {
         let short_rev = &entry.revision[..entry.revision.len().min(12)];
-        let ts = format_log_timestamp(entry.timestamp);
+        let ts = output::local_time(entry.timestamp);
         let rev_colored = color::gray(short_rev);
         let ts_colored = color::teal(&ts);
         let author_colored =
@@ -4842,10 +4885,10 @@ fn run_log(args: LogArgs) -> Result<()> {
         limit,
         section,
         changed_by,
-        json,
         no_pager,
         all,
     } = args;
+    let json = output::json();
     let limit = limit.unwrap_or(50);
     let (cfg, user_cfg, cwd) = load_context()?;
 
@@ -4909,6 +4952,7 @@ fn run_log(args: LogArgs) -> Result<()> {
         // hunks sits in the section.
         let versions = engine_for(&store)?.file_versions(rel_path, limit)?;
         let mut printed = 0usize;
+        let mut items = Vec::new();
         for (i, (info, after)) in versions.iter().enumerate() {
             let before = versions.get(i + 1).and_then(|(_, text)| text.clone());
             let diff = engine::FileDiff::new(rel_path, before, after.clone());
@@ -4917,7 +4961,14 @@ fn run_log(args: LogArgs) -> Result<()> {
                 section_of_line(&after_text, hunk.new_start) == Some(marker.as_str())
                     || hunk_lines(hunk).iter().any(|l| l.contains(&marker))
             });
-            if hits {
+            if hits && json {
+                items.push(serde_json::json!({
+                    "revision": info.hash.to_string(),
+                    "time": output::time(Some(info.timestamp)),
+                    "message": info.message.trim_end(),
+                    "diff": diff.hunks.iter().flat_map(hunk_lines).collect::<Vec<_>>(),
+                }));
+            } else if hits {
                 println!("Change {}", info.hash);
                 println!("{}", info.message.lines().next().unwrap_or(""));
                 for line in diff.hunks.iter().flat_map(hunk_lines).take(30) {
@@ -4927,7 +4978,10 @@ fn run_log(args: LogArgs) -> Result<()> {
                 printed += 1;
             }
         }
-        if printed == 0 {
+        if json {
+            let total = items.len();
+            output::items(items, total, 0, Some(limit));
+        } else if printed == 0 {
             println!("No matching section edits found for '{marker}'");
         }
         return Ok(());
@@ -4958,7 +5012,7 @@ fn run_log(args: LogArgs) -> Result<()> {
         limit,
     )?;
     if json {
-        print_log_entries_json(&entries);
+        print_log_entries_json(&entries, limit);
     } else {
         let display = user_display(&user_cfg, &store)?;
         let output = format_log_entries(
@@ -4989,33 +5043,61 @@ fn run_diff(args: DiffArgs) -> Result<()> {
         .map_err(|e| Error::new(e.to_string()))?;
 
     // In process: no `pijul` or `jj` binary is spawned.
-    if let Some(rev) = revision {
+    let (before, after) = if let Some(rev) = &revision {
         // One change: the rune just before it against just after it.
-        let before = file_before_revision(&store, rel_path, &rev)?;
-        let after = file_at_revision(&store, rel_path, &rev)?;
-        print_unified_diff(rel_path, &before, &after);
-    } else if let Some(from_rev) = from {
-        let before = file_at_revision(&store, rel_path, &from_rev)?;
-        let after = if let Some(to_rev) = to {
-            file_at_revision(&store, rel_path, &to_rev)?
+        (
+            file_before_revision(&store, rel_path, rev)?,
+            file_at_revision(&store, rel_path, rev)?,
+        )
+    } else if let Some(from_rev) = &from {
+        let before = file_at_revision(&store, rel_path, from_rev)?;
+        let after = if let Some(to_rev) = &to {
+            file_at_revision(&store, rel_path, to_rev)?
         } else {
             fs::read_to_string(&path)?
         };
-        print_unified_diff(rel_path, &before, &after);
+        (before, after)
     } else {
         // The draft: recorded text against the file on disk; nothing when
         // the rune is clean. The index re-reads the file too.
         cache::settle_path(&store, rel_path)?;
         let diff = engine_for(&store)?.diff(rel_path)?;
         if diff.is_empty() {
-            return Ok(());
+            (String::new(), String::new())
+        } else {
+            (
+                diff.before.unwrap_or_default(),
+                diff.after.unwrap_or_default(),
+            )
         }
-        print_unified_diff(
-            rel_path,
-            diff.before.as_deref().unwrap_or(""),
-            diff.after.as_deref().unwrap_or(""),
-        );
+    };
+    if output::json() {
+        let text = similar::TextDiff::from_lines(&before, &after)
+            .unified_diff()
+            .context_radius(3)
+            .header(
+                &format!("a/{}", rel_path.display()),
+                &format!("b/{}", rel_path.display()),
+            )
+            .to_string();
+        output::object(serde_json::json!({
+            "id": layout::path_id(rel_path),
+            "store": store.name,
+            "path": path.display().to_string(),
+            "relPath": rel_path.display().to_string(),
+            "revision": revision,
+            "from": from,
+            "to": to,
+            "changed": before != after,
+            "diff": text,
+        }));
+        return Ok(());
     }
+    // A clean rune's draft diff prints nothing.
+    if revision.is_none() && from.is_none() && before == after {
+        return Ok(());
+    }
+    print_unified_diff(rel_path, &before, &after);
     Ok(())
 }
 
@@ -5072,9 +5154,11 @@ fn run_restore(args: RestoreArgs) -> Result<()> {
     let doc = parse_doc(&path)?;
     let final_path = reconcile_filename(&store, &path, &doc.id)?;
     let short_rev = &revision[..revision.len().min(12)];
-    println!("Restored {} to revision {short_rev}", doc.id);
+    if !output::json() {
+        println!("Restored {} to revision {short_rev}", doc.id);
+    }
     let default_msg = format!("Restore {} to revision {short_rev}", doc.id);
-    maybe_commit(
+    let committed = maybe_commit(
         &store,
         no_commit,
         message.as_deref(),
@@ -5082,6 +5166,9 @@ fn run_restore(args: RestoreArgs) -> Result<()> {
         &user_cfg,
         std::slice::from_ref(&final_path),
     )?;
+    if output::json() {
+        return print_written(&store, &final_path, committed);
+    }
     Ok(())
 }
 
@@ -5100,13 +5187,31 @@ fn run_sync(args: SyncArgs) -> Result<()> {
             store.as_deref(),
         )?]
     };
+    let mut items = Vec::new();
     for store in &stores {
         // A jj store blocks only itself.
         if let Err(err) = refuse_jj_store(&user_cfg, store).and_then(|_| engine_for(store)) {
-            eprintln!("{}: skipped: {err}", store.name);
+            if !output::json() {
+                eprintln!("{}: skipped: {err}", store.name);
+            }
+            items.push(serde_json::json!({
+                "store": store.name,
+                "result": "skipped",
+                "message": err.to_string(),
+            }));
             continue;
         }
-        println!("{}: no remote configured", store.name);
+        if !output::json() {
+            println!("{}: no remote configured", store.name);
+        }
+        items.push(serde_json::json!({
+            "store": store.name,
+            "result": "no-remote",
+            "message": "no remote configured",
+        }));
+    }
+    if output::json() {
+        output::all_items(items);
     }
     Ok(())
 }
@@ -5159,13 +5264,36 @@ fn create_store(name: &str, path: &Path, set_default: bool) -> Result<()> {
     if set_default || !has_default {
         user_config::config_set(&global_path, "defaults.store", name)?;
     }
-    println!("Initialized store '{name}' at {}", path.display());
+    if output::json() {
+        output::object(serde_json::json!({
+            "name": name,
+            "path": path.display().to_string(),
+            "default": set_default || !has_default,
+        }));
+    } else {
+        println!("Initialized store '{name}' at {}", path.display());
+    }
     Ok(())
 }
 
 fn store_list() -> Result<()> {
     let (stores, user_cfg, _) = load_context()?;
     let default_store = user_cfg.default_store.as_deref();
+    if output::json() {
+        output::all_items(
+            stores
+                .iter()
+                .map(|store| {
+                    serde_json::json!({
+                        "name": store.name,
+                        "path": store.path.display().to_string(),
+                        "default": default_store == Some(store.name.as_str()),
+                    })
+                })
+                .collect(),
+        );
+        return Ok(());
+    }
     for store in &stores {
         let marker = if default_store == Some(store.name.as_str()) {
             "*"
@@ -5186,6 +5314,28 @@ fn store_info(name: Option<String>) -> Result<()> {
     };
     refuse_jj_store(&user_cfg, &store)?;
     let engine = engine_for(&store)?;
+    if output::json() {
+        let position = engine.channel_position()?;
+        let uncommitted: Vec<serde_json::Value> = engine
+            .modified_paths()?
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "id": rune_id_from_store_path(p),
+                    "relPath": p.display().to_string(),
+                })
+            })
+            .collect();
+        output::object(serde_json::json!({
+            "name": store.name,
+            "path": store.path.display().to_string(),
+            "engine": engine::ENGINE_VERSION,
+            "changes": position.changes,
+            "state": position.state,
+            "uncommitted": uncommitted,
+        }));
+        return Ok(());
+    }
     println!("store \"{}\" {{", store.name);
     println!("  engine=\"{}\"", engine::ENGINE_VERSION);
     println!("  path=\"{}\"", store.path.display());
@@ -5214,6 +5364,15 @@ fn rune_id_from_store_path(rel_path: &Path) -> Option<String> {
 fn store_remove(name: String) -> Result<()> {
     let (stores, _, _) = load_context()?;
     let store = get_store(&stores, &name)?;
+    if output::json() {
+        output::object(serde_json::json!({
+            "name": name,
+            "path": store.path.display().to_string(),
+            "removed": false,
+            "message": format!("delete the store's directory to remove it: rm -rf {}", store.path.display()),
+        }));
+        return Ok(());
+    }
     eprintln!("To remove store '{name}', delete its directory:");
     eprintln!("  rm -rf {}", store.path.display());
     Ok(())
@@ -5275,6 +5434,7 @@ fn store_doctor(store_name: String) -> Result<()> {
     // The migration rewrites runes: read, rewrite and record under the lock.
     let lock = engine_for(&store)?.lock_write()?;
     let migrated = migrate_store_statuses(&store)?;
+    let json = output::json();
     if !migrated.is_empty() {
         let (author_name, author_email) = resolve_commit_author(&user_cfg, None)?;
         commit_store_changes(
@@ -5284,17 +5444,28 @@ fn store_doctor(store_name: String) -> Result<()> {
             &author_name,
             &author_email,
         )?;
-        println!(
-            "Migrated {} rune(s) to the todo/wip/closed states",
-            migrated.len()
-        );
+        if !json {
+            println!(
+                "Migrated {} rune(s) to the todo/wip/closed states",
+                migrated.len()
+            );
+        }
     }
     drop(lock);
     cache::rebuild_cache(&store)?;
-    println!("Cache rebuilt for {}", store.name);
+    if !json {
+        println!("Cache rebuilt for {}", store.name);
+    }
     let max_age = std::time::Duration::from_secs(DRAFT_MAX_AGE_DAYS * 24 * 60 * 60);
     let pruned = prune_aged_drafts(&store.name, max_age)?;
-    if pruned > 0 {
+    if json {
+        output::object(serde_json::json!({
+            "store": store.name,
+            "migrated": migrated.len(),
+            "indexRebuilt": true,
+            "draftsPruned": pruned,
+        }));
+    } else if pruned > 0 {
         println!("Pruned {pruned} draft(s) older than {DRAFT_MAX_AGE_DAYS} days");
     }
     Ok(())
@@ -5304,7 +5475,7 @@ fn run_config(cmd: ConfigCommand) -> Result<()> {
     let cwd = std::env::current_dir().map_err(|e| Error::new(e.to_string()))?;
     match cmd {
         ConfigCommand::List { global } => {
-            if global {
+            if global && !output::json() {
                 let path = user_config::global_config_path()?;
                 let pairs = user_config::config_list(&path)?;
                 for (k, v) in pairs {
@@ -5318,7 +5489,7 @@ fn run_config(cmd: ConfigCommand) -> Result<()> {
                         .into_iter()
                         .map(|(k, v)| (k, v, global_path.clone()))
                         .collect();
-                if let Some(lp) = local_path {
+                if let Some(lp) = local_path.filter(|_| !global) {
                     for (k, v) in user_config::config_list(&lp)? {
                         if let Some(existing) = pairs.iter_mut().find(|(ek, _, _)| ek == &k) {
                             existing.1 = v;
@@ -5327,6 +5498,21 @@ fn run_config(cmd: ConfigCommand) -> Result<()> {
                             pairs.push((k, v, lp.clone()));
                         }
                     }
+                }
+                if output::json() {
+                    output::all_items(
+                        pairs
+                            .iter()
+                            .map(|(k, v, source)| {
+                                serde_json::json!({
+                                    "key": k,
+                                    "value": v,
+                                    "source": source.display().to_string(),
+                                })
+                            })
+                            .collect(),
+                    );
+                    return Ok(());
                 }
                 let width = pairs
                     .iter()
@@ -5348,14 +5534,14 @@ fn run_config(cmd: ConfigCommand) -> Result<()> {
                 let local = user_config::local_config_path(&cwd);
                 if let Some(lp) = &local {
                     if let Some(val) = user_config::config_get(lp, &key)? {
-                        println!("{val}");
+                        print_config_value(&key, &val, lp);
                         return Ok(());
                     }
                 }
                 user_config::global_config_path()?
             };
             match user_config::config_get(&path, &key)? {
-                Some(val) => println!("{val}"),
+                Some(val) => print_config_value(&key, &val, &path),
                 None => return Err(Error::new(format!("Key '{key}' not found"))),
             }
             Ok(())
@@ -5373,6 +5559,9 @@ fn run_config(cmd: ConfigCommand) -> Result<()> {
                 path
             };
             user_config::config_set(&path, &key, &value)?;
+            if output::json() {
+                print_config_value(&key, &value, &path);
+            }
             Ok(())
         }
         ConfigCommand::Unset { key, global } => {
@@ -5384,8 +5573,27 @@ fn run_config(cmd: ConfigCommand) -> Result<()> {
                 })?
             };
             user_config::config_unset(&path, &key)?;
+            if output::json() {
+                output::object(serde_json::json!({
+                    "key": key,
+                    "value": null,
+                    "source": path.display().to_string(),
+                }));
+            }
             Ok(())
         }
+    }
+}
+
+fn print_config_value(key: &str, value: &str, source: &Path) {
+    if output::json() {
+        output::object(serde_json::json!({
+            "key": key,
+            "value": value,
+            "source": source.display().to_string(),
+        }));
+    } else {
+        println!("{value}");
     }
 }
 
@@ -5399,6 +5607,11 @@ fn display_home_relative(path: &Path) -> String {
 }
 
 fn run_init(args: InitArgs) -> Result<()> {
+    if output::json() {
+        return Err(Error::new(
+            "init is setup with its own messages and has no --json form; run it without --json",
+        ));
+    }
     let cwd = std::env::current_dir().map_err(|e| Error::new(e.to_string()))?;
     let global_path = user_config::global_config_path()?;
 
@@ -5740,6 +5953,15 @@ fn run_quickstart(args: QuickstartArgs) -> Result<()> {
         audience: quickstart_audience(&args, &system_env),
         live: true,
     };
+    if output::json() {
+        let mut text = Vec::new();
+        write_quickstart(&mut text, mode)?;
+        output::object(serde_json::json!({
+            "audience": if mode.audience == Audience::Agent { "agent" } else { "human" },
+            "text": String::from_utf8(text)?,
+        }));
+        return Ok(());
+    }
     write_quickstart(&mut stdout.lock(), mode)
 }
 
@@ -5898,7 +6120,7 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         writeln!(out)?;
         writeln!(
             out,
-            "  Always pass `--json`: it answers with {{id, path, committed}}."
+            "  Always pass `--json`: the answer carries id, path (absolute) and committed."
         )?;
         writeln!(out)?;
         writeln!(
@@ -5983,7 +6205,10 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         "  runes list --status wip       # filter by status (matches wip:review too)"
     )?;
     writeln!(out, "  runes list --kind bugs        # filter by kind")?;
-    writeln!(out, "  runes show <id>               # show full rune doc")?;
+    writeln!(
+        out,
+        "  runes show <id>               # full rune doc, its links, and its path"
+    )?;
     writeln!(
         out,
         "  runes search login            # full-text search, any status"
@@ -6001,6 +6226,10 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
     writeln!(
         out,
         "  Pages of 50: --limit N, --offset N; --sort updated|created|id|title|status[:asc|:desc]."
+    )?;
+    writeln!(
+        out,
+        "  --columns id,kind,status,assignee,labels,title,updated,created picks columns."
     )?;
     writeln!(out)?;
     writeln!(out, "  Dependencies:")?;
@@ -6022,7 +6251,10 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
             "    runes list --blocks <id>      # runes <id> is waiting on"
         )?;
         writeln!(out)?;
-        writeln!(out, "  Parse the output with --json:")?;
+        writeln!(
+            out,
+            "  Parse the output with --json (every command but init; one object, \"schema\": 1):"
+        )?;
         writeln!(
             out,
             "    runes list --json             # {{schema, items, total, offset, limit}}"
@@ -6033,11 +6265,19 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         )?;
         writeln!(
             out,
-            "    runes show <id> --json        # full rune, incl. store and doc path"
+            "    runes show <id> --json        # one rune: path, deps, relations, incoming, body"
         )?;
         writeln!(
             out,
-            "    runes log --json              # array of log entries"
+            "    runes log --json              # same envelope; revision, time, authors, runes"
+        )?;
+        writeln!(
+            out,
+            "  Status is {{state, substate}}; times are UTC (RFC 3339). A failure prints"
+        )?;
+        writeln!(
+            out,
+            "  {{schema, error: {{code, message}}}} and exits non-zero."
         )?;
     }
     writeln!(out)?;
@@ -6094,6 +6334,10 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
     writeln!(
         out,
         "  runes edit <id> --remove-dep <id2>         # drop that dependency"
+    )?;
+    writeln!(
+        out,
+        "  runes edit <id> --relation supersedes:<id2> # or informs, relates, blocks"
     )?;
     if for_agent {
         writeln!(
@@ -6310,8 +6554,8 @@ mod tests {
     use super::{
         collect_matching_entries, detect_agent, format_log_entries, match_log_entries,
         migrate_status_line, quickstart_audience, render_frontmatter_users,
-        resolve_commit_author_env, strip_show_injections, truncate_to_width, Audience, LogEntry,
-        Mailmap, QuickstartArgs, UserConfig, UserDisplay,
+        resolve_commit_author_env, strip_show_injections, table, Audience, LogEntry, Mailmap,
+        QuickstartArgs, UserConfig, UserDisplay,
     };
     use runes_core::identity::UserFormat;
     use unicode_width::UnicodeWidthStr;
@@ -6674,6 +6918,7 @@ mod tests {
             author_email: "test@runes.dev".to_string(),
             description: "some change".to_string(),
             changed_files: files.iter().map(|f| f.to_string()).collect(),
+            authors: Vec::new(),
         }
     }
 
@@ -6817,14 +7062,14 @@ mod tests {
 
     #[test]
     fn truncate_noop_when_within_width() {
-        assert_eq!(truncate_to_width("short title", 20), "short title");
-        assert_eq!(truncate_to_width("exact", 5), "exact");
+        assert_eq!(table::truncate("short title", 20), "short title");
+        assert_eq!(table::truncate("exact", 5), "exact");
     }
 
     #[test]
     fn truncate_long_ascii() {
-        let out = truncate_to_width("a very long title that overflows", 12);
-        assert_eq!(out, "a very lo...");
+        let out = table::truncate("a very long title that overflows", 12);
+        assert_eq!(out, "a very long…");
         assert_eq!(out.width(), 12);
     }
 
@@ -6832,8 +7077,8 @@ mod tests {
     fn truncate_wide_chars_stays_within_width() {
         // CJK chars are 2 columns wide; truncation must count display width,
         // not chars or bytes, and must not split a wide char.
-        let out = truncate_to_width("日本語のタイトルです", 10);
-        assert!(out.ends_with("..."));
+        let out = table::truncate("日本語のタイトルです", 10);
+        assert!(out.ends_with('…'));
         assert!(out.width() <= 10);
     }
 

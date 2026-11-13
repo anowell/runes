@@ -56,7 +56,7 @@ Index (not canonical, rebuildable; `core/src/index/`):
 
 ```text
 ~/.runes/cache/
-  <store>.sqlite        # sqlite, WAL; schema version in PRAGMA user_version
+  <store>.sqlite        # sqlite, WAL; schema version (6) in PRAGMA user_version
   <store>.sqlite.lock   # serializes index writers
 ```
 
@@ -197,7 +197,7 @@ Inside the block:
 | `assignee` | no | Assigned user, by email (see below) |
 | `labels` | no | Space-separated quoted strings |
 | `milestone` | no | Parent milestone ID |
-| `relations` | no | Block of typed relations (e.g. `blocks`, `related`) |
+| `relations` | no | Block of typed relations: `blocks`, `supersedes`, `informs`, `relates` (see [References](#references)) |
 | `dep` | no | Dependency ID (repeatable) |
 | `archived` | no | `#true` when archived (`runes archive`) |
 
@@ -269,6 +269,123 @@ status typed as a *filter* is kind-agnostic: `--status closed:accepted` matches
 even though only decisions can hold it. `done` and `in-progress` are accepted on
 input and rewritten to `closed` and `wip`; `runes store doctor` migrates stores
 written with the old vocabulary.
+
+## References
+
+`dep`, `milestone` and the targets in `relations` refer to other runes
+(rn-eg2, rn-7up):
+
+- A bare ID (`rn-abc12`) names a rune of the **same store**, in any of its
+  projects. `new` and `edit` check that it exists when they add it; a
+  reference that was already there is not checked again (its target may have
+  been deleted since).
+- `<store>:<id>` names a rune of **another store**. It is free text: never
+  checked, never rewritten (a store is the access boundary). The store's own
+  name is dropped on input, so `proj:rn-abc12` in store `proj` is written
+  `rn-abc12`.
+- Relation kinds are a fixed list; any other kind is rejected where a
+  relation is written. `related`, which older stores hold, is accepted and
+  written as `relates`.
+
+| Kind | Means | The target's `show` lists it as |
+|------|-------|-------------------------|
+| `dep` (field) | this rune waits on the target | `required-by` |
+| `milestone` (field) | this rune belongs to the target milestone | `contains` |
+| `blocks` | this rune holds the target up | `blocked-by` |
+| `supersedes` | this rune replaces the target | `superseded-by` |
+| `informs` | this rune is context for the target | `informed-by` |
+| `relates` | loosely related | `relates` |
+
+Only `dep` feeds `blocked` / `--ready`; relations never block.
+
+Incoming references come from the index (table `rune_links`, plus
+`rune_deps`), so `show` lists them without reading other files. They match
+what the index last read (the freshness contract above).
+
+**References follow the ID.** When `move` changes a rune's ID (another
+project), `refs::rewrite(store, old_id, new_id)` (`core/src/refs.rs`) rewrites
+every `dep`, `milestone` and relation target naming the old ID in the store's
+other runes, changing only those frontmatter lines. `move` records the moved
+rune and the rewritten runes in **one change**. A referrer holding
+unrecorded edits is rewritten on disk but left out of that change (it records
+with its edits; `move` says so on stderr). A move to another store rewrites
+the source store's references to `<store>:<new-id>`. Mentions in bodies are
+not rewritten (Not shown, later). Tests: `cli/tests/json_ux.rs`
+(`move_rewrites_frontmatter_refs_in_same_change`), `core/tests/refs.rs`
+(`refs_rewrite_is_reusable`); benchmark `move.rewrite-refs`.
+
+## JSON output
+
+Every command but `init` takes `--json` (schema 1, rn-eg2). Shown by
+`cli/tests/json_ux.rs`, which runs every command with `--json`, failures
+included.
+
+- stdout carries **exactly one JSON object** and nothing else; prose, hints
+  and notes go to stderr. With `--json` nothing opens an editor (`-e` is an
+  error) and nothing prompts.
+- Every object has `"schema": 1` first. A change to any shape below bumps it.
+- **Collections** (`list`, `search`, `log`, `sync`, `store list`,
+  `config list`): `{"schema", "items", "total", "offset", "limit"}`;
+  `limit` is null when there is none.
+- **One result**: its fields beside `"schema"`.
+- **Failure**: `{"schema": 1, "error": {"code", "message"}}` and a non-zero
+  exit: code `usage` (exit 2) for arguments the parser rejected, `error`
+  (exit 1) otherwise. The message is also written to stderr.
+- Times are RFC 3339 in UTC (`"2026-11-13T02:19:12Z"`), or null. Human
+  output shows times in the local time zone (`TZ`), in every command.
+- A status is `{"state": "wip", "substate": "review"}` (`substate` null when
+  there is none).
+
+**RuneSummary** — the items of `list` and `search`:
+
+| Key | Value |
+|-----|-------|
+| `id`, `kind`, `title` | strings (`kind` null for an unparsable file) |
+| `status` | `{state, substate}`, null for an unparsable file or fragment |
+| `assignee` | canonical email, or null |
+| `labels` | array of strings |
+| `store`, `project` | names |
+| `path` | absolute path of the file |
+| `relPath` | path inside the store |
+| `created`, `updated` | times of the first and last recorded change (null for a draft) |
+| `draft` | never recorded |
+| `modified` | the file differs from what was last recorded (drift) |
+| `archived`, `blocked` | booleans (`blocked`: an unresolved `dep`) |
+| `conflict` | null, `markers`, `unparsable` or `fragment` |
+
+**Per command:**
+
+| Command | Shape |
+|---------|-------|
+| `show` | RuneSummary + `milestone`, `deps` (`[{id, status}]`), `relations` (`[{kind, id, status}]`), `incoming` (`[{kind, id, status}]`, kinds as in [References](#references)), `fields` (other frontmatter lines, as written), `revision` (with `--revision`, else null), `body`. A file that does not parse: its summary + `body` (the raw text). |
+| `new`, `edit`, `comment`, `archive`, `restore` | RuneSummary + `committed` |
+| `move` | RuneSummary of the moved rune + `committed`, `previousId`, `rewritten` (ids of the runes whose references were rewritten) |
+| `delete` | `id`, `store`, `path`, `relPath`, `deleted`, `committed` |
+| `commit` | `store`, `scope`, `committed` |
+| `list --kind milestones` | collection of `id`, `kind`, `status`, `title`, `assignee`, `labels`, `store`, `project`, `path`, `relPath`, `archived`, `children` (`{total, closed, wip, todo, completePct}`) |
+| `log` | collection of `revision`, `time`, `authors` (`[{name, email}]`, the person first), `message`, `runes` (ids); with `--section`: `revision`, `time`, `message`, `diff` (lines) |
+| `diff` | `id`, `store`, `path`, `relPath`, `revision`, `from`, `to`, `changed`, `diff` (unified text) |
+| `sync` | collection of `store`, `result` (`no-remote`, `skipped`), `message` |
+| `store list` | collection of `name`, `path`, `default` |
+| `store info` | `name`, `path`, `engine`, `changes`, `state`, `uncommitted` (`[{id, relPath}]`) |
+| `store init` | `name`, `path`, `default` |
+| `store remove` | `name`, `path`, `removed` (false: Runes never deletes a store), `message` |
+| `store doctor` | `store`, `migrated`, `indexRebuilt`, `draftsPruned` |
+| `config list` | collection of `key`, `value`, `source` |
+| `config get`, `set`, `unset` | `key`, `value` (null after `unset`), `source` |
+| `quickstart` | `audience`, `text` |
+
+## Listing width
+
+`list` and `search` fit their table to the terminal (rn-eg2): no line is
+wider than it. The title takes what the other columns leave and is cut with
+`…`, keeping at least 24 cells while anything else can give: wide label and
+assignee cells are cut first, then columns drop (labels, created, updated,
+kind, assignee, in that order). `--columns id,kind,status,assignee,labels,title,updated,created`
+picks and orders the columns; picked columns never drop. When stdout is not
+a terminal nothing is cut; `RUNES_WIDTH=<n>` fits to `n` columns anyway.
+Tests: `list_fits_width_60` … `_200`, `list_not_truncated_when_piped`,
+`columns_option` (`cli/tests/json_ux.rs`).
 
 ## Hierarchy
 

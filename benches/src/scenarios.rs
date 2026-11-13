@@ -32,6 +32,7 @@ pub const NAMES: &[&str] = &[
     "commit.100",
     "commit.store-100",
     "restore.one",
+    "move.rewrite-refs",
     "bulk.1000",
     "cache.cold-rebuild",
     "cache.catch-up-1000",
@@ -65,6 +66,7 @@ pub fn mutates(name: &str) -> bool {
             | "commit.store-100"
             | "diff.one"
             | "restore.one"
+            | "move.rewrite-refs"
     )
 }
 
@@ -77,7 +79,19 @@ enum Prep {
     DropCache,
     /// Move the index's checkpoint this many changes back.
     RewindIndex(u64),
+    /// Before the first run only: give [`MOVED_RUNE`] these referrers (a
+    /// `dep` from each).
+    Referrers(Vec<usize>),
 }
+
+/// The rune `move.rewrite-refs` moves back and forth between [`PROJECT`]
+/// and [`MOVE_PROJECT`]: steady, used by no other scenario.
+pub const MOVED_RUNE: usize = 11;
+pub const MOVE_PROJECT: &str = "mv";
+/// Placeholders the runner fills per round: the moved rune's current id,
+/// and the project it goes to.
+const MOVED_ID: &str = "{moved-id}";
+const MOVE_TO: &str = "{move-to}";
 
 /// An argument that `REVISION` stands in for: the deep rune's change this
 /// many changes back in its own history.
@@ -210,6 +224,12 @@ fn plan(name: &str, spec: &Spec) -> Plan {
             args: vec!["commit".into(), "--store".into(), STORE_NAME.into()],
             prep: Prep::Touch((100..200).collect()),
         },
+        // A rune with 10 referrers moves to another project and back: the
+        // move rewrites their `dep` and records them in its change.
+        "move.rewrite-refs" => Plan::Run {
+            args: args(&["move", MOVED_ID, "--project", MOVE_TO]),
+            prep: Prep::Referrers((21..31).collect()),
+        },
         "cache.cold-rebuild" => Plan::Run {
             args: args(&["list"]),
             prep: Prep::DropCache,
@@ -275,6 +295,16 @@ impl Bench {
                     let mut text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
                     text.push_str(&format!("\nbench touch {round}\n"));
                     fs::write(&path, text).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+            Prep::Referrers(referrers) => {
+                if round != 1 {
+                    return Ok(());
+                }
+                let target = full(MOVED_RUNE);
+                for &i in referrers {
+                    self.runes(&["edit", &full(i), "--dep", &target])?;
                 }
                 Ok(())
             }
@@ -369,13 +399,19 @@ impl Bench {
                 .get(if alternate { round % 2 } else { 0 })
                 .cloned()
                 .unwrap_or_default();
+            // Round r moves the rune for the r-th time: odd rounds leave
+            // the fixture's project, even rounds come back.
+            let (from, to) = if round % 2 == 1 {
+                (PROJECT, MOVE_PROJECT)
+            } else {
+                (MOVE_PROJECT, PROJECT)
+            };
             args.iter()
-                .map(|a| {
-                    if a == REVISION {
-                        revision.clone()
-                    } else {
-                        a.clone()
-                    }
+                .map(|a| match a.as_str() {
+                    REVISION => revision.clone(),
+                    MOVED_ID => format!("{STORE_NAME}:{from}-{}", fixture::short_id(MOVED_RUNE)),
+                    MOVE_TO => format!("{STORE_NAME}:{to}"),
+                    _ => a.clone(),
                 })
                 .collect()
         };

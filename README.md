@@ -74,8 +74,10 @@ Detection also decides what `runes new` does with no `--commit`/`--no-commit`:
 an agent gets an uncommitted draft to fill in and `runes commit <id>` itself,
 while for a human the new rune is recorded right away.
 
-Scripts can skip the text output entirely — `runes new "..." --json` prints
-`{"id": ..., "path": <absolute>, "committed": <bool>}`.
+Scripts can skip the text output entirely: every command but `init` takes
+`--json` and prints one JSON object with `"schema": 1` — `runes new "..."
+--json` carries `id`, `path` (absolute) and `committed`. The shapes are in
+[docs/schema.md](docs/schema.md#json-output).
 
 List your runes:
 

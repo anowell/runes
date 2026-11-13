@@ -136,6 +136,26 @@ fn items(v: &serde_json::Value) -> Vec<serde_json::Value> {
     v["items"].as_array().unwrap().clone()
 }
 
+/// A JSON item's status as the CLI writes it: `state[:substate]`, or the
+/// conflict label of a conflicted row.
+fn status(item: &serde_json::Value) -> String {
+    match item["conflict"].as_str() {
+        Some("fragment") => return "conflict (fragment)".into(),
+        Some(_) => return "conflict".into(),
+        None => {}
+    }
+    let state = item["status"]["state"].as_str().unwrap_or("").to_string();
+    match item["status"]["substate"].as_str() {
+        Some(sub) => format!("{state}:{sub}"),
+        None => state,
+    }
+}
+
+/// Draft or modified: the old `uncommitted` flag.
+fn uncommitted(item: &serde_json::Value) -> bool {
+    item["draft"] == true || item["modified"] == true
+}
+
 fn md_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
@@ -275,8 +295,8 @@ fn cache_ingests_changes_made_outside_this_process() {
     drop(lock);
     drop(engine);
     let row = s.row(&[], "proj-zzzzz").expect("ingested from the channel");
-    assert_eq!(row["status"], "wip");
-    assert_eq!(row["uncommitted"], false);
+    assert_eq!(status(&row), "wip");
+    assert!(!uncommitted(&row));
     let log = s.ok(&["log", "proj-zzzzz", "--json", "--no-pager"]);
     assert!(log.contains("elsewhere"), "{log}");
 }
@@ -308,7 +328,7 @@ fn drift_touch_without_change_is_clean() {
         .unwrap();
     let row = s.row(&[], &id).unwrap();
     assert_eq!(row["modified"], false);
-    assert_eq!(row["uncommitted"], false);
+    assert!(!uncommitted(&row));
 }
 
 #[test]
@@ -356,9 +376,9 @@ fn drift_after_move() {
     s.ok(&["commit", &id]);
     let row = s.row(&[], &id).unwrap();
     assert_eq!(s.path.join(row["path"].as_str().unwrap()), to);
-    assert_eq!(row["uncommitted"], false);
+    assert!(!uncommitted(&row));
     let log = s.ok(&["log", &id, "--json", "--no-pager"]);
-    let entries: Vec<serde_json::Value> = serde_json::from_str(&log).unwrap();
+    let entries = items(&serde_json::from_str(&log).unwrap());
     assert!(entries.len() >= 2, "history kept across the move: {log}");
 }
 
@@ -377,7 +397,7 @@ fn list_filter_after_external_edit() {
     s.edit_file(&open, "status \"todo\"", "status \"closed\"");
     assert!(!s.ids(&[]).contains(&open));
     let row = s.row(&["closed"], &open).unwrap();
-    assert_eq!(row["status"], "closed");
+    assert_eq!(status(&row), "closed");
     assert_eq!(row["modified"], true);
 
     // The documented miss: a closed rune reopened outside runes is not
@@ -386,13 +406,13 @@ fn list_filter_after_external_edit() {
     assert!(!s.ids(&[]).contains(&closed), "the documented miss");
     // ... --fresh re-reads every file ...
     let row = s.row(&["--fresh"], &closed).expect("--fresh sees it");
-    assert_eq!(row["status"], "wip");
+    assert_eq!(status(&row), "wip");
     assert_eq!(row["modified"], true);
     // ... and so does `runes commit <id>`.
     s.edit_file(&closed, "status \"wip\"", "status \"todo\"");
     s.ok(&["commit", &closed]);
     let row = s.row(&[], &closed).expect("commit re-reads it");
-    assert_eq!(row["status"], "todo");
+    assert_eq!(status(&row), "todo");
     assert_eq!(row["modified"], false);
 }
 
@@ -437,7 +457,7 @@ fn external_delete_new_file_and_garbage() {
     // Replaced with garbage: listed as a conflict row, never dropped.
     fs::write(s.file(&b), "%%% not a rune %%%\n").unwrap();
     let row = s.row(&[], &b).expect("garbage stays listed");
-    assert_eq!(row["status"], "conflict (fragment)");
+    assert_eq!(status(&row), "conflict (fragment)");
     // A new file made outside runes: --fresh lists it as a draft.
     let dir = s.file(&b).parent().unwrap().to_path_buf();
     fs::write(
@@ -446,7 +466,7 @@ fn external_delete_new_file_and_garbage() {
     )
     .unwrap();
     let row = s.row(&["--fresh"], "proj-hand1").expect("--fresh finds it");
-    assert_eq!(row["uncommitted"], true);
+    assert!(uncommitted(&row));
     assert_eq!(row["modified"], false);
     // And show finds it by id.
     assert!(s.ok(&["show", "proj-hand1"]).contains("Made by hand"));
@@ -579,7 +599,7 @@ fn log_follows_moves() {
     assert!(s.file(&id).to_string_lossy().contains("after-rename"));
     s.ok(&["comment", &id, "-m", "after the move"]);
     let log = s.ok(&["log", &id, "--json", "--no-pager"]);
-    let entries: Vec<serde_json::Value> = serde_json::from_str(&log).unwrap();
+    let entries = items(&serde_json::from_str(&log).unwrap());
     assert!(
         entries.len() >= 4,
         "creation, comment, rename, comment: {log}"
@@ -615,8 +635,8 @@ fn conflicted_rune_stays_listed() {
     .unwrap();
     s.ok(&["commit", &id]);
     let row = s.row(&[], &id).expect("listed");
-    assert_eq!(row["status"], "conflict");
-    assert_eq!(row["conflict"], true);
+    assert_eq!(status(&row), "conflict");
+    assert_eq!(row["conflict"], "markers");
     assert_eq!(items(&s.search("theirs", &[])).len(), 1);
     assert!(s
         .ok(&["list", "--project", "test:proj"])
@@ -631,7 +651,7 @@ fn unparsable_rune_stays_listed() {
     fs::write(&path, "---\nthis is { not kdl\n").unwrap();
     s.ok(&["commit", &id]);
     let row = s.row(&["--kind", "task"], &id).expect("listed");
-    assert_eq!(row["status"], "conflict");
+    assert_eq!(status(&row), "conflict");
 }
 
 #[test]
@@ -642,7 +662,7 @@ fn fragment_file_listed() {
     fs::write(&path, ">>>>>>> 1 [X]\nedited line\n<<<<<<< 1\n").unwrap();
     s.ok(&["commit", &id]);
     let row = s.row(&[], &id).expect("listed by its path");
-    assert_eq!(row["status"], "conflict (fragment)");
+    assert_eq!(status(&row), "conflict (fragment)");
     assert!(row["path"].as_str().unwrap().ends_with(".md"));
 }
 
@@ -697,11 +717,11 @@ fn sort_options() {
         vec![a.clone(), b.clone(), c.clone()]
     );
     // Creation times are seconds: ties fall back to the id.
-    let created: Vec<(i64, String)> = items(&s.list(&["--sort", "created:asc"]))
+    let created: Vec<(String, String)> = items(&s.list(&["--sort", "created:asc"]))
         .iter()
         .map(|r| {
             (
-                r["created"].as_i64().unwrap(),
+                r["created"].as_str().unwrap().to_string(),
                 r["id"].as_str().unwrap().to_string(),
             )
         })
@@ -709,9 +729,10 @@ fn sort_options() {
     let mut want = created.clone();
     want.sort();
     assert_eq!(created, want);
-    let updated: Vec<i64> = items(&s.list(&["--sort", "updated"]))
+    // RFC 3339 UTC strings sort as their times.
+    let updated: Vec<String> = items(&s.list(&["--sort", "updated"]))
         .iter()
-        .map(|r| r["updated"].as_i64().unwrap())
+        .map(|r| r["updated"].as_str().unwrap().to_string())
         .collect();
     assert!(updated.windows(2).all(|w| w[0] >= w[1]), "{updated:?}");
     assert_eq!(s.ids(&["--sort", "status:desc"])[0], a, "wip after todo");
@@ -731,14 +752,7 @@ fn list_json_envelope_shape() {
     assert_eq!(v["limit"], 2);
     assert_eq!(items(&v).len(), 2);
     for key in [
-        "id",
-        "title",
-        "status",
-        "path",
-        "updated",
-        "created",
-        "uncommitted",
-        "modified",
+        "id", "title", "status", "path", "updated", "created", "draft", "modified",
     ] {
         assert!(items(&v)[0].get(key).is_some(), "{key}");
     }
@@ -783,10 +797,7 @@ fn check_against_truth(s: &S, step: usize, exact: bool) {
             .map(|r| {
                 (
                     r["id"].as_str().unwrap().to_string(),
-                    (
-                        r["status"].as_str().unwrap().to_string(),
-                        r["title"].as_str().unwrap().to_string(),
-                    ),
+                    (status(r), r["title"].as_str().unwrap().to_string()),
                 )
             })
             .collect()
@@ -843,11 +854,7 @@ fn check_against_truth(s: &S, step: usize, exact: bool) {
         if status != "conflict" {
             let json: serde_json::Value =
                 serde_json::from_str(&s.ok(&["show", id, "--json"])).unwrap();
-            assert_eq!(
-                json["status"].as_str().unwrap(),
-                status,
-                "step {step}: show {id}"
-            );
+            assert_eq!(&self::status(&json), status, "step {step}: show {id}");
             assert_eq!(
                 json["title"].as_str().unwrap(),
                 title,

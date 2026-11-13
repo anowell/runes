@@ -1663,10 +1663,10 @@ fn log_uses_changed_files_not_description() {
     assert!(log_json.contains(&id1), "log missing {id1}: {log_json}");
     assert!(log_json.contains(&id2), "log missing {id2}: {log_json}");
     // Verify the bulk commit associates both runes
-    let parsed: Vec<serde_json::Value> = serde_json::from_str(&log_json).expect("parse json");
+    let parsed = log_items(&log_json);
     let bulk = parsed
         .iter()
-        .find(|e| e["comment"].as_str().unwrap_or("").contains("Bulk commit"));
+        .find(|e| e["message"].as_str().unwrap_or("").contains("Bulk commit"));
     assert!(bulk.is_some(), "bulk commit not found in log");
     let runes = bulk.unwrap()["runes"].as_array().unwrap();
     let rune_ids: Vec<&str> = runes.iter().filter_map(|v| v.as_str()).collect();
@@ -1708,7 +1708,7 @@ fn assert_log_filters_before_limit(home: &Path) {
         "log for {old} missing its commit: {log}"
     );
     let log_json = runes_ok(home, &["log", &format!("test:{old}"), "--json"]);
-    let parsed: Vec<serde_json::Value> = serde_json::from_str(&log_json).expect("parse json");
+    let parsed = log_items(&log_json);
     assert_eq!(parsed.len(), 1, "expected one entry: {log_json}");
 
     // Project log limits *matching* commits, not raw commits walked
@@ -1734,7 +1734,10 @@ fn assert_log_filters_before_limit(home: &Path) {
         home,
         &["log", "--changed-by", "nobody@example.com", "--json"],
     );
-    assert_eq!(empty_json.trim(), "[]", "empty json log: {empty_json}");
+    assert!(
+        log_items(&empty_json).is_empty(),
+        "empty json log: {empty_json}"
+    );
 }
 
 /// Test: rune older than the default limit still shows its history
@@ -1793,7 +1796,7 @@ fn assert_log_limit_counts_commits(home: &Path) {
         home,
         &["log", "--project", "proj", "--limit", "1", "--json"],
     );
-    let parsed: Vec<serde_json::Value> = serde_json::from_str(&json).expect("parse json");
+    let parsed = log_items(&json);
     assert_eq!(parsed.len(), 1, "expected one commit: {json}");
     let runes = parsed[0]["runes"].as_array().expect("runes array");
     assert_eq!(runes.len(), 3, "expected 3 runes on the commit: {json}");
@@ -1812,7 +1815,7 @@ fn assert_log_limit_counts_commits(home: &Path) {
         home,
         &["log", "--project", "proj", "--limit", "2", "--json"],
     );
-    let parsed2: Vec<serde_json::Value> = serde_json::from_str(&json2).expect("parse json");
+    let parsed2 = log_items(&json2);
     assert_eq!(parsed2.len(), 2, "expected two commits: {json2}");
     assert!(text2.contains(&solo), "older commit missing: {text2}");
 }
@@ -1959,7 +1962,8 @@ fn milestone_list_json_includes_child_rollup() {
     );
     let parsed: serde_json::Value =
         serde_json::from_str(&out).unwrap_or_else(|e| panic!("invalid json: {e}\n{out}"));
-    let rows = parsed.as_array().expect("json array");
+    assert_eq!(parsed["schema"], 1);
+    let rows = parsed["items"].as_array().expect("json items");
     assert_eq!(rows.len(), 1, "unexpected rows: {out}");
     let row = &rows[0];
     assert_eq!(row["kind"].as_str(), Some("milestone"));
@@ -1967,7 +1971,7 @@ fn milestone_list_json_includes_child_rollup() {
     assert_eq!(row["title"].as_str(), Some("Dual backend"));
     assert_eq!(row["store"].as_str(), Some("test"));
     assert_eq!(row["project"].as_str(), Some("runes"));
-    assert_eq!(row["status"].as_str(), Some("todo"));
+    assert_eq!(row["status"]["state"].as_str(), Some("todo"));
     assert_eq!(row["archived"].as_bool(), Some(false));
     assert!(row["labels"].is_array(), "labels not an array: {row}");
     assert!(
@@ -1977,13 +1981,24 @@ fn milestone_list_json_includes_child_rollup() {
             .ends_with("_milestone.md"),
         "unexpected path: {row}"
     );
-    assert_eq!(row["child_total"].as_u64(), Some(2));
-    assert_eq!(row["child_closed"].as_u64(), Some(1));
-    assert_eq!(row["child_wip"].as_u64(), Some(0));
-    assert_eq!(row["child_todo"].as_u64(), Some(1));
-    assert_eq!(row["complete_pct"].as_f64(), Some(50.0));
+    let children = &row["children"];
+    assert_eq!(children["total"].as_u64(), Some(2));
+    assert_eq!(children["closed"].as_u64(), Some(1));
+    assert_eq!(children["wip"].as_u64(), Some(0));
+    assert_eq!(children["todo"].as_u64(), Some(1));
+    assert_eq!(children["completePct"].as_f64(), Some(50.0));
 
     // Empty listings stay parseable rather than erroring out
+    runes_ok(
+        &home,
+        &[
+            "new",
+            "--project",
+            "test:nomiles",
+            "Not a milestone",
+            "--commit",
+        ],
+    );
     let empty = runes_ok(
         &home,
         &[
@@ -1997,7 +2012,9 @@ fn milestone_list_json_includes_child_rollup() {
             "--json",
         ],
     );
-    assert_eq!(empty.trim(), "[]");
+    let empty: serde_json::Value = serde_json::from_str(&empty).expect("json");
+    assert_eq!(empty["items"], serde_json::json!([]));
+    assert_eq!(empty["total"], 0);
 }
 
 /// A failed editor edit keeps its draft under `~/.runes/drafts/<store>/<project>/`,
@@ -2250,7 +2267,7 @@ fn search_matches_body_and_closed_runes() {
         vec![title_match.as_str(), body_match.as_str()],
         "json rows should mirror ranked list output: {json}"
     );
-    assert_eq!(parsed[1]["status"].as_str(), Some("closed"));
+    assert_eq!(parsed[1]["status"]["state"].as_str(), Some("closed"));
 
     // Archived runes are excluded by default and opt-in via --with-archived.
     runes_ok(&home, &["archive", &format!("test:{title_match}")]);
@@ -2499,7 +2516,10 @@ fn quickstart_agent_variant_documents_the_canonical_flow() {
         "runes delete <id>",
         "--commit",
         "--no-commit",
-        "{id, path, committed}",
+        "the answer carries id, path (absolute) and committed",
+        "one object, \"schema\": 1",
+        "{schema, error: {code, message}}",
+        "--relation supersedes:<id2>",
         "runes new \"Fix login bug\" --kind bug --json",
         "Never create the doc file yourself",
         "runes show <id> --json",
@@ -3842,4 +3862,11 @@ fn author_falls_back_to_git_config_of_the_repo() {
         shown.contains("created_by \"Ana Ruiz\""),
         "git identity did not reach the commit: {shown}"
     );
+}
+
+/// The items of a `log --json` envelope.
+fn log_items(json: &str) -> Vec<serde_json::Value> {
+    let parsed: serde_json::Value = serde_json::from_str(json).expect("parse json");
+    assert_eq!(parsed["schema"], 1, "{json}");
+    parsed["items"].as_array().expect("items").clone()
 }

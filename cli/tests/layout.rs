@@ -62,7 +62,7 @@ impl Store {
     fn rel(&self, id: &str) -> PathBuf {
         let out = self.ok(&["show", &format!("test:{id}"), "--json"]);
         let json: serde_json::Value = serde_json::from_str(&out).unwrap();
-        PathBuf::from(json["path"].as_str().unwrap())
+        PathBuf::from(json["relPath"].as_str().unwrap())
     }
 
     fn engine(&self) -> Engine {
