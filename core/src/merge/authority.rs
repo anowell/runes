@@ -697,7 +697,7 @@ pub(crate) fn build(
 
 /// Edges deleting every alive vertex range of `lines` (parent edges
 /// already deleted are skipped, as in the field resolver), sorted.
-fn delete_edges(view: &View, lines: &[&Line]) -> Result<Vec<NewEdge<Option<Hash>>>> {
+pub(crate) fn delete_edges(view: &View, lines: &[&Line]) -> Result<Vec<NewEdge<Option<Hash>>>> {
     let mut lines: Vec<&Line> = lines.to_vec();
     lines.sort_by_key(|l| (l.v.change, l.v.start, l.start));
     lines.dedup_by_key(|l| (l.v, l.start));

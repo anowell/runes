@@ -534,3 +534,94 @@ fn known_c3w_case4_still_draws_by_apply_order_through_the_hub() {
         "rn-c3w case 4 no longer shows through the hub: every client draws the hub's bytes"
     );
 }
+
+// --- domain breaks ----------------------------------------------------------
+
+const X: &str = "rn/0bc/x--x.md";
+const Y: &str = "rn/0bc/y--y.md";
+
+fn plain(id: &str, extra: &str) -> String {
+    format!("---\ntask \"{id}\" {{\n  status \"todo\"\n{extra}}}\n---\n\n# {id}\n")
+}
+
+fn authority_on(r: &Replica, paths: &[&str]) -> merge::Report {
+    let lock = r.engine.lock_write().unwrap();
+    let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    merge::resolve_as_authority(&r.engine, &lock, &paths).unwrap()
+}
+
+#[test]
+fn dependency_cycle_drops_the_later_edge() {
+    for (x_at, y_at) in [(T0 + 10, T0 + 20), (T0 + 20, T0 + 10)] {
+        let hub = Replica::new("au-cycle", "hub");
+        hub.write(X, &plain("rn-x", ""), "origin", T0).unwrap();
+        hub.write(Y, &plain("rn-y", ""), "origin", T0).unwrap();
+        let (a, b) = (Replica::new("au-cycle", "a"), Replica::new("au-cycle", "b"));
+        a.pull(&hub, false);
+        b.pull(&hub, false);
+        a.write(X, &plain("rn-x", "  dep \"rn-y\"\n"), "alice", x_at)
+            .unwrap();
+        b.write(Y, &plain("rn-y", "  dep \"rn-x\"\n"), "bob", y_at)
+            .unwrap();
+        let mut reports = Vec::new();
+        for c in [&a, &b] {
+            hub.pull(c, false);
+            reports.push(authority_on(&hub, &[X, Y]));
+        }
+        for c in [&a, &b] {
+            c.pull(&hub, false);
+        }
+        let (x, y) = (hub.read(X), hub.read(Y));
+        // The later edge is dropped, the earlier kept.
+        assert_eq!(x.contains("dep \"rn-y\""), x_at < y_at, "{x}");
+        assert_eq!(y.contains("dep \"rn-x\""), y_at < x_at, "{y}");
+        assert!(reports.iter().any(|r| r
+            .resolutions
+            .iter()
+            .any(|res| res.kind == ResolutionKind::Authority)));
+        for c in [&a, &b] {
+            assert_eq!(c.read(X), x);
+            assert_eq!(c.read(Y), y);
+            assert_eq!(c.state(), hub.state());
+            let mut drops = 0;
+            for h in c.log() {
+                let t = testing::change_text(&c.engine, h).unwrap();
+                if t.contains("runes: resolve dep-cycle v1") {
+                    merge::verify(&c.engine, h).unwrap();
+                    drops += 1;
+                }
+            }
+            assert_eq!(drops, 1);
+        }
+        assert!(authority_on(&hub, &[X, Y]).resolutions.is_empty());
+    }
+}
+
+#[test]
+fn dangling_reference_is_kept_and_reported() {
+    let hub = Replica::new("au-dangle", "hub");
+    hub.write(
+        X,
+        &plain("rn-x", "  dep \"rn-gone\"\n  dep \"rn-y\"\n"),
+        "o",
+        T0,
+    )
+    .unwrap();
+    hub.write(
+        Y,
+        &plain("rn-y", "  archived #true\n  deleted #true\n"),
+        "o",
+        T0,
+    )
+    .unwrap();
+    let rep = authority_on(&hub, &[X]);
+    assert_eq!(
+        rep.dangling,
+        vec![
+            ("rn-x".to_string(), "rn-gone".to_string()),
+            ("rn-x".to_string(), "rn-y".to_string())
+        ]
+    );
+    assert!(hub.read(X).contains("dep \"rn-gone\""));
+    assert!(rep.resolutions.is_empty());
+}

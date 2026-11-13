@@ -522,10 +522,20 @@ fn desired(hist: &History, deltas: &[Delta]) -> Desired {
             values.insert(k.clone(), v);
         }
     }
+    // The authority's drop of a dependency-cycle edge is a dep removal like
+    // a person's (docs/merge-protocol.md, "Authority resolutions"); without
+    // it the next field merge would add the edge back.
+    let elem_sources: Vec<usize> = (0..n)
+        .filter(|&i| {
+            !hist.nodes[i].runes
+                || super::build::parse_message(&hist.nodes[i].message)
+                    .is_some_and(|(k, _)| k == super::domain::KIND)
+        })
+        .collect();
     let mut elems: HashMap<&str, Vec<String>> = HashMap::new();
     for key in ["labels", "dep", "relations"] {
         let mut v: Vec<String> = Vec::new();
-        for &i in &user {
+        for &i in &elem_sources {
             let (add, rm) = deltas[i].elem_delta(key);
             v.retain(|x| !rm.contains(x));
             for x in add {

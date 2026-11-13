@@ -21,6 +21,7 @@
 mod authority;
 mod build;
 mod comments;
+mod domain;
 mod fields;
 mod graph;
 mod history;
@@ -262,6 +263,9 @@ pub struct Report {
     pub duplicate_ids: Vec<(String, Vec<PathBuf>)>,
     /// Text an authority resolution removed: (file, resolution, what).
     pub superseded: Vec<(PathBuf, ChangeHash, Superseded)>,
+    /// (rune id, dep target) where the target is deleted or not in the
+    /// store: kept, reported (authority only).
+    pub dangling: Vec<(String, String)>,
 }
 
 impl Report {
@@ -321,7 +325,34 @@ fn resolve_with(
             }
         }
     }
-    let writes = resolve_vertices(engine, &files, &mut report, authority)?;
+    let mut writes = resolve_vertices(engine, &files, &mut report, authority)?;
+    if authority {
+        // Across runes: dependency cycles (the later edge dropped) and
+        // dangling references (reported).
+        let runes: Vec<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
+        for _ in 0..MAX_PASSES {
+            let before: BTreeMap<PathBuf, Option<String>> = runes
+                .iter()
+                .map(|p| Ok((p.clone(), engine.recorded_text(p)?)))
+                .collect::<Result<_>>()?;
+            let found = domain::settle(engine, &runes)?;
+            report.dangling = found.dangling;
+            if found.drops.is_empty() {
+                break;
+            }
+            for (path, h) in found.drops {
+                if let (Some(Some(b)), Some(a)) = (before.get(&path), engine.recorded_text(&path)?)
+                {
+                    writes.push((path.clone(), b.clone(), a));
+                }
+                report.resolutions.push(Resolution {
+                    path,
+                    kind: ResolutionKind::Authority,
+                    change: raw::change_hash(h),
+                });
+            }
+        }
+    }
     for (path, before, after) in writes {
         let full = engine.root().join(&path);
         match std::fs::read(&full) {
@@ -990,6 +1021,18 @@ fn rebuild_resolution(
     c: &pc::change::Change,
     kind: &str,
 ) -> Result<Hash> {
+    if kind == domain::KIND {
+        let (txn, main): (RawTxn, RawChannel) = engine.raw_txn()?;
+        let order = replay::order(
+            &View::new(changes, &txn, &main),
+            c.dependencies.iter().chain(&c.extra_known).copied(),
+        )?;
+        let scratch = replay::channel(changes, &txn, replay::REBUILD_CHANNEL, &order)?;
+        let view = View::new(changes, &txn, &scratch);
+        // Dropped uncommitted: the scratch channel never existed.
+        return domain::rebuild(&view, &order)?
+            .ok_or_else(|| Error::new("its inputs hold no dependency cycle"));
+    }
     let mut inode = None;
     for hunk in &c.changes {
         for a in hunk.iter() {

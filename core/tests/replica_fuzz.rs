@@ -714,6 +714,15 @@ impl Trial {
                 merge::ResolutionKind::Authority => "authority_resolutions",
             });
         }
+        for res in &rep.resolutions {
+            if res.kind == merge::ResolutionKind::Authority
+                && testing::change_text(self.engine(r), res.change)
+                    .map_err(err("change text"))?
+                    .contains("resolve dep-cycle")
+            {
+                self.stat("dep_cycles_dropped");
+            }
+        }
         let superseded = rep.superseded.len() as u64;
         *self.stats.entry("superseded_texts").or_default() += superseded;
         for res in &rep.resolutions {
@@ -997,7 +1006,13 @@ impl Trial {
                 set_labels(&text, &refs)
             }
             46..=52 => {
-                let v = self.rng.pick(&["rn-d1", "rn-d2", "rn-d3"]);
+                // With an authority, deps between the store's runes too, so
+                // cycles form (the hub drops the later edge).
+                let v = if self.hub.is_some() {
+                    self.rng.pick(&["rn-d1", "rn-d2", "rn-b0", "rn-b1"])
+                } else {
+                    self.rng.pick(&["rn-d1", "rn-d2", "rn-d3"])
+                };
                 if text.contains(&format!("  dep \"{v}\"\n")) {
                     rm_dep(&text, v)
                 } else {
@@ -1400,6 +1415,13 @@ impl Trial {
             .then(|| self.failure(FailureKind::Divergence, differ.clone(), detail));
         let out = checkout(&self.rs[0])?;
         if self.hub.is_some() && diverged.is_none() {
+            if let Some(cycle) = dep_cycle(&out) {
+                return Ok(Some(self.failure(
+                    FailureKind::NotSettled,
+                    BTreeSet::new(),
+                    format!("a dependency cycle remains: {cycle:?}"),
+                )));
+            }
             // No conflict remains anywhere.
             for r in &self.rs {
                 let marked: BTreeMap<String, String> = checkout(r)?
@@ -1635,6 +1657,54 @@ impl Trial {
         }
         Ok(None)
     }
+}
+
+/// A dependency cycle among the live runes of a checkout, if any.
+fn dep_cycle(files: &BTreeMap<String, String>) -> Option<Vec<String>> {
+    let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (path, text) in files {
+        let Some(id) = layout::path_id(Path::new(path)) else {
+            continue;
+        };
+        if text.contains("\n  deleted #true\n") {
+            continue;
+        }
+        let deps = text
+            .lines()
+            .take_while(|l| *l != "}")
+            .filter_map(|l| l.strip_prefix("  dep \""))
+            .map(|d| d.trim_end_matches('"').to_string())
+            .collect();
+        graph.insert(id, deps);
+    }
+    fn visit(
+        g: &BTreeMap<String, Vec<String>>,
+        v: &str,
+        path: &mut Vec<String>,
+        done: &mut BTreeSet<String>,
+    ) -> Option<Vec<String>> {
+        if let Some(i) = path.iter().position(|p| p == v) {
+            return Some(path[i..].to_vec());
+        }
+        if !done.insert(v.to_string()) {
+            return None;
+        }
+        path.push(v.to_string());
+        for d in g.get(v).into_iter().flatten() {
+            if let Some(c) = visit(g, d, path, done) {
+                return Some(c);
+            }
+        }
+        path.pop();
+        None
+    }
+    let mut done = BTreeSet::new();
+    for v in graph.keys() {
+        if let Some(c) = visit(&graph, v, &mut Vec::new(), &mut done) {
+            return Some(c);
+        }
+    }
+    None
 }
 
 /// A report's conflicts by rune id (paths differ under concurrent renames),
