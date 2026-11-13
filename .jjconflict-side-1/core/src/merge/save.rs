@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 
 /// Scratch channels, only ever inside transactions that are not committed.
 const BASE_CHANNEL: &str = "runes-save-base";
+const REPLAY_CHANNEL: &str = "runes-save-replay";
 const PREVIEW_CHANNEL: &str = "runes-save-preview";
 
 /// The recorded state of a rune file an edit was made from.
@@ -125,14 +126,14 @@ pub fn save(engine: &Engine, lock: &WriteLock, edit: &Edit) -> Result<Saved> {
         )));
     }
     let ours = match edit.result {
-        Some((text, base, meta)) => record_from(engine, base, &name, text, meta)?,
+        Some((text, base, meta)) => record_from(engine, base, edit.path, &name, text, meta)?,
         None => None,
     };
     let merged = edit
         .result
         .is_some_and(|(_, base, _)| base.changes != history);
     let draft = match edit.draft {
-        Some((text, base)) => record_from(engine, base, &name, text, &draft_meta())?,
+        Some((text, base)) => record_from(engine, base, edit.path, &name, text, &draft_meta())?,
         None => None,
     };
     raw::raw_crash_point("save-after-changes");
@@ -188,33 +189,80 @@ fn draft_meta() -> ChangeMeta {
     ChangeMeta::new("runes: draft (temporary)", Author::new(raw::AUTHOR, ""))
 }
 
-/// Record `text` as the file `name` made from `base`: on a channel holding
-/// only the base's changes, in a transaction that is never committed. The
-/// change file is saved; nothing is applied.
+/// Record `text` as the file `name` (now at `path`) made from `base`, on a
+/// channel holding the base's state, in a transaction that is never
+/// committed. The change file is saved; nothing is applied. The channel is
+/// a fork of the store's with the changes recorded since the base undone,
+/// so the cost grows with what changed meanwhile; if one cannot be undone
+/// on the fork, the base's changes are replayed instead (cost: the file's
+/// history).
 fn record_from(
     engine: &Engine,
     base: &Base,
+    path: &Path,
     name: &str,
     text: &str,
     meta: &ChangeMeta,
 ) -> Result<Option<Hash>> {
-    let (txn, _main) = engine.raw_txn()?;
-    let scratch = scratch_channel(&txn, BASE_CHANNEL)?;
-    for h in &base.changes {
+    let now = engine.raw_history(path)?;
+    let known: std::collections::HashSet<&Hash> = base.changes.iter().collect();
+    let newer: Vec<Hash> = now
+        .iter()
+        .rev()
+        .filter(|h| !known.contains(h))
+        .copied()
+        .collect();
+    let complete = base.changes.iter().all(|h| now.contains(h));
+    let (txn, main) = engine.raw_txn()?;
+    let scratch = match complete
+        .then(|| fork_back(engine, &txn, &main, &newer))
+        .transpose()
+    {
+        Ok(Some(channel)) => channel,
+        _ => replay(engine, &txn, &base.changes)?,
+    };
+    // Moved since the base: record under the base's name, so the change is
+    // an edit, not a second move.
+    let base_name = raw::raw_internal(&base.path)?;
+    if base_name != name && !e!("tracked", txn.read().is_tracked(&base_name))? {
+        e!("rename", txn.write().move_file(name, &base_name, 0))?;
+    }
+    // Dropped uncommitted: the scratch channel and the rename never existed.
+    engine.raw_record_text(&txn, &scratch, &base_name, text.as_bytes(), meta)
+}
+
+/// A fork of `main` with `newer` (newest first) unrecorded.
+fn fork_back(
+    engine: &Engine,
+    txn: &RawTxn,
+    main: &RawChannel,
+    newer: &[Hash],
+) -> Result<RawChannel> {
+    let name = pc::small_string::SmallString::from_str(BASE_CHANNEL);
+    e!("drop scratch", txn.write().drop_channel(&name))?;
+    let fork = e!("fork", txn.write().fork(main, &name))?;
+    for h in newer {
+        let mut touched = Default::default();
+        e!(
+            "undo on fork",
+            txn.write()
+                .unrecord(engine.raw_changes(), &fork, h, 0, &mut touched)
+        )?;
+    }
+    Ok(fork)
+}
+
+/// A fresh channel holding `changes` (and what they depend on).
+fn replay(engine: &Engine, txn: &RawTxn, changes: &[Hash]) -> Result<RawChannel> {
+    let scratch = scratch_channel(txn, REPLAY_CHANNEL)?;
+    for h in changes {
         e!(
             "replay base",
             txn.write()
                 .apply_change_rec(engine.raw_changes(), &mut *scratch.write(), h)
         )?;
     }
-    // Moved since the base: record under the base's name, so the change is
-    // an edit, not a second move.
-    let base_name = raw::raw_internal(&base.path)?;
-    if base_name != name {
-        e!("rename", txn.write().move_file(name, &base_name, 0))?;
-    }
-    // Dropped uncommitted: the scratch channel and the rename never existed.
-    engine.raw_record_text(&txn, &scratch, &base_name, text.as_bytes(), meta)
+    Ok(scratch)
 }
 
 fn scratch_channel(txn: &RawTxn, name: &str) -> Result<RawChannel> {

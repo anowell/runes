@@ -6,12 +6,21 @@
 //! - `merge.comment-resolve`: two concurrent comments.
 //! - `merge.field-resolve`: concurrent status and assignee edits (the pair
 //!   rule) and a label each.
+//!
+//! Merge on save (rn-ghj), `merge::save` of an edit made before one change
+//! that another writer recorded meanwhile:
+//!
+//! - `commit.merge-clean`: both add a comment (one comment resolution).
+//! - `commit.merge-conflict`: both rewrite one paragraph (escalated; the
+//!   conflict is resolved untimed before the next run).
+//! - `fold.one`: the fold alone: a draft comment kept on top of one
+//!   incoming comment (nothing recorded).
 
 use crate::scenarios::{percentile, MEASURED_RUNS, WARMUP_RUNS};
 use crate::targets::Outcome;
 use runes_core::engine::{Author, ChangeMeta, Engine, WriteLock};
 use runes_core::layout;
-use runes_core::merge::{self, testing};
+use runes_core::merge::{self, testing, Base, Edit};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -26,6 +35,9 @@ const BASE: &str = "---\ntask \"rn-m\" {\n  status \"todo\"\n  assignee \"a\"\n 
 pub enum Kind {
     Comments,
     Fields,
+    SaveClean,
+    SaveConflict,
+    Fold,
 }
 
 fn meta(who: &str) -> ChangeMeta {
@@ -108,6 +120,7 @@ fn edits(engine: &Engine, kind: Kind, n: usize) -> Result<Vec<(String, ChangeMet
                 meta("b"),
             ),
         ],
+        _ => return Err("not a resolve scenario".into()),
     })
 }
 
@@ -116,8 +129,15 @@ pub fn run(work: &Path, kind: Kind) -> Outcome {
     let root = work.join(match kind {
         Kind::Comments => "merge-comments",
         Kind::Fields => "merge-fields",
+        Kind::SaveClean => "merge-save-clean",
+        Kind::SaveConflict => "merge-save-conflict",
+        Kind::Fold => "merge-fold",
     });
-    let outcome = measure(&root, kind).unwrap_or_else(Outcome::Errored);
+    let outcome = match kind {
+        Kind::Comments | Kind::Fields => measure(&root, kind),
+        _ => measure_save(&root, kind),
+    }
+    .unwrap_or_else(Outcome::Errored);
     let _ = std::fs::remove_dir_all(&root);
     outcome
 }
@@ -136,6 +156,69 @@ fn measure(root: &Path, kind: Kind) -> Result<Outcome, String> {
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         if report.resolutions.len() != 1 || !report.conflicts.is_empty() {
             return Err(format!("run {n}: expected one resolution: {report:?}"));
+        }
+        if n >= WARMUP_RUNS {
+            samples.push(ms);
+        }
+    }
+    Ok(Outcome::Measured {
+        p50_ms: percentile(&samples, 50.0),
+        p95_ms: percentile(&samples, 95.0),
+        runs: samples.len(),
+    })
+}
+
+/// Time `merge::save` of an edit made before another writer's change.
+fn measure_save(root: &Path, kind: Kind) -> Result<Outcome, String> {
+    let engine = setup(root)?;
+    let path = Path::new(PATH);
+    let mut samples = Vec::with_capacity(MEASURED_RUNS);
+    for n in 0..WARMUP_RUNS + MEASURED_RUNS {
+        let lock = engine.lock_write().map_err(|e| e.to_string())?;
+        let base = Base::of(&engine, path)
+            .map_err(|e| e.to_string())?
+            .ok_or("the bench rune is not recorded")?;
+        let two = |who: &str| format!("Paragraph two by {who} {n}.");
+        let (theirs, ours) = match kind {
+            Kind::SaveConflict => (
+                base.text.replace("Paragraph two.", &two("them")),
+                base.text.replace("Paragraph two.", &two("us")),
+            ),
+            _ => (
+                comment(&base.text, &format!("run {n} theirs")),
+                comment(&base.text, &format!("run {n} ours")),
+            ),
+        };
+        record(&engine, &lock, &theirs, "other")?;
+        let m = meta("saver");
+        let edit = match kind {
+            Kind::Fold => Edit {
+                path,
+                result: None,
+                draft: Some((&ours, &base)),
+            },
+            _ => Edit {
+                path,
+                result: Some((&ours, &base, &m)),
+                draft: None,
+            },
+        };
+        let started = Instant::now();
+        let saved = merge::save(&engine, &lock, &edit).map_err(|e| e.to_string())?;
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let ok = match kind {
+            Kind::SaveClean => saved.merged && saved.conflicts.is_empty(),
+            Kind::SaveConflict => saved.conflicts.len() == 1,
+            _ => saved.draft_kept && saved.conflicts.is_empty(),
+        };
+        if !ok {
+            return Err(format!("run {n}: unexpected save: {saved:?}"));
+        }
+        // Untimed: leave the rune clean and recorded for the next run.
+        if matches!(kind, Kind::SaveConflict) {
+            record(&engine, &lock, &base.text, "resolver")?;
+        } else if matches!(kind, Kind::Fold) {
+            record(&engine, &lock, &saved.file, "drafter")?;
         }
         if n >= WARMUP_RUNS {
             samples.push(ms);

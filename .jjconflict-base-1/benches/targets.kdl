@@ -106,6 +106,16 @@ target "merge.comment-resolve" tier="standard" p95-ms=20 gate=#false owner="rn-z
 // at the worse + 50%.
 target "merge.comment-resolve" tier="small" p95-ms=20 gate=#true owner="rn-zzo"
 target "merge.field-resolve" tier="small" p95-ms=31 gate=#true owner="rn-zzo"
+// rn-ghj: merge on save, `merge::save` in process on the same 300-change
+// rune, after one change another writer recorded meanwhile
+// (benches/src/merge.rs). The plan names no target for these, so they are
+// PROPOSED, SET AFTER MEASURING: one small-tier run at load ~12 measured
+// p50/p95 clean 32.7/155.4ms, conflict 186.1/332.7ms (the escalation report
+// replays the file's history), fold.one 34.3/36.0ms; gated at p95 + 50%.
+// fold.one misses the plan's 20ms (standard, ungated above); see rn-ghj.
+target "commit.merge-clean" tier="small" p95-ms=235 gate=#true owner="rn-ghj"
+target "commit.merge-conflict" tier="small" p95-ms=500 gate=#true owner="rn-ghj"
+target "fold.one" tier="small" p95-ms=55 gate=#true owner="rn-ghj"
 target "sync.noop" tier="standard" p95-ms=50 gate=#false owner="rn-esd"
 target "pull.100" tier="standard" gate=#false owner="rn-esd"
 target "push.100" tier="standard" gate=#false owner="rn-esd"

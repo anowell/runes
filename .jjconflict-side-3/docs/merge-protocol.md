@@ -36,6 +36,74 @@ kept and listed in `Report::drafts_kept`.
 Resolving is eager or lazy: running it later, after more changes arrived,
 gives the same result as running it at every step (`eager_resolution_converges`).
 
+### On save (rn-ghj)
+
+The same merge runs when a command saves a rune that was recorded by
+someone else after the command read it. `merge::save` takes the command's
+result and its **base** (the file's recorded state when the command read
+it: its path, text and the changes touching it). When the base is still
+current, the result is recorded as usual. When it is not, the result is
+recorded as a change made *from the base*, on a scratch channel holding
+only the base's changes (under the base's name if the rune moved since), so
+on the store it is concurrent with what was recorded since, as if it came
+from another replica. It is applied, and `merge::resolve` runs on the file.
+No rule differs from a pull: the outcome is the one two replicas would
+reach.
+
+Who has a base:
+
+- `runes edit -e`: the recorded state when the editor opened. A session
+  started on a draft is merged only if the file still holds that draft at
+  save; otherwise it is refused and kept in its draft file, as before.
+- `runes comment` and `runes edit` with flags or `-f`: they read and record
+  under the write lock, so their base is always current. What changes is
+  the draft rule below.
+- `runes commit <id>` records the file as it is: a draft is always made
+  from the current recorded state (the fold keeps it so), so it has no
+  older base. A draft written from a stale buffer (an editor outside Runes)
+  still reverts what it does not contain; Runes cannot see that.
+
+**Drafts that are not the command's own.** When the file on disk holds
+unrecorded edits that are not the command's (a direct edit by a person or
+agent), the command makes its edit on the *recorded* text and records only
+that. The draft is then folded: recorded as a temporary change made from
+its own base, applied with the resolvers on a fork of the channel inside a
+transaction that is never committed, and the result written to the file.
+The temporary change's timestamp is the newest, so a draft comment orders
+last. The draft stays an unrecorded edit, now made from the new recorded
+state; `runes commit <id>` records it. A prose overlap between the draft
+and the command's edit leaves conflict markers in the draft only; the
+recorded text is the command's.
+
+**Order and crashes.** Every change and text is computed before anything
+is written; the file is written next; the command's change is applied to
+the channel last (crash points `save-after-changes`, `save-after-write`,
+`save-after-apply`). A crash before the write changes nothing visible (an
+orphan change file at most); a crash after it leaves the merged text as an
+unrecorded edit, which the next commit records. Nothing is reverted
+(`crash_between_write_and_record_loses_nothing`).
+
+**What the command reports.** A plain save reports nothing new. Otherwise
+the person sees `note:` lines on stderr (merged; draft kept, with the
+command to record it) and, for each conflict left, `conflict:` followed by
+the prompt of [Prose and other escalations](#prose-and-other-escalations).
+The command exits 0: its edit was saved and nothing is lost. With `--json`,
+the write result carries `merge`: `null` for a plain save, else
+`{merged, draftKept, resolutions, conflicts: [{area, reason, prompt}]}`
+(`area`: `frontmatter`, `comments`, `prose`, `newer-protocol`). The file
+is listed with `conflict: "markers"` until it is resolved and committed.
+
+Tests: `core/tests/save.rs`; `cli/tests/merge_on_save.rs`
+(`edit_e_and_field_edits_merge`, `status_assignee_pair_has_one_winner`,
+`both_comments_kept_in_ladder_order`,
+`edit_e_conflicting_prose_keeps_both_sides`,
+`json_reports_a_folded_draft_conflict`,
+`agent_commit_never_takes_human_draft`, `comment_keeps_unrecorded_draft`,
+`edit_against_a_rune_deleted_meanwhile`,
+`edit_against_a_rune_moved_meanwhile`,
+`draft_id_taken_meanwhile_is_reassigned`,
+`concurrent_mixed_writers_lose_nothing`).
+
 ## The ladder
 
 Where the rules pick a winner among concurrent changes:

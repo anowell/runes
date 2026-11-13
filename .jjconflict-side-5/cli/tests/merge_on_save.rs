@@ -1,0 +1,652 @@
+//! Merge on save (rn-ghj): a command whose rune was recorded by someone
+//! else meanwhile merges through merge protocol v1 instead of overwriting or
+//! failing, and a draft in the working copy that is not the command's own
+//! stays a draft. Each test runs the CLI under an isolated home.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+mod support;
+use runes_core::engine::{Author, ChangeMeta, Engine};
+use serde_json::Value;
+use support::TestEnv;
+
+struct S {
+    env: TestEnv,
+    path: PathBuf,
+}
+
+fn setup(name: &str) -> S {
+    let env = TestEnv::new(name);
+    let path = env.home().join(".runes").join("stores").join("test");
+    let out = env
+        .runes()
+        .args(["store", "init", "test", "--default", "--path"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    S { env, path }
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+fn has_markers(text: &str) -> bool {
+    runes_core::cache::has_conflict_markers(text)
+}
+
+impl S {
+    fn cmd(&self) -> Command {
+        self.env.runes()
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.cmd().args(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "runes {} failed:\n{}",
+            args.join(" "),
+            stderr(&out)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let mut all = vec!["--json"];
+        all.extend_from_slice(args);
+        serde_json::from_str(&self.ok(&all)).unwrap()
+    }
+
+    /// A committed rune; returns its full id.
+    fn new_rune(&self, title: &str) -> String {
+        self.json(&["new", "--project", "test:proj", title, "--commit"])["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn file(&self, id: &str) -> PathBuf {
+        PathBuf::from(self.json(&["show", id])["path"].as_str().unwrap())
+    }
+
+    fn rel(&self, id: &str) -> PathBuf {
+        self.file(id)
+            .strip_prefix(&self.path)
+            .unwrap()
+            .to_path_buf()
+    }
+
+    fn text(&self, id: &str) -> String {
+        fs::read_to_string(self.file(id)).unwrap()
+    }
+
+    fn engine(&self) -> Engine {
+        Engine::open(&self.path).unwrap()
+    }
+
+    fn recorded(&self, id: &str) -> String {
+        self.engine().recorded_text(&self.rel(id)).unwrap().unwrap()
+    }
+
+    fn assert_clean(&self) {
+        let pending = self.engine().changed_paths().unwrap();
+        assert!(pending.is_empty(), "unrecorded: {pending:?}");
+    }
+
+    /// An `edit -e` whose editor reads its buffer, waits for [`Session::go`],
+    /// then writes `transform(buffer)` (a shell pipeline reading stdin).
+    fn session(&self, id: &str, transform: &str) -> Session {
+        let dir = self.env.home().join(format!("session-{}", unique()));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("editor.sh");
+        let (started, go) = (dir.join("started"), dir.join("go"));
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nbuf=$(cat \"$1\")\ntouch '{}'\nn=0\nwhile [ ! -e '{}' ] && [ $n -lt 1500 ]; do sleep 0.02; n=$((n+1)); done\nprintf '%s\\n' \"$buf\" | {transform} > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
+                started.display(),
+                go.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let child = self
+            .cmd()
+            .env("EDITOR", &script)
+            .args(["edit", id, "-e"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(wait_for(&started, 20), "editor never ran");
+        Session { child, go }
+    }
+}
+
+struct Session {
+    child: Child,
+    go: PathBuf,
+}
+
+impl Session {
+    /// Let the editor save; the command's output.
+    fn save(self) -> Output {
+        fs::write(&self.go, "").unwrap();
+        self.child.wait_with_output().unwrap()
+    }
+}
+
+fn unique() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+fn wait_for(path: &Path, secs: u64) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(secs) {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+/// awk: print every line; after the line equal to `after`, print `add`.
+fn insert_after(after: &str, add: &str) -> String {
+    format!("awk '{{print}} $0 == \"{after}\" {{print \"\"; print \"{add}\"}}'")
+}
+
+/// awk: replace the line starting with `prefix` by `line`.
+fn replace_line(prefix: &str, line: &str) -> String {
+    format!(
+        "awk 'index($0, \"{}\") == 1 {{print \"{}\"; next}} {{print}}'",
+        prefix.replace('"', "\\\""),
+        line.replace('"', "\\\"")
+    )
+}
+
+fn comments_in_order(text: &str, comments: &[&str]) -> bool {
+    let at: Vec<Option<usize>> = comments.iter().map(|c| text.find(c)).collect();
+    at.iter().all(Option::is_some) && at.windows(2).all(|w| w[0] < w[1])
+}
+
+/// Two processes edit different fields: an editor session retitles the
+/// rune while another process sets its status and a label. Both land.
+#[test]
+fn edit_e_and_field_edits_merge() {
+    let s = setup("mos-fields");
+    let id = s.new_rune("Fields");
+    let session = s.session(&id, &replace_line("# Fields", "# Fields renamed"));
+    s.ok(&["edit", &id, "--status", "wip", "--label", "from-flags"]);
+    let out = session.save();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("merged"), "{}", stderr(&out));
+    let text = s.text(&id);
+    assert!(text.contains("# Fields renamed"), "{text}");
+    assert!(text.contains("  status \"wip\"\n"), "{text}");
+    assert!(text.contains("from-flags"), "{text}");
+    assert!(!has_markers(&text), "{text}");
+    // The settled title renamed the file.
+    assert!(s
+        .file(&id)
+        .ends_with(format!("{}--fields-renamed.md", id.trim_start_matches("proj-")).as_str()));
+    s.assert_clean();
+}
+
+/// Both change the status/assignee pair: the later writer wins the whole
+/// pair; the pair never splits.
+#[test]
+fn status_assignee_pair_has_one_winner() {
+    let s = setup("mos-pair");
+    let id = s.new_rune("Pair");
+    s.ok(&["edit", &id, "--assignee", "ana@example.com"]);
+    // The editor closes it (keeping ana); meanwhile another process
+    // reassigns it to bob. The editor saves last, so its pair wins.
+    let session = s.session(&id, &replace_line("  status ", "  status \"closed\""));
+    s.ok(&["edit", &id, "--assignee", "bob@example.com"]);
+    let out = session.save();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = s.text(&id);
+    assert!(
+        text.contains("  status \"closed\"\n  assignee \"ana@example.com\"\n"),
+        "{text}"
+    );
+    assert!(!text.contains("bob@example.com"), "{text}");
+    s.assert_clean();
+}
+
+/// Both add a comment: both are kept, ordered by the ladder (the editor
+/// saves later, so its comment is last), with no markers.
+#[test]
+fn both_comments_kept_in_ladder_order() {
+    let s = setup("mos-comments");
+    let id = s.new_rune("Talk");
+    s.ok(&["comment", &id, "-m", "first"]);
+    let session = s.session(&id, &insert_after("first", "editor comment"));
+    s.ok(&["comment", &id, "-m", "other comment"]);
+    let out = session.save();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = s.text(&id);
+    assert!(!has_markers(&text), "{text}");
+    assert!(
+        comments_in_order(&text, &["first", "other comment", "editor comment"]),
+        "{text}"
+    );
+    assert_eq!(text, s.recorded(&id));
+}
+
+/// Both edit the same prose: the save records the conflict (nothing lost),
+/// says what to do, and lists the rune as conflicted; resolving the file
+/// and committing clears it.
+#[test]
+fn edit_e_conflicting_prose_keeps_both_sides() {
+    let s = setup("mos-prose");
+    let id = s.new_rune("Prose");
+    let session = s.session(&id, &insert_after("## Description", "EDITOR PROSE"));
+    // An agent edits the same spot in the file and records it.
+    let path = s.file(&id);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        text.replacen("## Description\n", "## Description\n\nAGENT PROSE\n", 1),
+    )
+    .unwrap();
+    s.ok(&["commit", &id]);
+    let out = session.save();
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("conflict:"), "{err}");
+    assert!(err.contains(&format!("runes commit {id}")), "{err}");
+    assert!(err.contains("do not guess"), "{err}");
+    let text = s.text(&id);
+    assert!(has_markers(&text), "{text}");
+    assert!(
+        text.contains("EDITOR PROSE") && text.contains("AGENT PROSE"),
+        "{text}"
+    );
+    s.assert_clean();
+    let row = &s.json(&["list", "--project", "test:proj"])["items"][0];
+    assert_eq!(row["conflict"], "markers", "{row}");
+
+    // Resolve: keep both, drop the markers, commit.
+    let resolved: String = text
+        .lines()
+        .filter(|l| {
+            !l.starts_with(">>>>>>>") && !l.starts_with("=======") && !l.starts_with("<<<<<<<")
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(s.file(&id), &resolved).unwrap();
+    s.ok(&["commit", &id]);
+    let text = s.text(&id);
+    assert!(!has_markers(&text), "{text}");
+    assert!(!has_markers(&s.recorded(&id)));
+    let row = &s.json(&["list", "--project", "test:proj"])["items"][0];
+    assert!(row["conflict"].is_null(), "{row}");
+}
+
+/// A draft fold that cannot settle prose reports it in JSON: the command's
+/// edit is recorded, the file keeps the draft with markers, and the merge
+/// object tells an agent what to do.
+#[test]
+fn json_reports_a_folded_draft_conflict() {
+    let s = setup("mos-json");
+    let id = s.new_rune("Json");
+    let path = s.file(&id);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace("# Json\n", "# Json by hand\n")).unwrap();
+    let v = s.json(&["edit", &id, "--title", "Json by flag"]);
+    assert_eq!(v["committed"], true, "{v}");
+    let merge = &v["merge"];
+    assert_eq!(merge["merged"], false, "{v}");
+    assert_eq!(merge["draftKept"], true, "{v}");
+    let conflicts = merge["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{v}");
+    assert_eq!(conflicts[0]["area"], "prose");
+    let prompt = conflicts[0]["prompt"].as_str().unwrap();
+    assert!(prompt.contains(&format!("runes commit {id}")), "{prompt}");
+    assert!(s.recorded(&id).contains("# Json by flag\n"));
+    let text = s.text(&id);
+    assert!(
+        text.contains("# Json by hand") && has_markers(&text),
+        "{text}"
+    );
+}
+
+/// A person's editor session is a draft of theirs; an agent that edits the
+/// file and commits records only its own edit, and the person's save then
+/// merges.
+#[test]
+fn agent_commit_never_takes_human_draft() {
+    let s = setup("mos-agent");
+    let id = s.new_rune("Shared");
+    let session = s.session(&id, &insert_after("## Acceptance", "HUMAN LINE"));
+    let path = s.file(&id);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        text.replacen("## Description\n", "## Description\n\nAGENT LINE\n", 1),
+    )
+    .unwrap();
+    s.ok(&["commit", &id]);
+    let recorded = s.recorded(&id);
+    assert!(recorded.contains("AGENT LINE") && !recorded.contains("HUMAN LINE"));
+    let out = session.save();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let recorded = s.recorded(&id);
+    assert!(recorded.contains("AGENT LINE") && recorded.contains("HUMAN LINE"));
+    assert!(!has_markers(&recorded), "{recorded}");
+    s.assert_clean();
+}
+
+/// A command never records someone else's unrecorded draft: the comment is
+/// recorded alone, the draft stays a draft on top, and committing it later
+/// records it.
+#[test]
+fn comment_keeps_unrecorded_draft() {
+    let s = setup("mos-draft");
+    let id = s.new_rune("Drafted");
+    let path = s.file(&id);
+    let text = fs::read_to_string(&path).unwrap();
+    let draft = text
+        .replace("  status \"todo\"", "  status \"wip\"")
+        .replacen("## Description\n", "## Description\n\nDRAFT LINE\n", 1);
+    fs::write(&path, &draft).unwrap();
+    let v = s.json(&["comment", &id, "-m", "recorded comment"]);
+    assert_eq!(v["merge"]["draftKept"], true, "{v}");
+    assert_eq!(v["modified"], true, "{v}");
+    let recorded = s.recorded(&id);
+    assert!(recorded.contains("recorded comment"), "{recorded}");
+    assert!(!recorded.contains("DRAFT LINE") && recorded.contains("status \"todo\""));
+    let text = s.text(&id);
+    assert!(
+        text.contains("DRAFT LINE") && text.contains("status \"wip\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("recorded comment") && !has_markers(&text),
+        "{text}"
+    );
+    s.ok(&["commit", &id]);
+    assert_eq!(s.recorded(&id), text);
+    s.assert_clean();
+}
+
+/// An edit against a rune deleted (tombstoned) meanwhile is merged into the
+/// tombstone: nothing is lost and the rune stays deleted.
+#[test]
+fn edit_against_a_rune_deleted_meanwhile() {
+    let s = setup("mos-deleted");
+    let id = s.new_rune("Doomed");
+    let session = s.session(&id, &insert_after("## Description", "LATE EDIT"));
+    s.ok(&["delete", &id, "--force"]);
+    let out = session.save();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = s.text(&id);
+    assert!(text.contains("LATE EDIT"), "{text}");
+    assert!(text.contains("  deleted #true\n"), "{text}");
+    assert!(!has_markers(&text), "{text}");
+    let listed = s.ok(&["list", "--project", "test:proj"]);
+    assert!(!listed.contains(&id), "{listed}");
+    s.assert_clean();
+}
+
+/// An edit against a rune moved to another project meanwhile follows it:
+/// the edit lands at the new path and id, as an edit (no second move).
+#[test]
+fn edit_against_a_rune_moved_meanwhile() {
+    let s = setup("mos-moved");
+    let id = s.new_rune("Mover");
+    let session = s.session(&id, &insert_after("## Description", "EDIT AFTER MOVE"));
+    let moved = s.json(&["move", &id, "--project", "other"]);
+    let new_id = moved["id"].as_str().unwrap().to_string();
+    assert_ne!(new_id, id);
+    let out = session.save();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = s.text(&new_id);
+    assert!(text.contains("EDIT AFTER MOVE"), "{text}");
+    assert!(text.contains(&format!("task \"{new_id}\"")), "{text}");
+    assert!(!has_markers(&text), "{text}");
+    let tracked = s.engine().tracked_files().unwrap();
+    let old_short = id.trim_start_matches("proj-");
+    let holders: Vec<_> = tracked
+        .iter()
+        .filter(|p| p.to_string_lossy().contains(&format!("/{old_short}--")))
+        .collect();
+    assert_eq!(holders.len(), 1, "{holders:?}");
+    s.assert_clean();
+}
+
+/// A draft (never recorded) whose id another rune took meanwhile, here one
+/// pulled from another replica, gets a fresh id when it is committed.
+#[test]
+fn draft_id_taken_meanwhile_is_reassigned() {
+    let s = setup("mos-taken");
+    s.new_rune("Seed");
+    let draft = s.json(&["new", "--project", "test:proj", "My draft", "--no-commit"]);
+    let draft_id = draft["id"].as_str().unwrap().to_string();
+    let draft_path = PathBuf::from(draft["path"].as_str().unwrap());
+    let rel = draft_path.strip_prefix(&s.path).unwrap().to_path_buf();
+    // Another replica (a copy of the store) records a rune with that id.
+    let other = s.env.home().join("replica");
+    copy_dir(&s.path, &other);
+    let theirs_rel = rel.with_file_name(format!(
+        "{}--theirs.md",
+        draft_id.trim_start_matches("proj-")
+    ));
+    fs::remove_file(other.join(&rel)).unwrap();
+    fs::write(
+        other.join(&theirs_rel),
+        format!("---\ntask \"{draft_id}\" {{\n  status \"todo\"\n}}\n---\n\n# Theirs\n"),
+    )
+    .unwrap();
+    let them = Engine::open(&other).unwrap();
+    {
+        let lock = them.lock_write().unwrap();
+        them.record(
+            &lock,
+            std::slice::from_ref(&theirs_rel),
+            &ChangeMeta::new("theirs", Author::new("them", "them@x")),
+        )
+        .unwrap()
+        .unwrap();
+    }
+    {
+        let ours = s.engine();
+        let lock = ours.lock_write().unwrap();
+        runes_core::merge::testing::pull(&ours, &lock, &them, &mut |_| {}).unwrap();
+    }
+    assert!(draft_path.exists(), "the pull removed the draft");
+    let out = s.run(&["--json", "commit", &draft_id]);
+    // The id resolves to two files: commit by path is the way in.
+    let committed = if out.status.success() {
+        serde_json::from_str::<Value>(&String::from_utf8_lossy(&out.stdout)).unwrap()
+    } else {
+        s.json(&["commit", "--store", "test"])
+    };
+    let reassigned = committed["reassigned"].as_array().unwrap();
+    assert_eq!(reassigned.len(), 1, "{committed}");
+    assert_eq!(reassigned[0]["from"], draft_id.as_str());
+    let new_id = reassigned[0]["to"].as_str().unwrap();
+    assert_ne!(new_id, draft_id);
+    assert!(s.text(new_id).contains("# My draft"));
+    assert!(s.text(new_id).contains(&format!("task \"{new_id}\"")));
+    assert!(!draft_path.exists());
+    s.assert_clean();
+    let _ = fs::remove_dir_all(&other);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap().flatten() {
+        let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        if src.is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+/// A crash between writing the file and recording loses nothing: the
+/// command's edit is left as an unrecorded edit next to the draft, and a
+/// later commit records both. A crash before the write changes nothing.
+#[test]
+fn crash_between_write_and_record_loses_nothing() {
+    for (step, written) in [("save-after-changes", false), ("save-after-write", true)] {
+        let s = setup(&format!("mos-crash-{step}"));
+        let id = s.new_rune("Crashy");
+        let path = s.file(&id);
+        let text = fs::read_to_string(&path).unwrap();
+        let draft = text.replacen("## Description\n", "## Description\n\nDRAFT\n", 1);
+        fs::write(&path, &draft).unwrap();
+        let before = s.recorded(&id);
+        let out = s
+            .cmd()
+            .env("RUNES_TEST_CRASH_AT", step)
+            .args(["comment", &id, "-m", "CRASHED COMMENT"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{step}: did not crash");
+        assert_eq!(s.recorded(&id), before, "{step}: recorded before the crash");
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("DRAFT"), "{step}: {disk}");
+        assert_eq!(disk.contains("CRASHED COMMENT"), written, "{step}: {disk}");
+        // The store opens and the next commit records what is on disk.
+        s.ok(&["commit", &id]);
+        assert_eq!(s.recorded(&id), disk, "{step}");
+        s.assert_clean();
+    }
+}
+
+/// N processes on one rune at once: comments, label and dep additions,
+/// status/assignee edits, and editor sessions that add a label and a
+/// comment. No comment, label or dep is lost, none is duplicated, the pair
+/// is one writer's whole pair, and the rune ends clean.
+#[test]
+fn concurrent_mixed_writers_lose_nothing() {
+    let s = setup("mos-stress");
+    let id = s.new_rune("Stress");
+    s.ok(&["comment", &id, "-m", "c-base"]);
+    let deps: Vec<String> = (0..3).map(|i| s.new_rune(&format!("Dep {i}"))).collect();
+    let pairs = [
+        ("wip", "p0@x.org"),
+        ("closed", "p1@x.org"),
+        ("todo", "p2@x.org"),
+    ];
+    let mut sessions = Vec::new();
+    for e in 0..3 {
+        let add = format!("e-comment-{e}");
+        let label = format!(
+            "awk '$0 == \"}}\" && !done {{print \"  labels \\\"e{e}\\\"\"; done=1}} {{print}}'"
+        );
+        let transform = format!("{} | {label}", insert_after("c-base", &add));
+        sessions.push(s.session(&id, &transform));
+    }
+    let mut children: Vec<Child> = Vec::new();
+    let spawn = |args: Vec<String>| -> Child {
+        s.cmd()
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    for i in 0..4 {
+        children.push(spawn(vec![
+            "comment".into(),
+            id.clone(),
+            "-m".into(),
+            format!("p-comment-{i}"),
+        ]));
+        children.push(spawn(vec![
+            "edit".into(),
+            id.clone(),
+            "--label".into(),
+            format!("p{i}"),
+        ]));
+    }
+    for d in &deps {
+        children.push(spawn(vec![
+            "edit".into(),
+            id.clone(),
+            "--dep".into(),
+            d.clone(),
+        ]));
+    }
+    for (st, who) in pairs {
+        children.push(spawn(vec![
+            "edit".into(),
+            id.clone(),
+            "--status".into(),
+            st.into(),
+            "--assignee".into(),
+            who.into(),
+        ]));
+    }
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+    for session in sessions {
+        let out = session.save();
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+    let text = s.text(&id);
+    assert!(!has_markers(&text), "{text}");
+    assert_eq!(text, s.recorded(&id));
+    for c in (0..4)
+        .map(|i| format!("p-comment-{i}"))
+        .chain((0..3).map(|e| format!("e-comment-{e}")))
+        .chain(["c-base".to_string()])
+    {
+        assert_eq!(text.matches(&format!("{c}\n")).count(), 1, "{c}: {text}");
+    }
+    let shown = s.json(&["show", &id]);
+    let labels: Vec<&str> = shown["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    for l in ["p0", "p1", "p2", "p3", "e0", "e1", "e2"] {
+        assert_eq!(
+            labels.iter().filter(|x| **x == l).count(),
+            1,
+            "{l}: {labels:?}"
+        );
+    }
+    let got_deps: Vec<&str> = shown["deps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    for d in &deps {
+        assert_eq!(
+            got_deps.iter().filter(|x| **x == d.as_str()).count(),
+            1,
+            "{got_deps:?}"
+        );
+    }
+    let state = shown["status"]["state"].as_str().unwrap();
+    let assignee = shown["assignee"].as_str().unwrap_or("");
+    assert!(
+        pairs
+            .iter()
+            .any(|(st, who)| *st == state && *who == assignee),
+        "split pair: {state} / {assignee}"
+    );
+    s.assert_clean();
+}
