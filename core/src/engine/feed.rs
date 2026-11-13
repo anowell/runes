@@ -122,12 +122,14 @@ impl Engine {
         drop(ch);
         drop(t);
         drop(txn);
-        // Headers (and the whole change of a rename) on every core: change
-        // files are independent reads.
+        // Headers (and the whole change of a rename) on up to 8 threads:
+        // change files are independent reads, but past 8 the kernel's time
+        // in open/read grows faster than the reads speed up (cold rebuild,
+        // 100k-rune fixture: feed 443ms on 8 threads, 770-1086ms on 16).
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .min(16);
+            .min(8);
         let chunk = touched.len().div_ceil(threads).max(1);
         let changes: Vec<FedChange> = std::thread::scope(|scope| {
             let handles: Vec<_> = touched
