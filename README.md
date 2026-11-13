@@ -304,9 +304,9 @@ Exit codes of `pull`, `push` and `sync`: 0 done; 3 done with conflicts left
 cannot be reached; 5 no `runes` on the far side; 6 a protocol or store
 mismatch; 7 the connection closed; 8 the store has no remote. 2 is a usage
 error, as for every command. A pulled change to a rune you have an
-uncommitted edit of is applied beneath it: your edit stays on disk, and
-`runes commit` refuses it until you take the pulled change in (or
-`--over-pulled` records your edit over it, naming what it undoes).
+uncommitted edit of is folded under it: your edit stays on disk,
+uncommitted, now on top of the pulled change, and `runes commit` records it
+without undoing anything pulled.
 
 ## What is measured
 

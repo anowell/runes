@@ -528,10 +528,6 @@ struct CommitArgs {
     /// Override commit author (email or "Name <email>")
     #[arg(long)]
     author: Option<String>,
-    /// Record an edit made before a pull changed the same rune, even though
-    /// recording it undoes the pulled changes
-    #[arg(long = "over-pulled")]
-    over_pulled: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -1858,39 +1854,6 @@ fn mailmap_to_record(store: &Store, engine: &Engine, lock: &engine::WriteLock) -
         }
     }
     Ok(engine.is_modified(&mailmap_path).unwrap_or(true))
-}
-
-/// Before `--over-pulled` records drafts over pulled changes: name each
-/// file and the recorded lines recording it removes, so undoing a pull is
-/// never silent (rn-esd review).
-fn warn_over_pulled(engine: &Engine, store: &Store, chosen: &[PathBuf]) -> Result<()> {
-    for path in chosen {
-        let recorded = engine.recorded_text(path)?;
-        let disk = fs::read_to_string(store.path.join(path)).ok();
-        let diff = engine::FileDiff::new(path, recorded, disk);
-        let removed: Vec<&str> = diff
-            .hunks
-            .iter()
-            .flat_map(|h| &h.lines)
-            .filter_map(|l| match l {
-                engine::DiffLine::Removed(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        eprintln!(
-            "warning: --over-pulled: recording {} removes {} recorded line(s){}",
-            runes_core::authorship::escape(&path.display().to_string()),
-            removed.len(),
-            if removed.is_empty() { "" } else { ":" }
-        );
-        for line in removed.iter().take(20) {
-            eprintln!("  - {}", runes_core::authorship::escape(line));
-        }
-        if removed.len() > 20 {
-            eprintln!("  ... and {} more", removed.len() - 20);
-        }
-    }
-    Ok(())
 }
 
 fn now_epoch_secs() -> i64 {
@@ -3746,12 +3709,13 @@ fn first_and_last_change(
             .map(|e| entry(e.hash, e.timestamp, e.authors, e.message))
             .collect(),
     };
-    let created = history.pop();
-    let updated = if history.is_empty() {
-        created.clone()
-    } else {
-        Some(history.swap_remove(0))
-    };
+    // By time, then hash: replicas holding the same changes applied them
+    // in different orders, so the local log order would name different
+    // changes (found by `cli/tests/sync_merge.rs`).
+    let key = |e: &LogEntry| (e.timestamp, e.revision.clone());
+    let created = history.iter().min_by_key(|e| key(e)).cloned();
+    let updated = history.iter().max_by_key(|e| key(e)).cloned();
+    history.clear();
     Ok((created, updated))
 }
 
@@ -5010,7 +4974,6 @@ fn run_commit(args: CommitArgs) -> Result<()> {
         project: project_flag,
         message,
         author,
-        over_pulled,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
 
@@ -5071,18 +5034,6 @@ fn run_commit(args: CommitArgs) -> Result<()> {
 
     let msg = message.unwrap_or_else(|| format!("Record changes for {scope_label}"));
     let author = resolve_commit_author(&user_cfg, author.as_deref())?;
-    if over_pulled {
-        // Accept the drafts in scope over the pulled changes beneath them.
-        let engine = engine_for(&store)?;
-        let lock = engine.lock_write()?;
-        let chosen: Vec<PathBuf> = engine
-            .drafts_behind()?
-            .into_iter()
-            .filter(|p| paths.is_empty() || paths.iter().any(|s| p.starts_with(s)))
-            .collect();
-        warn_over_pulled(&engine, &store, &chosen)?;
-        engine.accept_drafts_behind(&lock, &chosen)?;
-    }
     // A single rune names its file; a project or store scope records what
     // changed under it.
     let reassigned = match (targets.is_empty(), paths.first()) {

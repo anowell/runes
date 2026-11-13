@@ -189,8 +189,11 @@ A change authored `runes` alone is bookkeeping only when it is byte for byte
 one Runes builds: a store root, or the creation of `.mailmap` (empty),
 `.runes`, `.runes/keys`, a project or a bucket, each with the message and
 timestamp Runes gives it (a project 1 January of the epoch year, a bucket its
-date, at 00:00 UTC). Anything else authored `runes` is listed in `log` and
-reported `NotBookkeeping` by verify; it is not refused. Shown:
+date, at 00:00 UTC). A merge resolution (`runes: resolve
+... v1`) is listed in `log` and verifies as bookkeeping when it is the
+change the resolver rebuilds from its inputs. Anything else authored `runes`
+is listed in `log` and reported `NotBookkeeping` by verify; it is not
+refused. Shown:
 `bookkeeping_is_only_the_directories_runes_makes`.
 
 ### Damaged change files
@@ -208,9 +211,16 @@ finished by running it again (Shown: `exchange_idempotent_on_duplicate_put`,
 `exchange_interrupted_pull_resumes`, and
 `cli/tests/remotes.rs::exchange_interrupted_transfer_resumes`, where the
 server's stream is cut mid-transfer). Only the touched
-files are written out. Then the receiver's post-apply hook runs, still under
-the lock: today it reports conflicts; merge resolvers (rn-zzo) and fold
-(rn-ghj) plug in here (Not shown until they land). The index needs no step
+files are written out. Then merge's post-apply step
+(`merge::after_apply`, docs/merge-protocol.md) runs once per batch, still
+under the lock and inside every apply (pull, push into a store, `serve`,
+clone, migration's verify): resolvers record their resolutions, drafts are
+folded, and the conflicts left are reported. A marker
+(`.pijul/runes-applying`) written before the batch lets the next write lock
+finish the step if a crash comes between the two (Shown:
+`cli/tests/sync_merge.rs::a_pull_killed_before_the_merge_step_is_finished_by_the_next_write`).
+An amended change (one that replaces others) is refused while the batch is
+checked, before anything is applied. The index needs no step
 here: every index of the store compares its channel checkpoint with the
 store on its next read and ingests the changes since (docs/schema.md, Index),
 whoever applied them, a `serve` for another machine included (Shown:
@@ -218,14 +228,17 @@ whoever applied them, a `serve` for another machine included (Shown:
 
 ### Drafts (Decided)
 
-A touched file with an unrecorded edit is left exactly as it is; its path is
-reported (`draftsKept`) and marked locally (`.pijul/runes-drafts-behind`).
-Recording that file is then refused while it differs from the pulled text,
-because recording it would undo the pulled changes; `runes commit
---over-pulled` accepts it as it is. The mark clears when the file matches the
-recorded text again. Shown: `core/tests/exchange.rs::recording_a_draft_behind_a_pull_is_refused`,
+A touched file with an unrecorded edit is folded onto the pulled text, as on
+save (docs/merge-protocol.md, Incoming changes): it stays on disk,
+uncommitted, now on top of the pulled changes, and its path is reported
+(`draftsKept`, and `merge.draftKept`). Recording it afterwards keeps the
+pulled changes. Shown:
+`core/tests/exchange.rs::a_draft_behind_a_pull_is_folded_and_records_without_undoing`,
+`core/tests/exchange.rs::push_into_store_with_draft_folds_it`,
 `cli/tests/remotes.rs::pulled_change_under_a_draft_is_never_undone_silently`.
-Folding the draft over pulled changes is rn-ghj's.
+Not shown: a field edit in a draft is lost when a field merge on the same
+rune is pulled (review finding C1, pinned as an expected failure by
+`cli/tests/sync_merge.rs::draft_field_edit_survives_a_pull_after_a_field_merge`).
 
 ## Signatures (Decided)
 
@@ -246,7 +259,10 @@ Folding the draft over pulled changes is rn-ghj's.
 `--store` and `--remote` (default `origin`, else the only remote). With the
 global `--json` they print one object (docs/schema.md, JSON output):
 `{"schema": 1, "store", "remote", "pulled", "pushed", "signed",
-"conflicts": [ids], "draftsKept": [ids], "signatureProblems", "repaired"}`;
+"conflicts": [ids], "draftsKept": [ids], "signatureProblems", "repaired",
+"merge"}`, where `merge` is null when nothing was pulled, else
+`{"merged", "draftKept", "resolutions", "conflicts": [{"area", "reason",
+"prompt"}]}` for the pull side;
 a failure adds `"error": {"code", "message"}` beside what did succeed, early
 ones (an unknown store or remote) included, and the message also goes to
 stderr. Paths a peer names are only labels (by file name, control
@@ -267,8 +283,7 @@ pull). Shown: `sync_no_remote_exits_8`, `sync_with_conflict_exits_3_and_lists_id
 
 Change messages and paths from any peer have their control characters
 escaped before `log`, `show` or `blame` print them (lines stay lines; Shown:
-`peer_messages_are_escaped`). `runes commit --over-pulled` prints the recorded
-lines the commit removes.
+`peer_messages_are_escaped`).
 
 Remotes live in the store definition in the global config:
 

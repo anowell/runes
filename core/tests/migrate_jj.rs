@@ -295,7 +295,7 @@ fn migrate_linear_history_roundtrip() {
 #[test]
 fn migrated_store_clones_under_the_allow_rule_and_its_bookkeeping_is_genuine() {
     use runes_core::engine::{KnownKeys, Verdict};
-    use runes_core::exchange::{self, ReportConflicts, Server};
+    use runes_core::exchange::{self, Server};
     let home = Home::new("clone");
     mixed_store(&home);
     migrate(&home, Opts::default()).unwrap();
@@ -309,8 +309,8 @@ fn migrated_store_clones_under_the_allow_rule_and_its_bookkeeping_is_genuine() {
     }
 
     let dest = home.root.join("stores/copy");
-    let mut server = Server::new(engine.root(), false, Box::new(ReportConflicts));
-    exchange::clone(&dest, &mut server, "origin", &ReportConflicts).unwrap();
+    let mut server = Server::new(engine.root(), false);
+    exchange::clone(&dest, &mut server, "origin").unwrap();
     let copy = Engine::open(&dest).unwrap();
     assert_eq!(copy.checkout().unwrap(), engine.checkout().unwrap());
     let mut theirs = copy.change_set().unwrap();

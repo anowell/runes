@@ -15,7 +15,7 @@
 use runes_core::authorship::escape;
 use runes_core::engine::{ChangeHash, LogPage, LogPosition, StoreId};
 use runes_core::exchange::wire::{self, TimeoutReader, Wire};
-use runes_core::exchange::{Peer, PutReport, ReportConflicts, Server};
+use runes_core::exchange::{Peer, PutReport, Server};
 use runes_core::{Error, Result};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -318,7 +318,7 @@ impl Peer for SshPeer {
 /// opened, whoever applied the changes.
 pub fn connect(location: &Location, init: bool) -> Result<Box<dyn Peer>> {
     match location {
-        Location::Local(path) => Ok(Box::new(Server::new(path, init, Box::new(ReportConflicts)))),
+        Location::Local(path) => Ok(Box::new(Server::new(path, init))),
         Location::Ssh { host, port, path } => Ok(Box::new(SshPeer::spawn(&ssh_command(
             host, *port, path, init,
         ))?)),
@@ -335,7 +335,7 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 /// Serve one session of the exchange on stdin and stdout for the store at
 /// `path` (`runes serve --stdio`).
 pub fn serve_stdio(path: &Path, init: bool) -> Result<()> {
-    let mut server = Server::new(path, init, Box::new(ReportConflicts));
+    let mut server = Server::new(path, init);
     let mut input = TimeoutReader::new(std::io::stdin(), wire::idle_timeout());
     let stdout = std::io::stdout();
     let mut output = stdout.lock();

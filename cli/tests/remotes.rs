@@ -13,7 +13,7 @@ mod support;
 use runes_core::authorship::keys::load_claims;
 use runes_core::engine::{ChangeHash, Engine, KnownKeys, Verdict};
 use runes_core::exchange::wire::{TimeoutReader, Wire};
-use runes_core::exchange::{self, Peer, ReportConflicts};
+use runes_core::exchange::{self, Peer};
 use support::TestEnv;
 
 const FAKE_SSH: &str = r#"#!/bin/sh
@@ -476,9 +476,9 @@ fn push_signs_person_changes_only() {
     }
 }
 
-/// A pull that changes a rune with an uncommitted edit keeps the edit and
-/// says so; committing the edit as it is is refused (it would undo the
-/// pulled change) until it is accepted with --over-pulled.
+/// A pull that changes a rune with an uncommitted edit keeps the edit,
+/// folded on top of the pulled change, and says so; committing it then
+/// records both: the pulled change is never undone (rn-ghj).
 #[test]
 fn pulled_change_under_a_draft_is_never_undone_silently() {
     let (_hub, others, shared) = network("draft", 2);
@@ -495,21 +495,16 @@ fn pulled_change_under_a_draft_is_never_undone_silently() {
             .any(|d| d.as_str().unwrap().ends_with(&shared)),
         "{json}"
     );
-    let out = b.run(&["commit", &format!("s:{shared}")]);
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("changed underneath"), "{err}");
-    // Folding the pulled change in by hand, then accepting, records both.
-    b.edit(&shared, "status \"todo\"", "status \"wip\"", true);
-    let out = b.run(&["commit", &format!("s:{shared}"), "--over-pulled"]);
-    assert!(out.status.success());
-    // What recording removes from the recorded text is named, never silent.
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("warning: --over-pulled: recording") && err.contains("  - "),
-        "{err}"
-    );
+    assert_eq!(json["merge"]["draftKept"], true, "{json}");
     let text = fs::read_to_string(b.rune_file(&shared)).unwrap();
+    assert!(
+        text.contains("status \"wip\"") && text.contains("my draft"),
+        "{text}"
+    );
+    b.ok(&["commit", &format!("s:{shared}")]);
+    assert_eq!(b.sync_json(&["push"]).0, 0);
+    assert_eq!(a.sync_json(&["pull"]).0, 0);
+    let text = fs::read_to_string(a.rune_file(&shared)).unwrap();
     assert!(
         text.contains("status \"wip\"") && text.contains("my draft"),
         "{text}"
@@ -535,7 +530,7 @@ fn serve_stdio_roundtrip() {
     let wire_out = child.stdin.take().unwrap();
     let mut wire = Wire::new(wire_in, wire_out);
     let target = hub.env.join("clone");
-    let report = exchange::clone(&target, &mut wire, "hub", &ReportConflicts).unwrap();
+    let report = exchange::clone(&target, &mut wire, "hub").unwrap();
     assert!(report.fetched >= 3);
     drop(wire);
     assert!(child.wait().unwrap().success());

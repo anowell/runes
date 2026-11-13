@@ -9,7 +9,7 @@ use runes_core::cache;
 use runes_core::config::Store;
 use runes_core::engine::{ChangeMeta, WriteLock};
 use runes_core::identity::MAILMAP_FILE;
-use runes_core::merge::{self, Area, Base, Edit, Saved};
+use runes_core::merge::{self, Area, Base, Conflict, Edit, Saved};
 use runes_core::Result;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -148,12 +148,22 @@ pub fn json(saved: Option<&Saved>) -> Value {
         "merged": saved.merged,
         "draftKept": saved.draft_kept,
         "resolutions": saved.resolutions.len(),
-        "conflicts": saved.conflicts.iter().map(|c| json!({
-            "area": area(c.area),
-            "reason": c.reason,
-            "prompt": c.prompt,
-        })).collect::<Vec<_>>(),
+        "conflicts": conflicts_json(&saved.conflicts),
     })
+}
+
+/// `merge.conflicts`: `[{area, reason, prompt}]` (write commands and sync).
+pub fn conflicts_json(conflicts: &[Conflict]) -> Value {
+    conflicts
+        .iter()
+        .map(|c| {
+            json!({
+                "area": area(c.area),
+                "reason": c.reason,
+                "prompt": c.prompt,
+            })
+        })
+        .collect()
 }
 
 fn area(area: Area) -> &'static str {

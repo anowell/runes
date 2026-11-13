@@ -268,12 +268,26 @@ impl Engine {
         change: &Change,
         known: &KnownKeys,
     ) -> Result<Verdict> {
-        Ok(verdict(change, &hash.0, known, self.store_id()?.epoch_year))
+        let verdict = verdict(change, &hash.0, known, self.store_id()?.epoch_year);
+        Ok(self.genuine_resolution(hash, verdict))
     }
 
     pub fn verify(&self, hash: ChangeHash, known: &KnownKeys) -> Result<Verdict> {
         let epoch_year = self.store_id()?.epoch_year;
-        verify_change_file(&self.change_file(hash), hash, known, epoch_year)
+        let verdict = verify_change_file(&self.change_file(hash), hash, known, epoch_year)?;
+        Ok(self.genuine_resolution(hash, verdict))
+    }
+
+    /// A merge resolution is genuine when it rebuilds, from the changes it
+    /// names, to its own hash (rn-zzo); judging that needs the store, so a
+    /// verdict made from the file alone says `NotBookkeeping` until here.
+    fn genuine_resolution(&self, hash: ChangeHash, verdict: Verdict) -> Verdict {
+        if verdict == Verdict::Invalid(Invalid::NotBookkeeping)
+            && crate::merge::is_genuine_resolution(self, hash)
+        {
+            return Verdict::Bookkeeping;
+        }
+        verdict
     }
 
     /// Sign each of `hashes` that was recorded in this store (a change that

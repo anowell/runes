@@ -23,7 +23,7 @@
 use super::jj::JjStore;
 use super::{is_junk, refs, Blobs};
 use crate::engine::{ChangeHash, ChangeInfo, Engine, RUNES_AUTHOR};
-use crate::exchange::{self, ReportConflicts, Server};
+use crate::exchange::{self, Server};
 use crate::layout::{self, Bucket};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -586,8 +586,8 @@ fn check_clone(
         std::fs::remove_dir_all(&dest)?;
     }
     let result = (|| -> Result<()> {
-        let mut server = Server::new(engine.root(), false, Box::new(ReportConflicts));
-        exchange::clone(&dest, &mut server, "migrated", &ReportConflicts)?;
+        let mut server = Server::new(engine.root(), false);
+        exchange::clone(&dest, &mut server, "migrated")?;
         let copy = Engine::open(&dest)?;
         if copy.checkout()? != *recorded {
             report.fail("a clone's tree differs".into());

@@ -5,9 +5,9 @@
 //! each other), then the client asks for the peer's `state`, pages of its
 //! `log`, which changes it `lacks`, and `get`s or `put`s change files. The
 //! receiving side checks every change file against its hash, saves it, and
-//! applies a batch whole, under its own write lock, then runs its
-//! [`PostApply`] hook (merge resolvers, rn-zzo; until they exist the default
-//! only reports conflicts).
+//! applies a batch whole, under its own write lock; merge's post-apply step
+//! (resolutions, drafts folded, `merge::after_apply`) runs once per batch,
+//! inside [`Engine::apply_received`].
 //!
 //! Transports: [`Server`] in process for a local path, [`wire`] over a byte
 //! stream for `runes serve --stdio` and ssh. Applying is idempotent, so an
@@ -19,7 +19,7 @@ use crate::authorship::keys::load_claims;
 use crate::authorship::sshsig::SecretKey;
 use crate::engine::{
     is_state, Applied, ChangeHash, Engine, KnownKeys, LogPage, LogPosition, Saving, StoreId,
-    Verdict, WriteLock,
+    Verdict,
 };
 
 /// A state the peer sent, checked before it is kept or sent back.
@@ -79,28 +79,6 @@ pub trait Peer {
     }
 }
 
-/// What a store does right after applying received changes, still under
-/// its write lock: the merge resolvers (rn-zzo) and fold (rn-ghj) plug in
-/// here. Returns the files still in conflict.
-pub trait PostApply {
-    fn after_apply(
-        &self,
-        engine: &Engine,
-        lock: &WriteLock,
-        applied: &Applied,
-    ) -> Result<Vec<PathBuf>>;
-}
-
-/// The default hook: resolves nothing, reports the conflicts the engine
-/// found in the files the batch touched.
-pub struct ReportConflicts;
-
-impl PostApply for ReportConflicts {
-    fn after_apply(&self, _: &Engine, _: &WriteLock, applied: &Applied) -> Result<Vec<PathBuf>> {
-        Ok(applied.conflicts.clone())
-    }
-}
-
 /// The outcome of applying a received batch.
 #[derive(Clone, Debug, Default)]
 pub struct ApplyOutcome {
@@ -112,11 +90,7 @@ pub struct ApplyOutcome {
 }
 
 /// Check, save and apply received change files as one batch.
-pub fn receive_batch(
-    engine: &Engine,
-    hook: &dyn PostApply,
-    changes: &[(ChangeHash, Vec<u8>)],
-) -> Result<ApplyOutcome> {
+pub fn receive_batch(engine: &Engine, changes: &[(ChangeHash, Vec<u8>)]) -> Result<ApplyOutcome> {
     let mut saved = Vec::new();
     let result = (|| {
         let batch: Vec<(ChangeHash, &[u8])> =
@@ -127,7 +101,7 @@ pub fn receive_batch(
             }
         }
         let hashes: Vec<ChangeHash> = changes.iter().map(|(h, _)| *h).collect();
-        apply_batch(engine, hook, &hashes)
+        apply_batch(engine, &hashes)
     })();
     if result.is_err() {
         // A refused batch leaves no change file behind.
@@ -138,21 +112,12 @@ pub fn receive_batch(
 }
 
 /// Apply saved change files as one batch, under the store's write lock,
-/// then its hook (still under the lock), then check their signatures.
-pub fn apply_batch(
-    engine: &Engine,
-    hook: &dyn PostApply,
-    hashes: &[ChangeHash],
-) -> Result<ApplyOutcome> {
+/// (merge's post-apply step included), then check their signatures.
+pub fn apply_batch(engine: &Engine, hashes: &[ChangeHash]) -> Result<ApplyOutcome> {
     let lock = engine.lock_write()?;
     let applied = engine.apply_received(&lock, hashes)?;
     let mut clock = crate::profile::clock();
-    let conflicts = if applied.applied.is_empty() {
-        Vec::new()
-    } else {
-        hook.after_apply(engine, &lock, &applied)?
-    };
-    clock.lap("batch.hook");
+    let conflicts = applied.conflicts.clone();
     drop(lock);
     let signatures = signature_problems_of(engine, &applied)?;
     clock.lap("batch.signatures");
@@ -218,17 +183,15 @@ pub struct Server {
     engine: Option<Engine>,
     /// Create the store on `hello` when there is none (`store publish`).
     init: bool,
-    hook: Box<dyn PostApply>,
     version: Option<u64>,
 }
 
 impl Server {
-    pub fn new(root: &Path, init: bool, hook: Box<dyn PostApply>) -> Self {
+    pub fn new(root: &Path, init: bool) -> Self {
         Self {
             root: root.to_path_buf(),
             engine: None,
             init,
-            hook,
             version: None,
         }
     }
@@ -333,7 +296,7 @@ impl Server {
         }
         let engine = self.engine()?;
         put_barrier();
-        let out = receive_batch(engine, self.hook.as_ref(), changes)?;
+        let out = receive_batch(engine, changes)?;
         Ok(PutReport {
             applied: out.applied.applied,
             paths: out.applied.paths,
@@ -460,20 +423,14 @@ pub struct PushReport {
 
 /// Fetch the changes the peer has and this store lacks, and apply them
 /// here as one batch (under this store's lock, with `hook`).
-pub fn pull(
-    engine: &Engine,
-    peer: &mut dyn Peer,
-    remote: &str,
-    hook: &dyn PostApply,
-) -> Result<PullReport> {
-    pull_saving(engine, peer, remote, hook, Saving::Atomic)
+pub fn pull(engine: &Engine, peer: &mut dyn Peer, remote: &str) -> Result<PullReport> {
+    pull_saving(engine, peer, remote, Saving::Atomic)
 }
 
 fn pull_saving(
     engine: &Engine,
     peer: &mut dyn Peer,
     remote: &str,
-    hook: &dyn PostApply,
     saving: Saving,
 ) -> Result<PullReport> {
     let root = engine.root().to_path_buf();
@@ -548,7 +505,15 @@ fn pull_saving(
     let outcome = if missing.is_empty() {
         ApplyOutcome::default()
     } else {
-        apply_batch(engine, hook, &missing)?
+        match apply_batch(engine, &missing) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                // A refused batch leaves no change file behind.
+                let lock = engine.lock_write()?;
+                engine.discard_received(&lock, &missing)?;
+                return Err(e);
+            }
+        }
     };
     hints.pulled = Some(end_state);
     hints.save(&root, remote)?;
@@ -701,12 +666,7 @@ pub fn push(
 /// leaves no half store behind and can simply be retried (rn-esd review
 /// finding 13). Partials of dead processes are removed first. A `root` that
 /// already holds this store is pulled into in place.
-pub fn clone(
-    root: &Path,
-    peer: &mut dyn Peer,
-    remote: &str,
-    hook: &dyn PostApply,
-) -> Result<PullReport> {
+pub fn clone(root: &Path, peer: &mut dyn Peer, remote: &str) -> Result<PullReport> {
     let id = peer.hello(None)?;
     if crate::engine::is_store(root) {
         let engine = Engine::open(root)?;
@@ -716,7 +676,7 @@ pub fn clone(
                 root.display()
             )));
         }
-        return pull(&engine, peer, remote, hook);
+        return pull(&engine, peer, remote);
     }
     if root.exists() && root.read_dir()?.next().is_some() {
         return Err(Error::new(format!("{} is not empty", root.display())));
@@ -732,7 +692,7 @@ pub fn clone(
         fs::remove_dir_all(&partial)?;
     }
     let built = Engine::init_with_id(&partial, &id).and_then(|engine| {
-        let report = pull_saving(&engine, peer, remote, hook, Saving::Building)?;
+        let report = pull_saving(&engine, peer, remote, Saving::Building)?;
         drop(engine);
         if root.exists() {
             fs::remove_dir(root)?;

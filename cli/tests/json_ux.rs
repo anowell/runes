@@ -146,6 +146,7 @@ const EXCHANGE: &[&str] = &[
     "draftsKept",
     "signatureProblems",
     "repaired",
+    "merge",
 ];
 const ENVELOPE: &[&str] = &["schema", "items", "total", "offset", "limit"];
 
@@ -326,6 +327,7 @@ fn json_sync() {
     assert_eq!(v["error"]["code"], "no-remote");
     assert_eq!(v["store"], "test");
     assert!(v["remote"].is_null());
+    assert!(v["merge"].is_null(), "nothing was pulled");
     assert!(text(&out.stderr).contains("has no remote"));
 
     let mirror = s.env.home().join("mirror");

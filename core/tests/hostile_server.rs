@@ -6,7 +6,7 @@
 
 use runes_core::engine::{Author, ChangeHash, ChangeMeta, Engine, LogPage, LogPosition, StoreId};
 use runes_core::exchange::wire::{self, read_frame, write_frame, TimeoutReader, Wire};
-use runes_core::exchange::{self, Peer, PutReport, ReportConflicts, Server};
+use runes_core::exchange::{self, Peer, PutReport, Server};
 use runes_core::layout;
 use runes_core::Result;
 use std::fs;
@@ -56,7 +56,7 @@ impl TempStore {
     }
 
     fn server(&self) -> Server {
-        Server::new(&self.root, false, Box::new(ReportConflicts))
+        Server::new(&self.root, false)
     }
 
     fn snapshot(&self) -> Vec<String> {
@@ -169,7 +169,7 @@ fn data_encoding_hash(bytes: &[u8; 32]) -> String {
 }
 
 fn pull_from(client: &TempStore, peer: &mut dyn Peer) -> Result<exchange::PullReport> {
-    exchange::pull(&client.engine, peer, "evil", &ReportConflicts)
+    exchange::pull(&client.engine, peer, "evil")
 }
 
 /// A log that never advances, or advances forever, or lies about its
@@ -492,7 +492,7 @@ fn a_failed_clone_leaves_nothing_and_retries() {
     let target = home.root.join("stores").join("copy");
     let mut peer = Hostile::new(&hub);
     peer.get = Some(Box::new(|h| Ok(vec![vec![0u8; 100]; h.len()])));
-    assert!(exchange::clone(&target, &mut peer, "origin", &ReportConflicts).is_err());
+    assert!(exchange::clone(&target, &mut peer, "origin").is_err());
     assert!(!target.exists());
     let left: Vec<_> = fs::read_dir(target.parent().unwrap())
         .unwrap()
@@ -504,7 +504,7 @@ fn a_failed_clone_leaves_nothing_and_retries() {
     let stale = target.with_file_name(".copy.partial-999999");
     fs::create_dir_all(stale.join(".pijul")).unwrap();
     let mut honest = hub.server();
-    let report = exchange::clone(&target, &mut honest, "origin", &ReportConflicts).unwrap();
+    let report = exchange::clone(&target, &mut honest, "origin").unwrap();
     assert!(report.fetched >= 2);
     assert!(!stale.exists());
     let mut got = Engine::open(&target).unwrap().change_set().unwrap();

@@ -119,10 +119,12 @@ draft is saved on its own, under the rule above.
 ### Incoming changes (rn-ghj)
 
 `merge::apply_incoming(engine, lock, hashes)` applies changes from
-elsewhere and updates the working copy. Exchanges that apply changes
-themselves call `merge::after_apply(engine, lock, applied)` once per batch,
-after the changes are on the channel and before anything is recorded; a
-second call on the same batch folds drafts again.
+elsewhere and updates the working copy. The exchange (rn-esd)
+applies changes itself and calls `merge::after_apply(engine, lock,
+applied)` once per batch inside `apply_received`, after the changes are on
+the channel and before anything else is recorded; a second call on the same
+batch folds drafts again. A crash between the two (crash point
+`exchange-after-commit`) is finished by the next write lock (below).
 
 - **Placement.** Files the changes touched are found from their hunks. A
   new or moved file is written at the path Pijul's tree gives its vertex,
@@ -313,5 +315,9 @@ Two runes made concurrently with the same id are both kept; the
 - **Concurrent renames.** A rune renamed concurrently to two names is
   output under either name at random. Same id, same text, different path.
   Pinned by `known_concurrent_rename_name_is_nondeterministic`.
+- **First comments made concurrently.** Two replicas each adding the
+  first comment of a rune both insert the `## Comments` heading; that is a
+  prose conflict, reported alike on every replica, not a comment merge.
+  Pinned by `cli/tests/sync_merge.rs::first_comments_made_concurrently_conflict_on_the_heading`.
 - **pijul-core is pinned** (`=1.0.0-beta.26`, `engine_version_pinned`). An
   upgrade re-measures the fuzz baseline.

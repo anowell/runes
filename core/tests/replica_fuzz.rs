@@ -50,7 +50,10 @@
 //! - `RUNES_FUZZ_REPLICAS`: 3 or 4; unset alternates.
 //! - `RUNES_FUZZ_STEPS`: operations and pulls per trial (default 40).
 
+mod fuzz_classify;
 mod support_merge;
+
+use fuzz_classify::{classify, Failure, FailureKind, Symptom, KNOWN_BUGS};
 
 use runes_core::engine::{set_test_clock, Author, ChangeMeta, Engine};
 use runes_core::layout;
@@ -97,134 +100,6 @@ impl Rng {
 }
 
 // --- failures and the known-bug classifier -------------------------------
-
-/// What went wrong in one trial.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FailureKind {
-    /// Same changes, a file renders differently on two replicas.
-    Divergence,
-    /// A fresh replica applying every change renders a file differently.
-    FreshDiffers,
-    /// Conflict markers in a frontmatter or comment section.
-    MarkersOutsideProse,
-    /// The resolvers build something on a converged store, or replicas
-    /// report different conflicts.
-    NotSettled,
-    /// Syncing every pair did not stop moving changes.
-    NotConverged,
-    /// A comment was lost or duplicated.
-    CommentsLost,
-    /// A `runes` change does not rebuild to its own hash.
-    RebuildMismatch,
-    /// The engine or a resolver errored.
-    Error,
-}
-
-/// An rn-c3w symptom seen on a file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Symptom {
-    /// Bug 1: a recorded prose resolution re-outputs with markers (not a
-    /// cycle) on the replica that recorded it.
-    RecordComesBackWithMarkers,
-    /// Bug 2: same changes, one replica renders the file clean and another
-    /// with a deletion conflict.
-    PullOrderDeletionConflict,
-    /// Bug 3: a cycle conflict, or the recorded lines in another order.
-    CycleOrReorder,
-    /// A recorded resolution re-outputs differently in no known way.
-    RecordOther,
-    /// Case 4: same changes, the file drawn differently by apply order with
-    /// a deletion conflict, and the conflict visible on every replica.
-    VisibleDeletionConflictByOrder,
-}
-
-#[derive(Clone, Debug)]
-struct Failure {
-    kind: FailureKind,
-    /// Files the failure shows in.
-    files: BTreeSet<String>,
-    /// Files a person resolved prose in, this trial.
-    prose_resolved: BTreeSet<String>,
-    /// rn-c3w symptoms per file.
-    symptoms: BTreeMap<String, BTreeSet<Symptom>>,
-    detail: String,
-}
-
-struct KnownBug {
-    id: &'static str,
-    summary: &'static str,
-    symptom: Symptom,
-    /// Failure kinds the bug can show as.
-    kinds: &'static [FailureKind],
-    /// Only after a person recorded a prose resolution in the file
-    /// (conditions (a) and (b)).
-    after_prose_resolution: bool,
-}
-
-const ANY_STATE: &[FailureKind] = &[
-    FailureKind::Divergence,
-    FailureKind::FreshDiffers,
-    FailureKind::MarkersOutsideProse,
-    FailureKind::NotSettled,
-    FailureKind::NotConverged,
-    FailureKind::CommentsLost,
-];
-
-/// rn-c3w: three pijul-core bugs after a recorded prose resolution.
-const KNOWN_BUGS: &[KnownBug] = &[
-    KnownBug {
-        id: "rn-c3w/2",
-        summary: "same changes, one replica clean and another with a deletion conflict",
-        symptom: Symptom::PullOrderDeletionConflict,
-        kinds: &[FailureKind::Divergence, FailureKind::FreshDiffers],
-        after_prose_resolution: true,
-    },
-    KnownBug {
-        id: "rn-c3w/1",
-        summary: "recorded resolution comes back with conflict markers",
-        symptom: Symptom::RecordComesBackWithMarkers,
-        kinds: ANY_STATE,
-        after_prose_resolution: true,
-    },
-    KnownBug {
-        id: "rn-c3w/3",
-        summary: "recorded resolution comes back as a cycle or reordered",
-        symptom: Symptom::CycleOrReorder,
-        kinds: ANY_STATE,
-        after_prose_resolution: true,
-    },
-    KnownBug {
-        id: "rn-c3w/4",
-        summary: "same changes, a deletion conflict drawn by apply order, visible everywhere",
-        symptom: Symptom::VisibleDeletionConflictByOrder,
-        kinds: &[FailureKind::Divergence, FailureKind::FreshDiffers],
-        after_prose_resolution: false,
-    },
-];
-
-/// The known bug a failure is, if (a) a person recorded a prose resolution,
-/// (b) every file involved is one they resolved, and (c) one of those files
-/// shows the bug's symptom. Never for errors or rebuild mismatches.
-///
-/// Case 4 needs no prose resolution, but every file involved must show its
-/// symptom (a deletion conflict drawn by apply order, visible on every
-/// replica), and the trial's conflict reports must agree (checked before
-/// the failure is raised).
-fn classify(f: &Failure) -> Option<&'static KnownBug> {
-    if f.files.is_empty() {
-        return None;
-    }
-    let resolved = !f.prose_resolved.is_empty() && f.files.is_subset(&f.prose_resolved);
-    let has = |file: &String, s: Symptom| f.symptoms.get(file).is_some_and(|x| x.contains(&s));
-    KNOWN_BUGS.iter().find(|bug| {
-        bug.kinds.contains(&f.kind)
-            && if bug.after_prose_resolution {
-                resolved && f.files.iter().any(|file| has(file, bug.symptom))
-            } else {
-                f.files.iter().all(|file| has(file, bug.symptom))
-            }
-    })
-}
 
 // --- configuration, baseline and gate -------------------------------------
 

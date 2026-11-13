@@ -40,6 +40,7 @@ use pijul_core as pc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+pub(crate) use incoming::{abandon_apply, begin_apply, refuse_if_amended};
 pub use incoming::{after_apply, apply_incoming, repair, Incoming};
 pub use save::{save, Base, Edit, Saved};
 
@@ -649,6 +650,16 @@ pub fn rebuild(engine: &Engine, change: ChangeHash) -> Result<ChangeHash> {
         )));
     };
     Ok(raw::change_hash(rebuilt))
+}
+
+/// Whether `change` is a resolution (its message says so) that rebuilds to
+/// itself from the changes it names: a genuine Runes change, though not one
+/// of the fixed directory changes (rn-zoy review finding 11).
+pub(crate) fn is_genuine_resolution(engine: &Engine, change: ChangeHash) -> bool {
+    let Ok(c) = engine.raw_changes().get_change(&raw::pijul_hash(change)) else {
+        return false;
+    };
+    build::parse_message(&c.header.message).is_some() && verify(engine, change).is_ok()
 }
 
 /// Whether `change` rebuilds to itself.

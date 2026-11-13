@@ -113,8 +113,12 @@ pub struct Applied {
     /// Files whose unrecorded edit was kept as it was: not overwritten,
     /// not merged (folding drafts over pulled changes is rn-ghj's).
     pub drafts_kept: Vec<PathBuf>,
-    /// Touched files that hold a conflict after the apply.
+    /// Touched files that hold a conflict after the apply and Runes'
+    /// resolutions.
     pub conflicts: Vec<PathBuf>,
+    /// What merge's post-apply step did (resolutions, conflicts with their
+    /// prompts, drafts folded).
+    pub merge: crate::merge::Incoming,
     /// The working-copy outputs the apply ran, in order: each prefix, and
     /// whether it was the directory of several touched files (written
     /// alone, see `Engine::output_prefixes`).
@@ -339,6 +343,9 @@ impl Engine {
                 let change = super::change_file::parse(bytes, &hash.0)
                     .map_err(|e| Error::new(format!("change {hash}: {e}")))?;
                 check_change(&change).map_err(|e| Error::new(format!("change {hash}: {e}")))?;
+                // Amended changes are refused (rn-ghj), like an unsafe path:
+                // before any change of the call is saved.
+                crate::merge::refuse_if_amended(&change, &hash.0)?;
                 Ok::<_, Error>(change)
             })?;
             checked.push((*hash, *bytes, change));
@@ -600,6 +607,21 @@ impl Engine {
     /// The other touched files are written out, and checked afterwards:
     /// each must hold exactly what the pristine now outputs.
     pub fn apply_received(&self, lock: &WriteLock, hashes: &[ChangeHash]) -> Result<Applied> {
+        let committed = std::cell::Cell::new(false);
+        let result = self.apply_received_marked(lock, hashes, &committed);
+        if result.is_err() && !committed.get() {
+            // Refused or failed before the channel changed: nothing to finish.
+            crate::merge::abandon_apply(self);
+        }
+        result
+    }
+
+    fn apply_received_marked(
+        &self,
+        lock: &WriteLock,
+        hashes: &[ChangeHash],
+        committed: &std::cell::Cell<bool>,
+    ) -> Result<Applied> {
         let mut clock = crate::profile::clock();
         self.sweep_incoming()?;
         // The pristine as it was before the batch, to tell unrecorded edits
@@ -621,10 +643,16 @@ impl Engine {
                 Err(e) => return Err(self.note_damaged(*h, &e.to_string())),
             };
             check_change(&change)?;
+            crate::merge::refuse_if_amended(&change, &h.0)?;
             pending.push((h.0, Arc::new(change)));
         }
         clock.lap("apply.load");
         let ordered = self.order_by_deps(&txn, &channel, pending)?;
+        if !ordered.is_empty() {
+            // From here until merge's post-apply step is done, a crash is
+            // finished by the next write lock (`merge::repair`).
+            crate::merge::begin_apply(self)?;
+        }
         clock.lap("apply.order");
         // Every read below goes through the batch, parsed once, and its
         // remembered file names (rn-esd review finding 12).
@@ -824,14 +852,34 @@ impl Engine {
         }
         clock.lap("apply.check");
         e!("commit", txn.commit())?;
+        committed.set(true);
         clock.lap("apply.commit");
-        let kept: Vec<PathBuf> = drafts.keys().map(PathBuf::from).collect();
-        self.mark_drafts_behind(lock, &kept)?;
-        let conflicts: Vec<PathBuf> = conflicts
+        super::crash_point("exchange-after-commit");
+        // Merge's post-apply step, once per batch (rn-ghj, rn-zzo): Runes'
+        // resolutions, drafts folded on top of the new state (they stay
+        // unrecorded), new and moved files placed. It drops the marker
+        // `begin_apply` wrote.
+        let merge = crate::merge::after_apply(self, lock, &applied)?;
+        clock.lap("apply.merge");
+        // Drafts kept: folded, or left untracked where a change deleted
+        // their file or a new file landed on it.
+        let mut kept: BTreeSet<PathBuf> = merge.folded.iter().cloned().collect();
+        kept.extend(merge.orphaned.iter().cloned());
+        for p in drafts.keys() {
+            let p = PathBuf::from(p);
+            if self.root.join(&p).is_file() && !self.is_tracked(&p)? {
+                kept.insert(p);
+            }
+        }
+        // What stands in conflict after the resolutions.
+        let mut candidates: BTreeSet<PathBuf> = conflicts
             .into_iter()
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
             .collect();
+        candidates.extend(merge.report.conflicts.iter().map(|c| c.path.clone()));
+        let candidates: Vec<PathBuf> = candidates.into_iter().collect();
+        let conflicts = self.conflicted(Some(&candidates))?;
         self.note_conflicts(lock, &conflicts)?;
         let _ = fs::remove_file(incoming_dir(&self.root).join(pending_name()));
         clock.lap("apply.marks");
@@ -846,8 +894,9 @@ impl Engine {
                 .map(|p| (PathBuf::from(&p.path), p.group))
                 .collect(),
             paths: paths.into_iter().map(PathBuf::from).collect(),
-            drafts_kept: kept,
+            drafts_kept: kept.into_iter().collect(),
             conflicts,
+            merge,
         })
     }
 

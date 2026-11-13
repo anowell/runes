@@ -12,14 +12,16 @@
 
 use crate::output;
 use crate::remote::{self, Location};
+use crate::saving;
 use crate::user_config;
 use crate::{engine_for, load_context, resolve_commit_author, resolve_store_with_context};
 use runes_core::authorship::escape;
 use runes_core::authorship::keys::PersonKeys;
 use runes_core::authorship::sshsig::SecretKey;
 use runes_core::config::Store;
-use runes_core::exchange::{self, PullReport, PushReport, ReportConflicts};
+use runes_core::exchange::{self, PullReport, PushReport};
 use runes_core::layout;
+use runes_core::merge::Conflict;
 use runes_core::paths::runes_home;
 use runes_core::{Error, Result};
 use std::path::{Path, PathBuf};
@@ -76,6 +78,12 @@ struct Report {
     signatures: Vec<String>,
     /// Damaged change files fetched again.
     repaired: usize,
+    /// Whether a pull applied changes here (then merge ran on them).
+    merged: bool,
+    /// Resolutions Runes built for what was pulled (protocol v1).
+    resolutions: usize,
+    /// Conflicts merge left in what was pulled, with their prompts.
+    merge_conflicts: Vec<Conflict>,
     errors: Vec<String>,
 }
 
@@ -93,6 +101,7 @@ impl Report {
             "draftsKept": self.drafts,
             "signatureProblems": self.signatures,
             "repaired": self.repaired,
+            "merge": self.merge_json(),
         });
         if let Some(first) = self.errors.first() {
             out["error"] = serde_json::json!({
@@ -101,6 +110,20 @@ impl Report {
             });
         }
         out
+    }
+
+    /// What merge did with the pulled changes, in the shape write commands
+    /// give `merge` (`docs/merge-protocol.md`): null when nothing was pulled.
+    fn merge_json(&self) -> serde_json::Value {
+        if !self.merged {
+            return serde_json::Value::Null;
+        }
+        serde_json::json!({
+            "merged": true,
+            "draftKept": !self.drafts.is_empty(),
+            "resolutions": self.resolutions,
+            "conflicts": saving::conflicts_json(&self.merge_conflicts),
+        })
     }
 
     fn print(&self, direction: Direction) {
@@ -124,9 +147,12 @@ impl Report {
         }
         for id in &self.drafts {
             println!(
-                "kept your uncommitted edit of {id}: the pulled changes to it are not in it; \
-                 committing it is refused until they are (see `runes commit --help`, --over-pulled)"
+                "kept your uncommitted edit of {id}, now on top of the pulled changes; \
+                 it stays uncommitted (`runes commit {id}` records it)"
             );
+        }
+        for conflict in &self.merge_conflicts {
+            eprintln!("conflict: {}", conflict.prompt.trim_end());
         }
         for problem in &self.signatures {
             println!("signature: {problem}");
@@ -217,11 +243,19 @@ fn do_pull(store: &Store, url: &str, remote: &str, report: &mut Report) -> Resul
         fetched,
         repaired,
         outcome,
-    } = exchange::pull(&engine, peer.as_mut(), remote, &ReportConflicts)?;
+    } = exchange::pull(&engine, peer.as_mut(), remote)?;
     report.pulled += fetched;
     report.repaired += repaired;
     report.conflicts.extend(labels(&outcome.conflicts));
     report.drafts.extend(labels(&outcome.applied.drafts_kept));
+    let merge = &outcome.applied.merge;
+    if !outcome.applied.applied.is_empty() {
+        report.merged = true;
+    }
+    report.resolutions += merge.report.resolutions.len();
+    report
+        .merge_conflicts
+        .extend(merge.report.conflicts.iter().cloned());
     report.signatures.extend(
         outcome
             .signatures
@@ -426,7 +460,7 @@ pub fn clone(url: &str, name: Option<&str>, path: Option<&Path>, default: bool) 
     crate::enforce_store_guard(&path);
     let mut peer = remote::connect(&location, false)?;
     // The index of the new store is built on its first read.
-    let report = exchange::clone(&path, peer.as_mut(), "origin", &ReportConflicts)?;
+    let report = exchange::clone(&path, peer.as_mut(), "origin")?;
     let global = user_config::global_config_path()?;
     user_config::config_set(
         &global,

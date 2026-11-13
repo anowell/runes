@@ -5,11 +5,8 @@
 use pijul_core as pc;
 use runes_core::engine::{Author, ChangeHash, ChangeMeta, Engine, StoreId};
 use runes_core::exchange::wire::{self, read_frame, write_frame, Wire};
-use runes_core::exchange::{
-    self, Peer, PostApply, PutReport, ReportConflicts, Server, PROTOCOL_MAX,
-};
+use runes_core::exchange::{self, Peer, PutReport, Server, PROTOCOL_MAX};
 use runes_core::layout;
-use std::cell::RefCell;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -35,7 +32,7 @@ impl TempStore {
     }
 
     fn server(&self) -> Server {
-        Server::new(&self.root, false, Box::new(ReportConflicts))
+        Server::new(&self.root, false)
     }
 
     /// A server past `hello`, as a client would find it.
@@ -110,7 +107,7 @@ fn pair(name: &str) -> (TempStore, TempStore) {
 }
 
 fn pull(to: &TempStore, from: &TempStore) -> exchange::PullReport {
-    exchange::pull(&to.engine, &mut from.server(), "test", &ReportConflicts).unwrap()
+    exchange::pull(&to.engine, &mut from.server(), "test").unwrap()
 }
 
 fn push(from: &TempStore, to: &TempStore) -> exchange::PushReport {
@@ -204,7 +201,7 @@ fn exchange_refuses_a_different_store() {
     let msg = frames[0]["error"].as_str().unwrap();
     assert!(msg.contains("different stores"), "{msg}");
     let other = TempStore::new("store-id-c", &store_id(9));
-    let err = exchange::pull(&other.engine, &mut a.server(), "t", &ReportConflicts)
+    let err = exchange::pull(&other.engine, &mut a.server(), "t")
         .unwrap_err()
         .to_string();
     assert!(err.contains("different stores"), "{err}");
@@ -455,74 +452,72 @@ fn exchange_refuses_path_traversal() {
 }
 
 #[test]
-fn push_into_store_with_draft_keeps_draft() {
+fn push_into_store_with_draft_folds_it() {
     let (a, b) = pair("draft");
     let x = b.new_rune("hhhhh", "base");
     pull(&a, &b);
     a.edit(&x, "theirs");
-    let draft = rune("hhhhh", "my unrecorded edit");
+    // b's unrecorded edit sets the status: no line in common with a's.
+    let draft = b.read(&x).replace("status \"todo\"", "status \"wip\"");
     fs::write(b.root.join(&x), &draft).unwrap();
     let p = push(&a, &b);
     assert_eq!(p.report.drafts_kept, vec![x.clone()]);
-    assert_eq!(b.read(&x), draft, "the draft is untouched");
     assert_eq!(b.engine.recorded_text(&x).unwrap().unwrap(), a.read(&x));
+    let folded = b.read(&x);
+    assert!(
+        folded.contains("status \"wip\"") && folded.contains("theirs"),
+        "{folded}"
+    );
+    assert!(
+        b.engine.is_modified(&x).unwrap(),
+        "the draft stays unrecorded"
+    );
     assert_eq!(a.changes(), b.changes());
 }
 
-/// A pulled change to a file with a local draft must never be undone
-/// silently when the draft is recorded later: recording it is refused until
-/// the draft is accepted over the pulled text, discarded, or made to
-/// include it.
+/// A pulled change to a file with a local draft is never undone when the
+/// draft is recorded later (rn-esd review, rn-ghj): the pull folds the
+/// draft on top of the pulled text, so recording it keeps both. A draft
+/// that overlaps the pulled text keeps conflict markers in the draft only.
 #[test]
-fn recording_a_draft_behind_a_pull_is_refused() {
+fn a_draft_behind_a_pull_is_folded_and_records_without_undoing() {
     let (a, b) = pair("behind");
     let x = a.new_rune("ggggg", "base");
     pull(&b, &a);
     a.edit(&x, "pulled edit");
-    let draft = rune("ggggg", "my draft");
+    let draft = b.read(&x).replace("status \"todo\"", "status \"wip\"");
     fs::write(b.root.join(&x), &draft).unwrap();
     let p = pull(&b, &a);
     assert_eq!(p.outcome.applied.drafts_kept, vec![x.clone()]);
-    assert_eq!(b.read(&x), draft);
-    let lock = b.engine.lock_write().unwrap();
-    let err = b
-        .engine
-        .record(&lock, std::slice::from_ref(&x), &meta("mine"))
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("changed underneath"), "{err}");
     assert_eq!(b.engine.recorded_text(&x).unwrap().unwrap(), a.read(&x));
-    assert_eq!(b.engine.drafts_behind().unwrap(), vec![x.clone()]);
-    // Folding the pulled text into the draft by hand, then accepting it,
-    // records the result.
-    let merged = rune("ggggg", "pulled edit\n\nmy draft");
-    fs::write(b.root.join(&x), &merged).unwrap();
-    b.engine
-        .accept_drafts_behind(&lock, std::slice::from_ref(&x))
-        .unwrap();
+    let lock = b.engine.lock_write().unwrap();
     b.engine
         .record(&lock, std::slice::from_ref(&x), &meta("mine"))
         .unwrap()
         .unwrap();
-    assert_eq!(b.engine.recorded_text(&x).unwrap().unwrap(), merged);
-    assert!(b.engine.drafts_behind().unwrap().is_empty());
-
-    // A draft that ends up equal to the pulled text clears on its own.
     drop(lock);
-    pull(&a, &b);
-    a.edit(&x, "second pulled edit");
-    fs::write(b.root.join(&x), rune("ggggg", "another draft")).unwrap();
-    pull(&b, &a);
-    assert_eq!(b.engine.drafts_behind().unwrap(), vec![x.clone()]);
-    fs::write(b.root.join(&x), a.read(&x)).unwrap();
-    let lock = b.engine.lock_write().unwrap();
-    assert_eq!(
-        b.engine
-            .record(&lock, std::slice::from_ref(&x), &meta("noop"))
-            .unwrap(),
-        None
+    let recorded = b.engine.recorded_text(&x).unwrap().unwrap();
+    assert!(
+        recorded.contains("pulled edit") && recorded.contains("status \"wip\""),
+        "{recorded}"
     );
-    assert!(b.engine.drafts_behind().unwrap().is_empty());
+    pull(&a, &b);
+    assert_eq!(a.read(&x), recorded, "the pulled edit survived the record");
+
+    // An overlapping draft: markers in the draft, the recorded text is the
+    // pulled one.
+    a.edit(&x, "second pulled edit");
+    let mine = rune("ggggg", "another draft").replace("status \"todo\"", "status \"wip\"");
+    fs::write(b.root.join(&x), &mine).unwrap();
+    let p = pull(&b, &a);
+    assert_eq!(p.outcome.applied.drafts_kept, vec![x.clone()]);
+    assert_eq!(b.engine.recorded_text(&x).unwrap().unwrap(), a.read(&x));
+    let folded = b.read(&x);
+    assert!(
+        folded.contains("another draft") && folded.contains("second pulled edit"),
+        "{folded}"
+    );
+    assert!(folded.contains(">>>>>>>"), "{folded}");
 }
 
 #[test]
@@ -575,62 +570,62 @@ fn same_bucket_on_two_replicas_dedupes_over_exchange() {
     assert_eq!(dirs.len(), 1);
 }
 
-/// (changes applied, files touched, files in conflict) of one call.
-type Call = (Vec<ChangeHash>, Vec<PathBuf>, Vec<PathBuf>);
-
-/// A resolver stand-in: records what it was called with.
-struct StubResolver {
-    calls: RefCell<Vec<Call>>,
-}
-
-impl PostApply for StubResolver {
-    fn after_apply(
-        &self,
-        engine: &Engine,
-        _lock: &runes_core::engine::WriteLock,
-        applied: &runes_core::engine::Applied,
-    ) -> runes_core::Result<Vec<PathBuf>> {
-        // Runs with the batch committed and the lock held.
-        assert!(engine.lacks(&applied.applied).unwrap().is_empty());
-        self.calls.borrow_mut().push((
-            applied.applied.clone(),
-            applied.paths.clone(),
-            applied.conflicts.clone(),
-        ));
-        Ok(Vec::new())
-    }
-}
-
+/// A pull runs merge's post-apply step on the batch (rn-ghj, rn-zzo):
+/// concurrent status edits are settled by a Runes resolution that both
+/// replicas build byte for byte (so the second pull builds nothing), and a
+/// prose conflict is reported with its prompt.
 #[test]
 fn pull_runs_resolvers() {
     let (a, b) = pair("resolver");
     let x = a.new_rune("mmmmm", "base");
+    let y = a.new_rune("nnnnn", "base");
     pull(&b, &a);
     let c = TempStore::new("resolver-c", &store_id(7));
     pull(&c, &a);
-    c.edit(&x, "third");
-    a.edit(&x, "theirs");
-    b.edit(&x, "mine");
-    let stub = StubResolver {
-        calls: RefCell::new(Vec::new()),
+    let status = |s: &TempStore, rel: &Path, to: &str| {
+        let text = s
+            .read(rel)
+            .replace("status \"todo\"", &format!("status \"{to}\""));
+        fs::write(s.root.join(rel), text).unwrap();
+        let lock = s.engine.lock_write().unwrap();
+        s.engine
+            .record(&lock, &[rel.to_path_buf()], &meta("status"))
+            .unwrap();
     };
-    let r = exchange::pull(&b.engine, &mut a.server(), "test", &stub).unwrap();
-    let calls = stub.calls.borrow();
-    assert_eq!(calls.len(), 1);
-    let (applied, paths, conflicts) = &calls[0];
-    assert_eq!(applied, &r.outcome.applied.applied);
-    assert_eq!(applied.len(), 1);
-    assert_eq!(paths, &vec![x.clone()]);
-    assert_eq!(
-        conflicts,
-        &vec![x.clone()],
-        "a prose conflict on both sides"
+    status(&a, &x, "wip");
+    status(&b, &x, "closed");
+    let r = pull(&b, &a);
+    assert_eq!(r.outcome.applied.merge.report.resolutions.len(), 1);
+    assert!(r.outcome.conflicts.is_empty(), "{:?}", r.outcome.conflicts);
+    assert!(b.engine.conflicted(None).unwrap().is_empty());
+    let r = pull(&a, &b);
+    assert!(
+        r.outcome.applied.merge.report.resolutions.is_empty(),
+        "the resolution arrived; none is built again"
     );
-    // The stub resolved nothing but said so: no conflicts reported.
-    assert!(r.outcome.conflicts.is_empty());
-    // The default hook reports it.
-    let r = exchange::pull(&c.engine, &mut a.server(), "test", &ReportConflicts).unwrap();
-    assert_eq!(r.outcome.conflicts, vec![x.clone()]);
+    assert_eq!(a.read(&x), b.read(&x));
+    assert_eq!(a.changes(), b.changes());
+    // Prose on y, three ways.
+    c.edit(&y, "third");
+    a.edit(&y, "theirs");
+    b.edit(&y, "mine");
+    let r = pull(&b, &a);
+    assert_eq!(r.outcome.conflicts, vec![y.clone()]);
+    let prose: Vec<_> = r
+        .outcome
+        .applied
+        .merge
+        .report
+        .conflicts
+        .iter()
+        .filter(|c| c.area == runes_core::merge::Area::Prose)
+        .collect();
+    assert_eq!(prose.len(), 1, "{:?}", r.outcome.applied.merge.report);
+    assert!(
+        prose[0].prompt.contains("To resolve"),
+        "{}",
+        prose[0].prompt
+    );
 }
 
 #[test]
@@ -697,7 +692,7 @@ fn hints_skip_what_was_seen() {
     .save(&b.root, "test")
     .unwrap();
     let x = a.new_rune("ppppp", "two");
-    let res = exchange::pull(&b.engine, &mut a.server(), "test", &ReportConflicts);
+    let res = exchange::pull(&b.engine, &mut a.server(), "test");
     assert!(res.is_err() || b.root.join(&x).exists());
 }
 
@@ -962,7 +957,6 @@ fn a_conflicted_rune_keeps_receiving() {
     );
     assert!(b.read(&x).contains("later from a"));
     assert_eq!(b.read(&y), a.read(&y));
-    assert!(b.engine.drafts_behind().unwrap().is_empty());
     assert_eq!(b.engine.standing_conflicts().unwrap(), vec![x.clone()]);
     // Nothing new: still reported.
     assert_eq!(b.engine.standing_conflicts().unwrap(), vec![x.clone()]);
@@ -1213,7 +1207,7 @@ fn a_truncated_change_file_is_repaired_by_pull() {
         "{}-clone",
         b.root.file_name().unwrap().to_string_lossy()
     ));
-    let cloned = exchange::clone(&target, &mut b.server(), "b", &ReportConflicts);
+    let cloned = exchange::clone(&target, &mut b.server(), "b");
     assert!(cloned.is_err());
     assert!(!target.exists());
     let report = pull(&b, &a);
@@ -1390,6 +1384,56 @@ fn a_pull_into_a_filled_bucket_outputs_the_bucket_once() {
     assert_eq!(b.engine.recorded_text(&old[0]).unwrap().unwrap(), draft);
 }
 
+/// A pull into a bucket holding a draft of a rune the batch also edits:
+/// the bucket is still output once as a group (the draft is not written),
+/// the draft is folded on top by merge's post-apply step, and the tree
+/// stays as the graph has it, so the next pull into that bucket takes the
+/// group output again (the fold does not defeat its precondition).
+#[test]
+fn a_pull_into_a_bucket_holding_a_draft_folds_it_and_keeps_group_output() {
+    let (a, b) = pair("group-fold");
+    let old: Vec<PathBuf> = ["gf001", "gf002", "gf003", "gf004"]
+        .iter()
+        .map(|s| a.new_rune(s, "base"))
+        .collect();
+    pull(&b, &a);
+    let bucket = old[0].parent().unwrap().to_path_buf();
+    let draft = b.read(&old[1]).replace("status \"todo\"", "status \"wip\"");
+    fs::write(b.root.join(&old[1]), &draft).unwrap();
+    a.edit(&old[1], "edited over there");
+    a.edit(&old[2], "edited too");
+    let new: Vec<PathBuf> = ["gg001", "gg002"]
+        .iter()
+        .map(|s| a.new_rune(s, "new"))
+        .collect();
+    let r = pull(&b, &a);
+    assert_eq!(r.outcome.applied.outputs, vec![(bucket.clone(), true)]);
+    assert_eq!(r.outcome.applied.drafts_kept, vec![old[1].clone()]);
+    let folded = b.read(&old[1]);
+    assert!(
+        folded.contains("status \"wip\"") && folded.contains("edited over there"),
+        "{folded}"
+    );
+    assert_eq!(
+        b.engine.recorded_text(&old[1]).unwrap().unwrap(),
+        a.read(&old[1])
+    );
+    for p in new.iter().chain([&old[2]]) {
+        assert_eq!(b.read(p), a.read(p), "{}", p.display());
+    }
+    // The next batch into the bucket: a group output again.
+    let later: Vec<PathBuf> = ["gh001", "gh002", "gh003"]
+        .iter()
+        .map(|s| a.new_rune(s, "later"))
+        .collect();
+    let r = pull(&b, &a);
+    assert_eq!(r.outcome.applied.outputs, vec![(bucket, true)]);
+    assert_eq!(b.read(&old[1]), folded, "the folded draft is untouched");
+    for p in &later {
+        assert_eq!(b.read(p), a.read(p));
+    }
+}
+
 /// A kept draft of a new file (an untracked file where a pulled rune
 /// lands) is in the graph but not the tree: a later batch into that bucket
 /// is output file by file, so the draft is neither overwritten nor tracked.
@@ -1453,7 +1497,7 @@ fn a_clone_writes_change_files_in_place_and_leaves_no_temporaries() {
     }
     let to = a.root.with_extension("clone");
     let _ = fs::remove_dir_all(&to);
-    exchange::clone(&to, &mut a.server(), "origin", &ReportConflicts).unwrap();
+    exchange::clone(&to, &mut a.server(), "origin").unwrap();
     let cloned = Engine::open(&to).unwrap();
     assert_eq!(cloned.checkout().unwrap(), a.engine.checkout().unwrap());
     let incoming = to.join(".pijul").join("runes-incoming");

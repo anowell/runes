@@ -178,14 +178,37 @@ pub(crate) fn refuse_amended(engine: &Engine, hashes: &[ChangeHash]) -> Result<(
     for h in hashes {
         let h = raw::pijul_hash(*h);
         let change = e!("read change", engine.raw_changes().get_change(&h))?;
-        if !change.hashed.replaces_chain().is_empty() {
-            return Err(Error::new(format!(
-                "change {} amends others (replaces); Runes does not apply amended changes, nothing was applied",
-                h.to_base32()
-            )));
-        }
+        refuse_if_amended(&change, &h)?;
     }
     Ok(())
+}
+
+/// [`refuse_amended`] for one change already read (the exchange's receive
+/// check calls it beside the store allow-rule, before anything is written).
+pub(crate) fn refuse_if_amended(change: &pc::change::Change, h: &Hash) -> Result<()> {
+    if change.hashed.replaces_chain().is_empty() {
+        return Ok(());
+    }
+    Err(Error::new(format!(
+        "change {} amends others (replaces); Runes does not apply amended changes, nothing was applied",
+        h.to_base32()
+    )))
+}
+
+/// Before an exchange applies a batch itself: mark the store, at the log
+/// position the batch starts at, so that a crash between the apply and
+/// [`after_apply`] is finished by the next write lock ([`repair`]).
+/// Returns the position.
+pub(crate) fn begin_apply(engine: &Engine) -> Result<u64> {
+    let from = log_len(engine)?;
+    write_marker(engine, from)?;
+    Ok(from)
+}
+
+/// The batch marked by [`begin_apply`] never reached the channel (it was
+/// refused): drop the mark.
+pub(crate) fn abandon_apply(engine: &Engine) {
+    remove_marker(engine);
 }
 
 fn log_len(engine: &Engine) -> Result<u64> {
@@ -544,6 +567,10 @@ fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
             let graph = graph_path(engine, &txn, &channel, v)?;
             let dir = new_dirs.contains(&v) || tree.as_ref().is_some_and(|(_, d)| *d);
             let (new, name_conflict) = match graph {
+                // The store's root directory (its inode is the store root
+                // change's): touched by every top-level addition, never
+                // written.
+                Some((p, _)) if p.is_empty() => continue,
                 Some((p, c)) => (Some(p), c),
                 None => (None, false),
             };
