@@ -180,7 +180,11 @@ the author entry is `{key, email, name}`, inside the change hash, so the
 email in it cannot later be removed from history. Before your first change
 from a machine, the store records `.runes/keys/<key>-<person tag>.kdl` naming
 you and the machine; that is how `log` maps a key to a person, one file per
-machine and person.
+machine and person. The machine is a random label kept in
+`$RUNES_HOME/machine` (edit it to choose another), never the host name
+(`cli/tests/identity.rs::shared_history_names_neither_host_nor_account`).
+An agent's entry carries a session id: `RUNES_SESSION` (`[A-Za-z0-9._-]`, at
+most 64), else one per agent process that ends at the next 00:00 UTC.
 
 What `log` and `show` print as the author is a claim, not a proof, unless the
 line says `(signed)`. Changes are recorded unsigned; signing (an SSHSIG over

@@ -1,7 +1,7 @@
 //! Who the CLI records as a change's authors, and how it shows them
 //! (rn-a2j, rn-zoy). The model is in `runes_core::authorship`.
 
-use runes_core::authorship::keys::{load_claims, machine_name, KeyClaim, PersonKeys, CLAIMS_DIR};
+use runes_core::authorship::keys::{load_claims, machine_label, KeyClaim, PersonKeys, CLAIMS_DIR};
 use runes_core::authorship::{self, session, sshsig::PublicKey};
 use runes_core::config::Store;
 use runes_core::engine::{
@@ -94,12 +94,12 @@ fn claim_group(
     if !full.exists() {
         let claim = KeyClaim {
             person: person.canonical(),
-            machine: machine_name(),
+            machine: machine_label(&runes_home()?)?,
         };
         fs::write(&full, claim.render(key))?;
     }
     let meta = ChangeMeta {
-        message: format!("Key of {} on {}", person.canonical(), machine_name()),
+        message: format!("Key of {}", person.canonical()),
         authors: authors.to_vec(),
         batch: None,
     };

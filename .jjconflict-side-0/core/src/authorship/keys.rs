@@ -9,7 +9,8 @@
 //! - Each store holds one file per key, `.runes/keys/<key, base32>.kdl`,
 //!   naming the person and the machine. A person with several machines has
 //!   several files; two machines adding theirs at once touch different
-//!   files, so their changes never conflict. The file is a claim, not a
+//!   files, so their changes never conflict. The machine is a random label
+//!   ([`machine_label`]), never the host name. The file is a claim, not a
 //!   proof: anyone who can record can write one.
 
 use super::sshsig::{self, put_string, PublicKey, Reader, SecretKey, KEY_TYPE};
@@ -495,23 +496,37 @@ fn backed_claim(
     backed.then_some((b64, claim))
 }
 
-/// This machine's name, for key claims: the host name without `.local`.
-pub fn machine_name() -> String {
-    #[cfg(unix)]
-    {
-        let mut buf = [0u8; 256];
-        // SAFETY: gethostname writes at most `len` bytes into `buf`.
-        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-        if rc == 0 {
-            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            let name = String::from_utf8_lossy(&buf[..end]).to_string();
-            let name = name.trim_end_matches(".local").to_string();
-            if !name.is_empty() {
-                return name;
-            }
+/// This machine's label for key claims: a random name made once and kept in
+/// `$RUNES_HOME/machine` (edit the file to choose another). Never the host
+/// name, which often carries the user's name and would enter shared,
+/// permanent history (rn-zoy review finding 12).
+pub fn machine_label(runes_home: &Path) -> Result<String> {
+    let path = runes_home.join("machine");
+    if let Ok(text) = fs::read_to_string(&path) {
+        let label = text.trim();
+        if !label.is_empty() {
+            super::check_field("the machine label", label)?;
+            return Ok(label.to_string());
         }
     }
-    "unknown".to_string()
+    fs::create_dir_all(runes_home)?;
+    let bytes: [u8; 5] = sshsig::random()?;
+    let label = format!(
+        "machine-{}",
+        data_encoding::BASE32_NOPAD.encode(&bytes).to_lowercase()
+    );
+    let tmp = unique_tmp(&path);
+    fs::write(&tmp, format!("{label}\n"))?;
+    let linked = fs::hard_link(&tmp, &path);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(label),
+        // Another process made it first: use theirs.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(fs::read_to_string(&path)?.trim().to_string())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn kdl_string(value: &str) -> String {
@@ -656,6 +671,21 @@ mod tests {
         ] {
             assert_eq!(KeyClaim::parse(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn machine_label_is_random_and_kept() {
+        let home = temp_dir("machine");
+        let label = machine_label(&home).unwrap();
+        assert!(
+            label.starts_with("machine-") && label.len() == 16,
+            "{label}"
+        );
+        assert_eq!(machine_label(&home).unwrap(), label);
+        let other = temp_dir("machine2");
+        assert_ne!(machine_label(&other).unwrap(), label);
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(other);
     }
 
     #[test]

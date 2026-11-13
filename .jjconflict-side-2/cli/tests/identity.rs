@@ -610,6 +610,48 @@ fn control_characters_are_refused_and_escaped() {
     assert!(log.contains("peer change"), "{log}");
 }
 
+/// Review rn-zoy finding 12: nothing a first change on a machine puts in
+/// shared history names the host or the local user account.
+#[test]
+fn shared_history_names_neither_host_nor_account() {
+    let home = Home::new("no-host");
+    home.new_rune(&user(ANA), "First on this machine");
+    home.new_rune(&[("CLAUDECODE", "1"), ("RUNES_USER", ANA)], "By an agent");
+    let host = Command::new("hostname").output().unwrap();
+    let host = String::from_utf8_lossy(&host.stdout).trim().to_string();
+    let short = host
+        .trim_end_matches(".local")
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let account = std::env::var("USER").unwrap_or_default();
+    let needles: Vec<String> = [host, short, account]
+        .into_iter()
+        .filter(|n| n.len() >= 4)
+        .collect();
+    assert!(!needles.is_empty(), "nothing to look for");
+    let engine = Engine::open(&home.store).unwrap();
+    let mut all = Vec::new();
+    for info in engine.log(1000, true).unwrap() {
+        all.push(format!("{:?}", info.authors));
+        all.push(info.message.clone());
+        for path in &info.paths {
+            all.push(path.clone());
+            if let Ok(text) = fs::read_to_string(home.store.join(path)) {
+                all.push(text);
+            }
+        }
+    }
+    let text = all.join("\n").to_lowercase();
+    for needle in &needles {
+        assert!(
+            !text.contains(&needle.to_lowercase()),
+            "{needle:?} found in:\n{text}"
+        );
+    }
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {

@@ -6,10 +6,17 @@
 //! Measured in Claude Code (2026-11-13): each tool call runs `runes` under a
 //! fresh `zsh` whose parent is the long-lived `claude` process, so the
 //! parent process changes on every call and the first non-shell ancestor
-//! does not. The id is kept in `$RUNES_HOME/sessions/<pid>-<start time>`;
-//! the start time keeps a reused pid from inheriting an old session. Where
-//! the process table cannot be read (not macOS or Linux), every process is
-//! its own session.
+//! does not. The id is kept in `$RUNES_HOME/sessions/<pid>-<start
+//! time>-<day>`; the start time keeps a reused pid from inheriting an old
+//! session. Where the process table cannot be read (not macOS or Linux),
+//! every process is its own session.
+//!
+//! Lifetime (Decided): a session lasts as long as its agent process, and at
+//! most until the next 00:00 UTC, when a long-lived agent process starts a
+//! new one. So one id never links more than a day of changes. Every
+//! subagent of one agent process shares its session (Not shown otherwise:
+//! the anchor cannot tell them apart). Session files older than a week are
+//! removed.
 
 use super::sshsig;
 use crate::Result;
@@ -44,8 +51,41 @@ pub fn session_id(runes_home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Re
         }
     }
     match agent_process() {
-        Some((pid, start)) => anchored(&runes_home.join("sessions"), &format!("{pid}-{start}")),
+        Some((pid, start)) => {
+            let day = now_secs() / DAY;
+            let dir = runes_home.join("sessions");
+            sweep(&dir);
+            anchored(&dir, &format!("{pid}-{start}-{day}"))
+        }
         None => new_id(),
+    }
+}
+
+const DAY: u64 = 86_400;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// Remove session files older than a week (best effort).
+fn sweep(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let week = std::time::Duration::from_secs(7 * DAY);
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > week);
+        if old {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -63,7 +103,7 @@ fn anchored(dir: &Path, name: &str) -> Result<String> {
             return Ok(id.trim().to_string());
         }
     }
-    fs::create_dir_all(dir)?;
+    create_private_dir(dir)?;
     let id = new_id()?;
     let tmp = dir.join(format!(
         ".{name}.tmp-{}-{:?}",
@@ -80,6 +120,22 @@ fn anchored(dir: &Path, name: &str) -> Result<String> {
         }
         Err(e) => Err(e.into()),
     }
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    Ok(())
 }
 
 /// (pid, start time) of the nearest ancestor that is not a shell.
