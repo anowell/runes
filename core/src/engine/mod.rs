@@ -1460,6 +1460,26 @@ impl Engine {
         Ok(out)
     }
 
+    /// `hash` as a revision of `path`: a change of a multi-rune commit that
+    /// does not touch the file stands for the file's own change in the same
+    /// commit (the store log shows such a commit as one entry), if it has
+    /// one. Any other change is returned as is.
+    pub fn change_for_file(&self, path: &Path, hash: ChangeHash) -> Result<ChangeHash> {
+        let history = self.history_ids(path)?;
+        if history.iter().any(|(_, h)| *h == hash.0) {
+            return Ok(hash);
+        }
+        let Some(batch) = self.info(hash.0, false)?.batch else {
+            return Ok(hash);
+        };
+        for (_, h) in history.iter().rev() {
+            if self.info(*h, false)?.batch.as_deref() == Some(batch.as_str()) {
+                return Ok(ChangeHash(*h));
+            }
+        }
+        Ok(hash)
+    }
+
     /// Resolve a change hash or unique prefix of one.
     pub fn resolve_change(&self, prefix: &str) -> Result<ChangeHash> {
         let (txn, _) = self.read_txn()?;

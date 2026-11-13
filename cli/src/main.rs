@@ -684,9 +684,17 @@ fn resolve_revision(store: &Store, revision: &str) -> Result<ChangeHash> {
     engine_for(store)?.resolve_change(revision)
 }
 
+/// `revision` as a revision of the rune at `rel_path`: a multi-rune
+/// commit's revision (one entry in the store log) reads the rune's own
+/// change of that commit.
+fn rune_revision(store: &Store, rel_path: &Path, revision: &str) -> Result<ChangeHash> {
+    let hash = resolve_revision(store, revision)?;
+    engine_for(store)?.change_for_file(rel_path, hash)
+}
+
 /// The file's text as of `revision` (inclusive), empty if it did not exist.
 fn file_at_revision(store: &Store, rel_path: &Path, revision: &str) -> Result<String> {
-    let hash = resolve_revision(store, revision)?;
+    let hash = rune_revision(store, rel_path, revision)?;
     Ok(engine_for(store)?
         .file_at(rel_path, hash, true)?
         .unwrap_or_default())
@@ -694,7 +702,7 @@ fn file_at_revision(store: &Store, rel_path: &Path, revision: &str) -> Result<St
 
 /// The file's text just before `revision`, empty if it did not exist.
 fn file_before_revision(store: &Store, rel_path: &Path, revision: &str) -> Result<String> {
-    let hash = resolve_revision(store, revision)?;
+    let hash = rune_revision(store, rel_path, revision)?;
     Ok(engine_for(store)?
         .file_at(rel_path, hash, false)?
         .unwrap_or_default())
@@ -3073,7 +3081,7 @@ fn run_show(args: ShowArgs) -> Result<()> {
             let rel_path = path
                 .strip_prefix(&store.path)
                 .map_err(|e| Error::new(e.to_string()))?;
-            let hash = resolve_revision(&store, revision)?;
+            let hash = rune_revision(&store, rel_path, revision)?;
             let annotated = engine_for(&store)?
                 .annotate(rel_path, Some(hash))?
                 .ok_or_else(|| Error::new(format!("{} did not exist at {revision}", args.id)))?;
@@ -4938,7 +4946,7 @@ fn run_restore(args: RestoreArgs) -> Result<()> {
     let rel_path = path
         .strip_prefix(&store.path)
         .map_err(|e| Error::new(e.to_string()))?;
-    let hash = resolve_revision(&store, &revision)?;
+    let hash = rune_revision(&store, rel_path, &revision)?;
     let contents = engine_for(&store)?
         .file_at(rel_path, hash, true)?
         .ok_or_else(|| {

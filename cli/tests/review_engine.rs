@@ -431,6 +431,35 @@ fn a_concurrent_comment_keeps_the_open_editors_draft() {
     assert!(err.contains("Your edits are saved in:"), "{err}");
 }
 
+/// Finding 10: the store log shows a multi-rune commit as one entry with
+/// one revision; that revision reads each rune's own change of the commit.
+#[test]
+fn a_batch_revision_reads_each_runes_own_change() {
+    let s = setup("batch-revision");
+    let a = s.new_rune("Alpha");
+    let b = s.new_rune("Beta");
+    for (id, line) in [(&a, "ALPHA EDIT"), (&b, "BETA EDIT")] {
+        let path = s.file(id);
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            text.replace("## Description\n", &format!("## Description\n\n{line}\n")),
+        )
+        .unwrap();
+    }
+    s.ok(&["commit", "--store", "test", "-m", "both"]);
+    let out = s.ok(&["log", "--all", "--json", "--no-pager"]);
+    let json: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    let revision = json[0]["revision"].as_str().unwrap().to_string();
+    for (id, line) in [(&a, "ALPHA EDIT"), (&b, "BETA EDIT")] {
+        let target = format!("test:{id}");
+        let diff = s.ok(&["diff", &target, "-r", &revision]);
+        assert!(diff.contains(&format!("+{line}")), "{id}: {diff}");
+        let shown = s.ok(&["show", &target, "--revision", &revision]);
+        assert!(shown.contains(line), "{id}: {shown}");
+    }
+}
+
 /// Finding 9: a writer behind a stuck lock holder gives up with an error
 /// naming the holder, instead of waiting forever in silence.
 #[test]
