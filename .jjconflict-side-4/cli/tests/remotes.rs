@@ -487,7 +487,14 @@ fn pulled_change_under_a_draft_is_never_undone_silently() {
     assert!(err.contains("changed underneath"), "{err}");
     // Folding the pulled change in by hand, then accepting, records both.
     b.edit(&shared, "status \"todo\"", "status \"wip\"", true);
-    b.ok(&["commit", &format!("s:{shared}"), "--over-pulled"]);
+    let out = b.run(&["commit", &format!("s:{shared}"), "--over-pulled"]);
+    assert!(out.status.success());
+    // What recording removes from the recorded text is named, never silent.
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("warning: --over-pulled: recording") && err.contains("  - "),
+        "{err}"
+    );
     let text = fs::read_to_string(b.rune_file(&shared)).unwrap();
     assert!(
         text.contains("status \"wip\"") && text.contains("my draft"),

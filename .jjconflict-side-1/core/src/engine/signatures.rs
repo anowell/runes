@@ -97,10 +97,10 @@ fn signature_of(change: &Change) -> Option<std::result::Result<&str, ()>> {
 }
 
 /// Judge `change`, whose hash is `hash` (already checked).
-fn verdict(change: &Change, hash: &pc::Hash, known: &KnownKeys) -> Verdict {
+fn verdict(change: &Change, hash: &pc::Hash, known: &KnownKeys, epoch_year: i16) -> Verdict {
     let runes = Author::runes().to_pijul();
     if change.hashed.header.authors.contains(&runes) {
-        return if super::is_genuine_bookkeeping(change, hash) {
+        return if super::is_genuine_bookkeeping(change, hash, epoch_year) {
             Verdict::Bookkeeping
         } else {
             Verdict::Invalid(Invalid::NotBookkeeping)
@@ -180,10 +180,17 @@ pub(crate) fn same_email(a: &str, b: &str) -> bool {
 /// The file is read once and parsed by [`change_file::parse`], which checks
 /// its header before decoding it and hashes it again, so a change altered
 /// after signing is [`Invalid::Tampered`] and a file that is not a change at
-/// all is [`Invalid::Malformed`], whatever its signature says.
-pub fn verify_change_file(path: &Path, hash: ChangeHash, known: &KnownKeys) -> Result<Verdict> {
+/// all is [`Invalid::Malformed`], whatever its signature says. A change
+/// authored `runes` is judged as bookkeeping of a store of epoch
+/// `epoch_year`.
+pub fn verify_change_file(
+    path: &Path,
+    hash: ChangeHash,
+    known: &KnownKeys,
+    epoch_year: i16,
+) -> Result<Verdict> {
     Ok(match change_file::read(path, &hash.0)? {
-        Ok(change) => verdict(&change, &hash.0, known),
+        Ok(change) => verdict(&change, &hash.0, known, epoch_year),
         Err(ChangeFileError::Tampered) => Verdict::Invalid(Invalid::Tampered),
         Err(ChangeFileError::Malformed(why)) => {
             Verdict::Invalid(Invalid::Malformed(format!("change file: {why}")))
@@ -254,7 +261,8 @@ impl Engine {
 
     /// Verify change `hash` of this store.
     pub fn verify(&self, hash: ChangeHash, known: &KnownKeys) -> Result<Verdict> {
-        verify_change_file(&self.change_file(hash), hash, known)
+        let epoch_year = self.store_id()?.epoch_year;
+        verify_change_file(&self.change_file(hash), hash, known, epoch_year)
     }
 
     /// Sign each of `hashes` that was recorded in this store (a change that
@@ -441,7 +449,7 @@ mod tests {
         let path = s.root.join("moved.change");
         fs::write(&path, &bytes).unwrap();
         assert_eq!(
-            verify_change_file(&path, new_hash, &known(&key)).unwrap(),
+            verify_change_file(&path, new_hash, &known(&key), 2026).unwrap(),
             Verdict::Invalid(Invalid::BadSignature)
         );
     }

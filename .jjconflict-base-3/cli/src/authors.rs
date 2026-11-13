@@ -15,9 +15,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Timestamp of the changes that create `.runes/keys`: 2026-01-01T00:00:00Z,
-/// fixed so every replica makes the same change.
-const CLAIMS_DIR_TIMESTAMP: i64 = 1_767_225_600;
+use runes_core::engine::store_paths::CLAIMS_DIR_TIMESTAMP;
 
 /// Paths to record as one change, and what the change says.
 type Group = (Vec<PathBuf>, ChangeMeta);

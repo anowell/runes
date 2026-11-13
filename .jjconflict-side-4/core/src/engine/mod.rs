@@ -477,8 +477,12 @@ fn claims_bookkeeping(info: &ChangeInfo) -> bool {
 /// itself (rn-zoy review finding 4): a store root, or a directory change made
 /// by [`Engine::ensure_dir`]. It is rebuilt from what it says (its message,
 /// timestamp, path, dependency, and for a root its store id) and the hashes
-/// compared, so a content change authored `runes` never passes.
-pub(crate) fn is_genuine_bookkeeping(change: &Change, hash: &Hash) -> bool {
+/// compared, so a content change authored `runes` never passes. A directory
+/// change must also be one Runes makes in a store of epoch `epoch_year`:
+/// its path, message and timestamp those [`store_paths::bookkeeping_dir`]
+/// gives (rn-esd review finding 11), so no peer can pass off a directory of
+/// its choosing, or a canonical one at another time, as bookkeeping.
+pub(crate) fn is_genuine_bookkeeping(change: &Change, hash: &Hash, epoch_year: i16) -> bool {
     let header = &change.hashed.header;
     let runes = Author::runes().to_pijul();
     if header.authors != [runes] || !header.message.starts_with(BOOKKEEPING_PREFIX) {
@@ -503,6 +507,10 @@ pub(crate) fn is_genuine_bookkeeping(change: &Change, hash: &Hash) -> bool {
             }],
             [dep],
         ) => {
+            let canonical = store_paths::bookkeeping_dir(path, epoch_year);
+            if canonical != Some((header.message.clone(), header.timestamp.as_second())) {
+                return false;
+            }
             let basename = path.rsplit('/').next().unwrap_or_default();
             // The parent's inode position is whatever the hunk names; the
             // rebuilt change must still match it byte for byte.
@@ -1208,7 +1216,11 @@ impl Engine {
     /// Runes would build it (see [`is_genuine_bookkeeping`]).
     pub fn is_bookkeeping(&self, hash: ChangeHash) -> Result<bool> {
         let change = e!("read change", self.changes.get_change(&hash.0))?;
-        Ok(is_genuine_bookkeeping(&change, &hash.0))
+        Ok(is_genuine_bookkeeping(
+            &change,
+            &hash.0,
+            self.store_id()?.epoch_year,
+        ))
     }
 
     /// The store's id, read back from its root change (the first change of

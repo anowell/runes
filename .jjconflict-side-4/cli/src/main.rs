@@ -1503,6 +1503,39 @@ fn commit_scope(
     Ok(())
 }
 
+/// Before `--over-pulled` records drafts over pulled changes: name each
+/// file and the recorded lines recording it removes, so undoing a pull is
+/// never silent (rn-esd review).
+fn warn_over_pulled(engine: &Engine, store: &Store, chosen: &[PathBuf]) -> Result<()> {
+    for path in chosen {
+        let recorded = engine.recorded_text(path)?;
+        let disk = fs::read_to_string(store.path.join(path)).ok();
+        let diff = engine::FileDiff::new(path, recorded, disk);
+        let removed: Vec<&str> = diff
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter_map(|l| match l {
+                engine::DiffLine::Removed(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        eprintln!(
+            "warning: --over-pulled: recording {} removes {} recorded line(s){}",
+            runes_core::authorship::escape(&path.display().to_string()),
+            removed.len(),
+            if removed.is_empty() { "" } else { ":" }
+        );
+        for line in removed.iter().take(20) {
+            eprintln!("  - {}", runes_core::authorship::escape(line));
+        }
+        if removed.len() > 20 {
+            eprintln!("  ... and {} more", removed.len() - 20);
+        }
+    }
+    Ok(())
+}
+
 fn now_epoch_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4186,6 +4219,7 @@ fn run_commit(args: CommitArgs) -> Result<()> {
             .into_iter()
             .filter(|p| paths.is_empty() || paths.iter().any(|s| p.starts_with(s)))
             .collect();
+        warn_over_pulled(&engine, &store, &chosen)?;
         engine.accept_drafts_behind(&lock, &chosen)?;
     }
     // A single rune names its file; a project or store scope records what

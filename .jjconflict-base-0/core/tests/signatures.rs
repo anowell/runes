@@ -41,7 +41,8 @@ fn public() -> PublicKey {
 #[test]
 fn verify_accepts_pijul_vector() {
     let known: KnownKeys = [(public().to_base64(), "vec@example.invalid".to_string())].into();
-    let verdict = verify_change_file(&data(&format!("{HASH}.change")), hash(), &known).unwrap();
+    let verdict =
+        verify_change_file(&data(&format!("{HASH}.change")), hash(), &known, 2026).unwrap();
     assert_eq!(
         verdict,
         Verdict::Signed {
@@ -228,7 +229,7 @@ fn crafted_change_headers_are_refused() {
         ("truncated body", crafted(|b| b.truncate(b.len() - 20))),
     ];
     for (name, path) in cases {
-        let got = verify_change_file(&path, hash(), &known);
+        let got = verify_change_file(&path, hash(), &known, 2026);
         assert!(
             matches!(got, Ok(Verdict::Invalid(Invalid::Malformed(_)))),
             "{name}: {got:?}"
@@ -278,7 +279,7 @@ fn mutated_change_files_never_panic() {
             }
         }
         fs::write(&path, &bytes).unwrap();
-        let got = std::panic::catch_unwind(|| verify_change_file(&path, hash(), &known));
+        let got = std::panic::catch_unwind(|| verify_change_file(&path, hash(), &known, 2026));
         let got = got.expect("the verifier panicked");
         if let Ok(Verdict::Signed { .. }) = got {
             // Only byte changes outside the hashed content can keep a valid
@@ -309,13 +310,10 @@ fn runes_bookkeeping_author_is_constant() {
             1_767_225_600,
         )
         .unwrap();
+    let (message, secs) =
+        runes_core::engine::store_paths::bookkeeping_dir("proj/0bc", 2026).unwrap();
     engine
-        .ensure_dir(
-            &lock,
-            std::path::Path::new("proj/20260101"),
-            "runes: bucket proj/20260101",
-            1_767_225_600,
-        )
+        .ensure_dir(&lock, std::path::Path::new("proj/0bc"), &message, secs)
         .unwrap();
     drop(lock);
     let mut changes = Vec::new();
@@ -338,7 +336,7 @@ fn runes_bookkeeping_author_is_constant() {
         assert_eq!(authors[0].name, RUNES_AUTHOR);
         assert!(authors[0].email.is_empty() && authors[0].key.is_empty());
         assert_eq!(
-            verify_change_file(path, *hash, &KnownKeys::new()).unwrap(),
+            verify_change_file(path, *hash, &KnownKeys::new(), 2026).unwrap(),
             Verdict::Bookkeeping
         );
     }
@@ -387,5 +385,61 @@ fn forged_bookkeeping_is_shown_and_invalid() {
         engine.verify(forged, &KnownKeys::new()).unwrap(),
         Verdict::Invalid(Invalid::NotBookkeeping)
     );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// rn-esd review finding 11: a directory change built exactly as Runes
+/// builds one, but for a directory Runes would not create, or at another
+/// time or with another message, is not bookkeeping: it is listed in the
+/// log and flagged by `verify`.
+#[test]
+fn bookkeeping_is_only_the_directories_runes_makes() {
+    use runes_core::engine::store_paths::bookkeeping_dir;
+    use runes_core::engine::{Engine, StoreId};
+    let root = std::env::temp_dir().join(format!("runes-forged-dir-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let engine = Engine::init_with_id(&root, &StoreId::new([7; 32], 2026)).unwrap();
+    let lock = engine.lock_write().unwrap();
+    let (msg, secs) = bookkeeping_dir("proj", 2026).unwrap();
+    let genuine = engine
+        .ensure_dir(&lock, std::path::Path::new("proj"), &msg, secs)
+        .unwrap();
+    let (bmsg, bsecs) = bookkeeping_dir("proj/0bc", 2026).unwrap();
+    let forged = [
+        ("evil", "runes: directory evil".to_string(), secs),
+        ("proj/0bd", "runes: bucket proj/0bd".to_string(), bsecs),
+        ("proj/0bc", bmsg.clone(), bsecs + 1),
+        (
+            "proj/_archive",
+            "runes: directory proj/_archive".to_string(),
+            secs,
+        ),
+    ]
+    .map(|(path, msg, secs)| {
+        engine
+            .ensure_dir(&lock, std::path::Path::new(path), &msg, secs)
+            .unwrap()
+    });
+    drop(lock);
+    assert!(engine.is_bookkeeping(genuine).unwrap());
+    assert_eq!(
+        engine.verify(genuine, &KnownKeys::new()).unwrap(),
+        Verdict::Bookkeeping
+    );
+    for h in forged {
+        assert!(!engine.is_bookkeeping(h).unwrap());
+        assert_eq!(
+            engine.verify(h, &KnownKeys::new()).unwrap(),
+            Verdict::Invalid(Invalid::NotBookkeeping)
+        );
+    }
+    let log: Vec<ChangeHash> = engine
+        .log(100, false)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.hash)
+        .collect();
+    assert_eq!(log.len(), 4, "every forged directory is listed");
     let _ = fs::remove_dir_all(&root);
 }
