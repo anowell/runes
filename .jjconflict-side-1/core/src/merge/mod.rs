@@ -1,0 +1,619 @@
+//! Merge protocol v1 (rn-52k, rn-zzo; `docs/merge-protocol.md`).
+//!
+//! After changes from elsewhere are applied, [`resolve`] looks at the rune
+//! files they touched and builds Runes' own resolutions: comment order and
+//! frontmatter fields. Each is one change built by hand with a fixed header
+//! (author `runes`, timestamp the latest input change, message
+//! `runes: resolve <comments|fields> v1`, dependencies and `extra_known`
+//! sorted by hash), so replicas holding the same changes build the same
+//! change and converge. Prose conflicts are not resolved: they are reported
+//! with a prompt a person or agent can act on.
+//!
+//! [`rebuild`] recomputes any `runes`-authored change (root, project,
+//! bucket, resolution) from the inputs it declares, so a peer or server can
+//! accept an unsigned `runes` change only when it rebuilds to the same hash.
+//!
+//! Like the engine, this module names `pijul_core`: it reads the graph and
+//! builds changes, which the engine's typed API does not expose.
+
+mod build;
+mod comments;
+mod fields;
+mod graph;
+mod history;
+#[doc(hidden)]
+pub mod testing;
+
+use crate::engine::raw::{self, RawChannel, RawTxn};
+use crate::engine::{ChangeHash, Engine, StoreId, WriteLock};
+use crate::{Error, Result};
+use build::Outcome;
+use graph::{b32, e, Item, View};
+use history::{FileRef, History};
+use pc::change::Atom;
+use pc::changestore::ChangeStore;
+use pc::pristine::Position;
+use pc::{Hash, MutTxnT, MutTxnTExt};
+use pijul_core as pc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// The merge protocol this build implements. A rule change is a version
+/// bump; a replica never overrides a resolution made by a newer version.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// How many resolve passes one file may take before it is reported as not
+/// settling (a field and a comment resolution need two).
+const MAX_PASSES: usize = 6;
+
+/// What a resolution settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResolutionKind {
+    Fields,
+    Comments,
+}
+
+/// A resolution change built and applied by [`resolve`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resolution {
+    pub path: PathBuf,
+    pub kind: ResolutionKind,
+    pub change: ChangeHash,
+}
+
+/// Where a conflict Runes did not resolve sits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Area {
+    /// Frontmatter the field resolver could not settle (for example the
+    /// root node line `task "rn-x" {` itself in a conflict).
+    Frontmatter,
+    /// Comments the order resolver could not settle (a comment edited or
+    /// removed concurrently, or an order the graph contradicts).
+    Comments,
+    /// The rune's text: always escalated (rn-52k).
+    Prose,
+    /// A resolution made by a newer protocol version touches the file; this
+    /// build leaves the file alone.
+    NewerProtocol,
+}
+
+/// A conflict left for a person or an agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conflict {
+    pub path: PathBuf,
+    /// The rune id the path names, if it names one.
+    pub id: Option<String>,
+    pub area: Area,
+    pub reason: String,
+    /// What to do, with the sides, who wrote each and when.
+    pub prompt: String,
+}
+
+/// What [`resolve`] did and found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub resolutions: Vec<Resolution>,
+    pub conflicts: Vec<Conflict>,
+    /// Files whose working copy held unrecorded edits: the resolution was
+    /// recorded, the file on disk was left as it was (rn-ghj folds drafts).
+    pub drafts_kept: Vec<PathBuf>,
+    /// Rune ids held by more than one file, with the files (never re-IDed
+    /// automatically, rn-4wp decision 3).
+    pub duplicate_ids: Vec<(String, Vec<PathBuf>)>,
+}
+
+impl Report {
+    pub fn is_quiet(&self) -> bool {
+        self.resolutions.is_empty()
+            && self.conflicts.is_empty()
+            && self.drafts_kept.is_empty()
+            && self.duplicate_ids.is_empty()
+    }
+}
+
+/// Resolve the rune files at `paths` (store-relative), after changes from
+/// elsewhere were applied or after a local operation that can create
+/// conflicts. Builds, saves and applies comment and field resolutions,
+/// writes each resolved file to the working copy unless it holds an
+/// unrecorded edit (then the draft stays and is reported), and reports what
+/// is left: prose conflicts, files it would not touch, duplicate ids.
+///
+/// Untracked or deleted paths and files that are not runes are skipped.
+/// Repeating it changes nothing: resolutions are a function of the changes
+/// the store holds.
+pub fn resolve(engine: &Engine, _lock: &WriteLock, paths: &[PathBuf]) -> Result<Report> {
+    let mut report = Report::default();
+    let paths: BTreeSet<PathBuf> = paths.iter().cloned().collect();
+    let mut writes: Vec<(PathBuf, String, String)> = Vec::new();
+    {
+        let (txn, channel) = engine.raw_txn()?;
+        let view = View::new(engine.raw_changes(), &txn, &channel);
+        let mut changed = false;
+        for path in &paths {
+            let Some(v0) = Engine::raw_file_vertex(&txn, &raw::raw_internal(path)?)? else {
+                continue;
+            };
+            if !raw::raw_is_alive(&txn, &channel, v0)? {
+                continue;
+            }
+            let before = view.text(v0)?;
+            let built = resolve_file(&view, path, v0, &mut report)?;
+            if !built.is_empty() {
+                changed = true;
+                writes.push((path.clone(), before, view.text(v0)?));
+            }
+        }
+        if changed {
+            e!("commit", txn.commit())?;
+        }
+    }
+    for (path, before, after) in writes {
+        let full = engine.root().join(&path);
+        match std::fs::read(&full) {
+            Ok(disk) if disk == before.as_bytes() => crate::write_atomic(&full, after)?,
+            _ => report.drafts_kept.push(path),
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for path in &paths {
+        let Some(id) = crate::layout::path_id(path) else {
+            continue;
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let found = crate::layout::resolve(engine.root(), &id)?;
+        if found.len() > 1 {
+            report.duplicate_ids.push((id, found));
+        }
+    }
+    Ok(report)
+}
+
+/// Save `built` to the change files and apply it to the view's channel.
+fn apply(view: &View, built: &mut build::Built) -> Result<()> {
+    let hash = e!(
+        "save resolution",
+        view.changes.save_change(&mut built.change, |_, _| Ok::<
+            _,
+            pc::changestore::filesystem::Error,
+        >(()))
+    )?;
+    if hash != built.hash {
+        return Err(Error::new(
+            "a resolution's saved hash differs from its built hash",
+        ));
+    }
+    e!(
+        "apply resolution",
+        view.txn
+            .write()
+            .apply_change_rec(view.changes, &mut *view.channel.write(), &hash)
+    )?;
+    Ok(())
+}
+
+fn newer_protocol(hist: &History) -> Option<u32> {
+    hist.nodes
+        .iter()
+        .filter(|n| n.runes)
+        .filter_map(|n| build::parse_message(&n.message))
+        .map(|(_, v)| v)
+        .filter(|v| *v > PROTOCOL_VERSION)
+        .max()
+}
+
+fn resolve_file(
+    view: &View,
+    path: &Path,
+    v0: Position<pc::ChangeId>,
+    report: &mut Report,
+) -> Result<Vec<Hash>> {
+    let file = FileRef::new(view, v0)?;
+    let id = crate::layout::path_id(path);
+    let mut built = Vec::new();
+    let mut stuck: BTreeMap<Area, String> = BTreeMap::new();
+    let mut settled = false;
+    for _ in 0..MAX_PASSES {
+        stuck.clear();
+        let hist = History::read(view, &file)?;
+        if let Some(v) = newer_protocol(&hist) {
+            report.conflicts.push(Conflict {
+                path: path.to_path_buf(),
+                id: id.clone(),
+                area: Area::NewerProtocol,
+                reason: format!("a resolution made by merge protocol v{v} touches this file; this build implements v{PROTOCOL_VERSION}"),
+                prompt: format!(
+                    "{} was resolved by a newer version of Runes (merge protocol v{v}). This runes binary (protocol v{PROTOCOL_VERSION}) does not resolve it further. Upgrade runes on this machine; until then, edit the file only by hand.",
+                    path.display()
+                ),
+            });
+            return Ok(built);
+        }
+        let items = view.items(v0)?;
+        match fields::build(view, &file, &hist, &items)? {
+            Outcome::Built(mut b, want) => {
+                apply(view, &mut b)?;
+                if let Some(want) = want {
+                    check_fields(view, v0, &want, path)?;
+                }
+                report.resolutions.push(Resolution {
+                    path: path.to_path_buf(),
+                    kind: ResolutionKind::Fields,
+                    change: raw::change_hash(b.hash),
+                });
+                built.push(b.hash);
+                continue;
+            }
+            Outcome::Escalate(why) => {
+                stuck.insert(Area::Frontmatter, why);
+            }
+            Outcome::Nothing => {}
+        }
+        match comments::build(view, &file, &hist, &items)? {
+            Outcome::Built(mut b, _) => {
+                apply(view, &mut b)?;
+                report.resolutions.push(Resolution {
+                    path: path.to_path_buf(),
+                    kind: ResolutionKind::Comments,
+                    change: raw::change_hash(b.hash),
+                });
+                built.push(b.hash);
+                continue;
+            }
+            Outcome::Escalate(why) => {
+                stuck.insert(Area::Comments, why);
+            }
+            Outcome::Nothing => {}
+        }
+        settled = true;
+        break;
+    }
+    if !settled {
+        return Err(Error::new(format!(
+            "{}: the resolvers did not settle in {MAX_PASSES} passes",
+            path.display()
+        )));
+    }
+    let hist = History::read(view, &file)?;
+    let items = view.items(v0)?;
+    report.conflicts.extend(conflicts_of(
+        view,
+        path,
+        id.as_deref(),
+        &hist,
+        &items,
+        &stuck,
+    )?);
+    Ok(built)
+}
+
+/// After a field resolution: the region renders as the block, unconflicted.
+fn check_fields(view: &View, v0: Position<pc::ChangeId>, want: &str, path: &Path) -> Result<()> {
+    let items = view.items(v0)?;
+    let ok = match fields::Frame::find(view, &items)? {
+        Ok(frame) => {
+            let region = &items[frame.open + 1..frame.close];
+            region
+                .iter()
+                .all(|it| matches!(it, Item::Line(l) if l.depth == 0))
+                && region
+                    .iter()
+                    .filter_map(Item::line)
+                    .map(|l| l.text.as_str())
+                    .collect::<String>()
+                    == want
+        }
+        Err(_) => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::new(format!(
+            "{}: a field resolution did not produce its block\n--- want\n{want}--- got\n{}",
+            path.display(),
+            view.text(v0)?
+        )))
+    }
+}
+
+/// The conflicts left in a file, by area, with prompts.
+fn conflicts_of(
+    view: &View,
+    path: &Path,
+    id: Option<&str>,
+    hist: &History,
+    items: &[Item],
+    stuck: &BTreeMap<Area, String>,
+) -> Result<Vec<Conflict>> {
+    // Top-level conflicts: (begin index, end index).
+    let mut spans = Vec::new();
+    let mut depth = 0;
+    let mut begin = 0;
+    for (i, it) in items.iter().enumerate() {
+        match it {
+            Item::Begin(_) => {
+                if depth == 0 {
+                    begin = i;
+                }
+                depth += 1;
+            }
+            Item::End => {
+                depth -= 1;
+                if depth == 0 {
+                    spans.push((begin, i));
+                }
+            }
+            _ => {}
+        }
+    }
+    let fence = fields::Frame::find(view, items)?.ok().map(|f| f.fence);
+    let heading = comments::heading(items);
+    let mut by_area: BTreeMap<Area, Vec<(usize, usize)>> = BTreeMap::new();
+    for (b, e) in spans {
+        let area = if fence.is_none_or(|f| b < f) {
+            Area::Frontmatter
+        } else if heading.is_some_and(|h| b > h) {
+            Area::Comments
+        } else {
+            Area::Prose
+        };
+        by_area.entry(area).or_default().push((b, e));
+    }
+    let name = id
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string());
+    let commit = id
+        .map(|i| format!("runes commit {i}"))
+        .unwrap_or_else(|| "runes commit".into());
+    let mut out = Vec::new();
+    for (area, spans) in by_area {
+        let mut prompt = String::new();
+        let lead = match area {
+            Area::Prose => format!(
+                "Rune {name} ({}) has {} conflict(s) in its text. Runes does not resolve prose (merge protocol v{PROTOCOL_VERSION}).\n",
+                path.display(),
+                spans.len()
+            ),
+            Area::Frontmatter => format!(
+                "Rune {name} ({}) has a frontmatter conflict Runes could not resolve: {}.\n",
+                path.display(),
+                stuck.get(&area).map(String::as_str).unwrap_or("unknown")
+            ),
+            _ => format!(
+                "Rune {name} ({}) has a comment conflict Runes could not resolve: {}.\n",
+                path.display(),
+                stuck.get(&area).map(String::as_str).unwrap_or("unknown")
+            ),
+        };
+        prompt.push_str(&lead);
+        for (n, (b, e)) in spans.iter().enumerate() {
+            prompt.push_str(&format!("\nConflict {} of {}:\n", n + 1, spans.len()));
+            prompt.push_str(&describe(view, hist, &items[*b..=*e])?);
+        }
+        prompt.push_str(&format!(
+            "\nTo resolve: edit {} so it says what every side meant, remove the conflict markers (lines starting with >>>>>>>, ======= or <<<<<<<), then run `{commit}`. If you cannot tell what was meant, keep both versions and say so in a comment on the rune; do not guess.\n",
+            path.display()
+        ));
+        out.push(Conflict {
+            path: path.to_path_buf(),
+            id: id.map(str::to_string),
+            area,
+            reason: match area {
+                Area::Prose => "prose conflict".to_string(),
+                _ => stuck
+                    .get(&area)
+                    .cloned()
+                    .unwrap_or_else(|| "unresolved".into()),
+            },
+            prompt,
+        });
+    }
+    Ok(out)
+}
+
+/// One conflict's sides (who wrote each, when, which change) and the text
+/// the sides' changes replaced.
+fn describe(view: &View, hist: &History, span: &[Item]) -> Result<String> {
+    let mut sides: Vec<Vec<&graph::Line>> = vec![Vec::new()];
+    let mut depth = 0;
+    for it in span {
+        match it {
+            Item::Begin(_) => depth += 1,
+            Item::End => depth -= 1,
+            Item::Next if depth == 1 => sides.push(Vec::new()),
+            Item::Line(l) => sides.last_mut().expect("a side").push(l),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    let mut base: Vec<(String, u64, String)> = Vec::new();
+    for (i, side) in sides.iter().enumerate() {
+        let mut changes: Vec<Hash> = Vec::new();
+        for l in side {
+            if let Some(h) = view.ext(l.v.change)? {
+                if !changes.contains(&h) {
+                    changes.push(h);
+                }
+            }
+        }
+        let who: Vec<String> = changes
+            .iter()
+            .filter_map(|h| hist.index.get(h).map(|&i| &hist.nodes[i]))
+            .map(|n| {
+                format!(
+                    "{} at {} (change {})",
+                    n.authors.join(" + "),
+                    n.ts,
+                    &n.b32[..12]
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "  Side {}: by {}\n",
+            i + 1,
+            if who.is_empty() {
+                "unknown".to_string()
+            } else {
+                who.join("; ")
+            }
+        ));
+        for l in side {
+            if !l.text.is_empty() {
+                out.push_str(&format!("    | {}\n", l.text.trim_end_matches('\n')));
+            }
+        }
+        for h in &changes {
+            if let Some(&i) = hist.index.get(h) {
+                for (owner, pos, text) in &hist.nodes[i].del {
+                    let k = (b32(owner), *pos, text.clone());
+                    if !base.contains(&k) {
+                        base.push(k);
+                    }
+                }
+            }
+        }
+    }
+    base.sort();
+    if !base.is_empty() {
+        out.push_str("  Base (the text these sides replaced):\n");
+        for (_, _, text) in base {
+            out.push_str(&format!("    | {}\n", text.trim_end_matches('\n')));
+        }
+    }
+    Ok(out)
+}
+
+/// Recompute a `runes`-authored change (store root, project or bucket
+/// directory, comment or field resolution) from the inputs it declares and
+/// return the hash that gives. A resolution is rebuilt on a scratch channel
+/// holding exactly its dependencies and `extra_known` (with what they depend
+/// on), never committed. Errors for a change Runes did not author or a
+/// protocol version this build does not know.
+pub fn rebuild(engine: &Engine, change: ChangeHash) -> Result<ChangeHash> {
+    let h = raw::pijul_hash(change);
+    let c = e!("read change", engine.raw_changes().get_change(&h))?;
+    if !history::is_runes_author(&c) {
+        return Err(Error::new(format!(
+            "{change} is not authored by runes alone"
+        )));
+    }
+    let msg = c.header.message.clone();
+    let rebuilt = if msg == raw::ROOT {
+        let bytes: [u8; 32] = c
+            .contents
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::new("a root change holds a 32-byte store id"))?;
+        let year = c.header.timestamp.to_zoned(jiff::tz::TimeZone::UTC).year();
+        raw::rebuild_root(&StoreId::new(bytes, year))
+            .hash()
+            .map_err(|e| Error::new(format!("hash: {e:?}")))?
+    } else if let Some(project) = msg.strip_prefix("runes: project ") {
+        let [root] = c.dependencies[..] else {
+            return Err(Error::new(
+                "a project change depends on the root change alone",
+            ));
+        };
+        let parent = Position {
+            change: Some(root),
+            pos: graph::cp(1),
+        };
+        let secs = crate::engine::new_year_utc(engine.store_id()?.epoch_year);
+        raw::rebuild_dir(parent, project, project, &msg, secs)
+            .hash()
+            .map_err(|e| Error::new(format!("hash: {e:?}")))?
+    } else if let Some(path) = msg.strip_prefix("runes: bucket ") {
+        let [project] = c.dependencies[..] else {
+            return Err(Error::new(
+                "a bucket change depends on its project change alone",
+            ));
+        };
+        let (_, name) = path
+            .rsplit_once('/')
+            .ok_or_else(|| Error::new("a bucket path is <project>/<bucket>"))?;
+        let bucket = crate::layout::Bucket::parse(name, engine.store_id()?.epoch_year)
+            .ok_or_else(|| Error::new(format!("{name} is not a bucket name")))?;
+        let parent = Position {
+            change: Some(project),
+            pos: graph::cp(raw::DIR_INODE),
+        };
+        raw::rebuild_dir(parent, name, path, &msg, bucket.midnight_utc())
+            .hash()
+            .map_err(|e| Error::new(format!("hash: {e:?}")))?
+    } else if let Some((kind, version)) = build::parse_message(&msg) {
+        if version != PROTOCOL_VERSION {
+            return Err(Error::new(format!(
+                "{change} was made by merge protocol v{version}; this build rebuilds v{PROTOCOL_VERSION}"
+            )));
+        }
+        rebuild_resolution(engine, &c, &kind)?
+    } else {
+        return Err(Error::new(format!(
+            "{change} is not a change Runes builds ({msg:?})"
+        )));
+    };
+    Ok(raw::change_hash(rebuilt))
+}
+
+/// Whether `change` rebuilds to itself.
+pub fn verify(engine: &Engine, change: ChangeHash) -> Result<()> {
+    let rebuilt = rebuild(engine, change)?;
+    if rebuilt == change {
+        Ok(())
+    } else {
+        Err(Error::new(format!("{change} rebuilds to {rebuilt}")))
+    }
+}
+
+fn rebuild_resolution(engine: &Engine, c: &pc::change::Change, kind: &str) -> Result<Hash> {
+    let mut inode = None;
+    for hunk in &c.changes {
+        for a in hunk.iter() {
+            let ino = match a {
+                Atom::NewVertex(v) => v.inode,
+                Atom::EdgeMap(m) => m.inode,
+            };
+            inode = inode.or(Some(ino));
+        }
+    }
+    let inode = inode.ok_or_else(|| Error::new("a resolution has no hunk"))?;
+    let (txn, _main): (RawTxn, RawChannel) = engine.raw_txn()?;
+    let scratch = e!(
+        "scratch channel",
+        txn.write()
+            .open_or_create_channel(&pc::small_string::SmallString::from_str("runes-rebuild"))
+    )?;
+    for d in c.dependencies.iter().chain(&c.extra_known) {
+        e!(
+            "apply an input",
+            txn.write()
+                .apply_change_rec(engine.raw_changes(), &mut *scratch.write(), d)
+        )?;
+    }
+    let view = View::new(engine.raw_changes(), &txn, &scratch);
+    let owner = inode
+        .change
+        .ok_or_else(|| Error::new("a resolution's file is not named by hash"))?;
+    let id = view
+        .internal(&owner)?
+        .ok_or_else(|| Error::new("the resolution's file is not in this store"))?;
+    let v0 = Position {
+        change: id,
+        pos: inode.pos,
+    };
+    let file = FileRef::new(&view, v0)?;
+    let hist = History::read(&view, &file)?;
+    let items = view.items(v0)?;
+    let outcome = match kind {
+        fields::KIND => fields::build(&view, &file, &hist, &items)?,
+        comments::KIND => comments::build(&view, &file, &hist, &items)?,
+        _ => return Err(Error::new(format!("unknown resolution kind {kind}"))),
+    };
+    // Dropped uncommitted: the scratch channel never existed.
+    match outcome {
+        Outcome::Built(b, _) => Ok(b.hash),
+        Outcome::Nothing => Err(Error::new("its inputs leave nothing to resolve")),
+        Outcome::Escalate(why) => Err(Error::new(format!("its inputs escalate: {why}"))),
+    }
+}
