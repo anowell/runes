@@ -364,3 +364,27 @@ fn opening_jj_store_points_to_doctor() {
         stderr(&out)
     );
 }
+
+/// An older config naming a jj store refuses that store only.
+#[test]
+fn a_jj_store_in_the_config_blocks_only_itself() {
+    let s = setup("jj-config");
+    let old = s.env.home().join("old-store");
+    fs::create_dir_all(old.join(".jj")).unwrap();
+    let config = s.env.runes_home().join("config.kdl");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "store \"old\" {{\n  backend \"jj\"\n  path \"{}\"\n}}\n",
+        old.display()
+    ));
+    fs::write(&config, text).unwrap();
+    let out = s.run(&["list", "--store", "old"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("This store uses jj"),
+        "{}",
+        stderr(&out)
+    );
+    s.new_rune("Still works");
+    s.ok(&["list"]);
+}

@@ -796,13 +796,9 @@ fn load_context() -> Result<(Vec<Store>, UserConfig, PathBuf)> {
         if store_def.path.is_empty() {
             continue;
         }
-        // Stores are Pijul-only; a `backend` other than pijul is a jj store
-        // that needs converting first (rn-uf6).
-        if !store_def.backend.is_empty() && store_def.backend != "pijul" {
-            return Err(Error::new(engine::jj_store_message(Path::new(
-                &store_def.path,
-            ))));
-        }
+        // Stores are Pijul-only. A jj store (`backend "jj"` in older
+        // configs) is still listed, and refused with the conversion hint
+        // when a command resolves it, so other stores keep working.
         let store = Store {
             name: store_def.name.clone(),
             path: PathBuf::from(&store_def.path),
@@ -836,10 +832,20 @@ fn resolve_store_with_context(
 ) -> Result<Store> {
     let store = pick_store(stores, user_config, cwd, store_hint)?;
     // A jj store is listed but not opened; converting it is rn-uf6.
-    if store.path.join(".jj").is_dir() && !engine::is_store(&store.path) {
+    if !engine::is_store(&store.path)
+        && (store.path.join(".jj").is_dir() || is_jj_backend(user_config, &store.name))
+    {
         return Err(Error::new(engine::jj_store_message(&store.path)));
     }
     Ok(store)
+}
+
+/// Whether the config still names `store`'s backend as jj.
+fn is_jj_backend(user_config: &UserConfig, store: &str) -> bool {
+    user_config
+        .stores
+        .iter()
+        .any(|def| def.name == store && !def.backend.is_empty() && def.backend != "pijul")
 }
 
 fn pick_store(

@@ -118,7 +118,7 @@ fn isolation_guard_refuses_store_paths_in_the_real_home() {
     // A local config naming a store inside the real home.
     fs::write(
         work.join(".runes").join("config.kdl"),
-        format!("store \"victim\" {{\n  path \"{victim_str}\"\n  backend \"pijul\"\n}}\n"),
+        format!("store \"victim\" {{\n  path \"{victim_str}\"\n}}\n"),
     )
     .unwrap();
     for args in [
