@@ -3,7 +3,9 @@
 
 use runes_core::authorship::keys::PrivateKeyFile;
 use runes_core::authorship::sshsig::{self, PublicKey, NAMESPACE};
-use runes_core::engine::{change_file_authors, verify_change_file, ChangeHash, KnownKeys, Verdict};
+use runes_core::engine::{
+    change_file_authors, verify_change_file, ChangeHash, Invalid, KnownKeys, Verdict,
+};
 use std::fs;
 use std::path::PathBuf;
 
@@ -97,6 +99,110 @@ fn hash_bytes_are_what_pijul_signs() {
     assert_eq!(message().len(), 33);
     assert_eq!(message()[0], 1);
     assert_eq!(hash().to_bytes(), message());
+}
+
+/// A copy of the vector change file with header word `index` (0-based,
+/// little-endian u64s) set to `value`, or truncated to `len` bytes.
+fn crafted(edit: impl FnOnce(&mut Vec<u8>)) -> PathBuf {
+    let mut bytes = fs::read(data(&format!("{HASH}.change"))).unwrap();
+    edit(&mut bytes);
+    let dir = std::env::temp_dir().join(format!("runes-crafted-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!(
+        "{:x}.change",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn set_word(bytes: &mut [u8], index: usize, value: u64) {
+    bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Header fields that made pijul-core panic or abort the process on
+/// allocation (review rn-zoy finding 1) are refused as malformed.
+#[test]
+fn crafted_change_headers_are_refused() {
+    let known = KnownKeys::new();
+    // (header word, value): 1 hashed_len, 2 unhashed_off, 3 unhashed_len,
+    // 4 contents_off, 5 contents_len, 6 total.
+    let cases: Vec<(&str, PathBuf)> = vec![
+        ("ten bytes", crafted(|b| b.truncate(10))),
+        ("unhashed_off huge", crafted(|b| set_word(b, 2, 1 << 40))),
+        ("unhashed_off inside header", crafted(|b| set_word(b, 2, 8))),
+        ("contents_off huge", crafted(|b| set_word(b, 4, 1 << 40))),
+        ("total below contents_off", crafted(|b| set_word(b, 6, 60))),
+        ("hashed_len huge", crafted(|b| set_word(b, 1, 1 << 46))),
+        ("contents_len huge", crafted(|b| set_word(b, 5, 1 << 46))),
+        ("unhashed_len huge", crafted(|b| set_word(b, 3, 1 << 46))),
+        ("version", crafted(|b| set_word(b, 0, 99))),
+        ("truncated body", crafted(|b| b.truncate(b.len() - 20))),
+    ];
+    for (name, path) in cases {
+        let got = verify_change_file(&path, hash(), &known);
+        assert!(
+            matches!(got, Ok(Verdict::Invalid(Invalid::Malformed(_)))),
+            "{name}: {got:?}"
+        );
+        assert!(change_file_authors(&path, hash()).is_err(), "{name}");
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Bounded mutation test (fixed seed): no mutated change file panics or
+/// aborts the verifier, and none verifies with other hashed content.
+#[test]
+fn mutated_change_files_never_panic() {
+    let original = fs::read(data(&format!("{HASH}.change"))).unwrap();
+    let known: KnownKeys = [(public().to_base64(), "vec@example.invalid".to_string())].into();
+    let dir = std::env::temp_dir().join(format!("runes-mutate-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.change");
+    let mut seed: u64 = 0x5eed_1234_abcd_0001;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..3000 {
+        let mut bytes = original.clone();
+        match next() % 4 {
+            0 => {
+                let len = (next() as usize) % bytes.len();
+                bytes.truncate(len);
+            }
+            1 => {
+                // Any byte, header included.
+                let i = (next() as usize) % bytes.len();
+                bytes[i] = next() as u8;
+            }
+            2 => {
+                for _ in 0..1 + next() % 4 {
+                    let i = (next() as usize) % bytes.len();
+                    bytes[i] ^= 1 << (next() % 8);
+                }
+            }
+            _ => {
+                let word = (next() as usize) % 7;
+                set_word(&mut bytes, word, next() >> (next() % 64));
+            }
+        }
+        fs::write(&path, &bytes).unwrap();
+        let got = std::panic::catch_unwind(|| verify_change_file(&path, hash(), &known));
+        let got = got.expect("the verifier panicked");
+        if let Ok(Verdict::Signed { .. }) = got {
+            // Only byte changes outside the hashed content can keep a valid
+            // signature; the authors read back must be the original ones.
+            let authors = change_file_authors(&path, hash()).unwrap();
+            assert_eq!(authors[0].key, public().to_base64());
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
 }
 
 /// Runes' own changes (store root, project and bucket directories) carry

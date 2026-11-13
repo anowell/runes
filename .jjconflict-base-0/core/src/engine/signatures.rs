@@ -7,10 +7,11 @@
 //! does that at push (rn-esd). [`verify_change_file`] is what a receiver
 //! (or the hub) runs on a change it was sent.
 
+use super::change_file::{self, ChangeFileError};
 use super::{Author, ChangeHash, Engine, WriteLock};
 use crate::authorship::sshsig::{self, SecretKey, SigError, NAMESPACE};
 use crate::{Error, Result};
-use pc::change::{Change, ChangeError, Hunk};
+use pc::change::{Change, Hunk};
 use pc::changestore::ChangeStore;
 use pijul_core as pc;
 use std::collections::BTreeMap;
@@ -110,31 +111,24 @@ fn verdict(change: &Change, hash: &pc::Hash, known: &KnownKeys) -> Verdict {
 }
 
 /// Verify the change file at `path`, which should hold the change `hash`.
-/// The bytes are hashed again, so a change altered after signing is
-/// [`Invalid::Tampered`] whatever its signature says.
+/// The file is read once and parsed by [`change_file::parse`], which checks
+/// its header before decoding it and hashes it again, so a change altered
+/// after signing is [`Invalid::Tampered`] and a file that is not a change at
+/// all is [`Invalid::Malformed`], whatever its signature says.
 pub fn verify_change_file(path: &Path, hash: ChangeHash, known: &KnownKeys) -> Result<Verdict> {
-    let bytes = std::fs::read(path)?;
-    match Change::check_from_buffer(&bytes, &hash.0) {
-        Ok(()) => {}
-        Err(ChangeError::ChangeHashMismatch { .. } | ChangeError::ContentsHashMismatch { .. }) => {
-            return Ok(Verdict::Invalid(Invalid::Tampered))
+    Ok(match change_file::read(path, &hash.0)? {
+        Ok(change) => verdict(&change, &hash.0, known),
+        Err(ChangeFileError::Tampered) => Verdict::Invalid(Invalid::Tampered),
+        Err(ChangeFileError::Malformed(why)) => {
+            Verdict::Invalid(Invalid::Malformed(format!("change file: {why}")))
         }
-        Err(err) => return Err(Error::new(format!("read change {hash}: {err}"))),
-    }
-    let path = path
-        .to_str()
-        .ok_or_else(|| Error::new(format!("non-UTF-8 path {}", path.display())))?;
-    let change = e!("read change", Change::deserialize(path, Some(&hash.0)))?;
-    Ok(verdict(&change, &hash.0, known))
+    })
 }
 
 /// The author entries of the change file at `path`, which must hold the
 /// change `hash`.
 pub fn change_file_authors(path: &Path, hash: ChangeHash) -> Result<Vec<Author>> {
-    let path = path
-        .to_str()
-        .ok_or_else(|| Error::new(format!("non-UTF-8 path {}", path.display())))?;
-    let change = e!("read change", Change::deserialize(path, Some(&hash.0)))?;
+    let change = change_file::read(path, &hash.0)??;
     Ok(change
         .hashed
         .header
@@ -358,7 +352,7 @@ mod tests {
         change.hashed.header.message = "not what was signed".into();
         let mut bytes = Vec::new();
         change
-            .serialize(&mut bytes, |_, _| Ok::<_, ChangeError>(()))
+            .serialize(&mut bytes, |_, _| Ok::<_, pc::change::ChangeError>(()))
             .unwrap();
         fs::write(s.engine.change_file(h), &bytes).unwrap();
         assert_eq!(

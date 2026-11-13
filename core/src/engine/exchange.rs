@@ -10,7 +10,7 @@
 
 use super::{change_paths, internal, ChangeHash, Engine, LineCapture, WriteLock};
 use crate::{Error, Result};
-use pc::change::{Atom, Change, ChangeError, Hunk};
+use pc::change::{Atom, Change, Hunk};
 use pc::changestore::{ChangeStore, FileMetadata};
 use pc::pristine::Merkle;
 use pc::working_copy::filesystem::FileSystem as WorkingCopy;
@@ -26,13 +26,6 @@ macro_rules! e {
         $x.map_err(|err| Error::new(format!("{}: {}", $what, err)))
     };
 }
-
-/// The largest change file Runes accepts from a peer. A rune change is a few
-/// KB; a bulk import of 500 runes about 1 MB.
-pub const MAX_CHANGE_BYTES: usize = 32 << 20;
-
-/// The largest decompressed section a received change may claim.
-const MAX_SECTION_BYTES: u64 = 256 << 20;
 
 /// One page of the channel's log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,46 +65,6 @@ pub struct Applied {
 /// Whether `state` is the empty channel's state.
 fn zero_state() -> String {
     Merkle::zero().to_base32()
-}
-
-/// Read the 56-byte header of a change file without trusting it.
-fn offsets(bytes: &[u8]) -> Result<[u64; 7]> {
-    let size = Change::OFFSETS_SIZE as usize;
-    if bytes.len() < size {
-        return Err(Error::new("change file is shorter than its header"));
-    }
-    let mut out = [0u64; 7];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let mut word = [0u8; 8];
-        word.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
-        *slot = u64::from_le_bytes(word);
-    }
-    Ok(out)
-}
-
-/// Refuse a change file whose header would make pijul-core read out of
-/// bounds or allocate without limit.
-fn check_header(bytes: &[u8]) -> Result<()> {
-    let [version, hashed_len, unhashed_off, unhashed_len, contents_off, contents_len, total] =
-        offsets(bytes)?;
-    let bad = |why: &str| Err(Error::new(format!("malformed change file: {why}")));
-    if version != pc::change::VERSION {
-        return bad(&format!("format version {version}"));
-    }
-    let size = Change::OFFSETS_SIZE;
-    if !(size <= unhashed_off && unhashed_off <= contents_off && contents_off <= total) {
-        return bad("section offsets out of order");
-    }
-    if total != bytes.len() as u64 {
-        return bad("length does not match its header");
-    }
-    if [hashed_len, unhashed_len, contents_len]
-        .iter()
-        .any(|n| *n > MAX_SECTION_BYTES)
-    {
-        return bad("a section is too large");
-    }
-    Ok(())
 }
 
 /// Whether `name` may be a file or directory name in a store.
@@ -282,21 +235,9 @@ impl Engine {
     /// save them as that change's file. Saving is atomic and idempotent; a
     /// saved change is not applied until [`Engine::apply_received`].
     pub fn receive_change(&self, hash: ChangeHash, bytes: &[u8]) -> Result<Received> {
-        if bytes.len() > MAX_CHANGE_BYTES {
-            return Err(Error::new(format!("change {hash} is larger than allowed")));
-        }
-        check_header(bytes)?;
-        match Change::check_from_buffer(bytes, &hash.0) {
-            Ok(()) => {}
-            Err(
-                ChangeError::ChangeHashMismatch { .. } | ChangeError::ContentsHashMismatch { .. },
-            ) => {
-                return Err(Error::new(format!(
-                    "change {hash}: its bytes do not match its hash"
-                )))
-            }
-            Err(err) => return Err(Error::new(format!("change {hash}: {err}"))),
-        }
+        let change = super::change_file::parse(bytes, &hash.0)
+            .map_err(|e| Error::new(format!("change {hash}: {e}")))?;
+        check_change(&change).map_err(|e| Error::new(format!("change {hash}: {e}")))?;
         let dest = self.changes.filename(&hash.0);
         let dir = dest
             .parent()
@@ -308,18 +249,6 @@ impl Engine {
             f.write_all(bytes)?;
             f.sync_all()?;
         }
-        let parsed = tmp
-            .to_str()
-            .ok_or_else(|| Error::new("non-UTF-8 change path"))
-            .and_then(|p| e!("read change", Change::deserialize(p, Some(&hash.0))))
-            .and_then(|change| check_change(&change).map(|()| change));
-        let change = match parsed {
-            Ok(change) => change,
-            Err(err) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(Error::new(format!("change {hash}: {err}")));
-            }
-        };
         fs::rename(&tmp, &dest)?;
         Ok(Received {
             hash,
@@ -611,11 +540,11 @@ mod tests {
 
     #[test]
     fn header_checks_refuse_garbage() {
-        assert!(check_header(b"short").is_err());
-        assert!(check_header(&[0u8; 100]).is_err());
+        assert!(crate::engine::change_file::check_header(b"short").is_err());
+        assert!(crate::engine::change_file::check_header(&[0u8; 100]).is_err());
         let mut fake = vec![0u8; 56];
         fake[..8].copy_from_slice(&pc::change::VERSION.to_le_bytes());
         // unhashed_off before the header end.
-        assert!(check_header(&fake).is_err());
+        assert!(crate::engine::change_file::check_header(&fake).is_err());
     }
 }

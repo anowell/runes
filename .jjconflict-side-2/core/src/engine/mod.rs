@@ -35,9 +35,11 @@ use std::sync::{Arc, Mutex, Weak};
 
 pub mod diff;
 pub use diff::{DiffHunk, DiffLine, FileDiff};
+pub mod change_file;
 mod exchange;
 mod signatures;
-pub use exchange::{Applied, LogPage, Received, MAX_CHANGE_BYTES};
+pub use change_file::MAX_CHANGE_BYTES;
+pub use exchange::{Applied, LogPage, Received};
 pub use signatures::{change_file_authors, verify_change_file, Invalid, KnownKeys, Verdict};
 
 /// The engine pinned by this build (rn-j5m). Benchmark fixtures are cached

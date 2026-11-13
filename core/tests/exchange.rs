@@ -307,7 +307,7 @@ fn exchange_rejects_hash_mismatch() {
     let wrong = (other, batch.last().unwrap().1.clone());
     if batch.len() > 1 {
         let err = b.greeted().put(&[wrong]).unwrap_err().to_string();
-        assert!(err.contains("do not match its hash"), "{err}");
+        assert!(err.contains("does not match its hash"), "{err}");
     }
     assert_eq!(b.changes(), before);
     assert!(!b.root.join(&x).exists());
