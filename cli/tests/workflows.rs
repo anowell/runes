@@ -4036,3 +4036,28 @@ fn deleted_rune_keeps_its_id_and_takes_no_new_refs() {
     let json: serde_json::Value = serde_json::from_str(&shown).unwrap();
     assert_eq!(json["id"], format!("other-{short}"), "{json}");
 }
+
+/// Review M8: a kept draft (a refused editor session, a move's backup) is
+/// the only copy of someone's edits; another command's successful edit or
+/// comment on the rune does not delete it. Only applying a draft with `-f`
+/// clears the rune's drafts (above), and `store doctor` prunes aged ones.
+#[test]
+fn kept_draft_survives_other_edits_of_the_rune() {
+    let (home, _) = setup_store("kept-draft");
+    let id = rune_id(&runes_ok(
+        &home,
+        &["new", "--project", "test:proj", "Keep me"],
+    ))
+    .to_string();
+    let target = format!("test:{id}");
+    let drafts = drafts_dir(&home, "test", "proj");
+    fs::create_dir_all(&drafts).expect("drafts dir");
+    let kept = drafts.join(format!("{id}--1234567--keep-me.md"));
+    fs::write(&kept, "a refused session's text").expect("write kept draft");
+    runes_ok(&home, &["edit", &target, "--label", "y"]);
+    runes_ok(&home, &["comment", &target, "-m", "a comment"]);
+    assert_eq!(
+        fs::read_to_string(&kept).expect("the kept draft is still there"),
+        "a refused session's text"
+    );
+}

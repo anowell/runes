@@ -4720,6 +4720,16 @@ fn run_edit(args: EditArgs) -> Result<()> {
 
     // --file first, then field flags on top: explicit flags win over the file's values
     let has_file = file.is_some();
+    // Applying a kept draft (`-f` on a file in the drafts directory) is the
+    // one edit that clears the rune's drafts; any other edit keeps them
+    // (review M8: a refused session or a move's backup is the only copy).
+    let recovers_draft = file.as_ref().is_some_and(|f| {
+        drafts_root(&store.name).is_ok_and(|root| {
+            let f = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+            let root = fs::canonicalize(&root).unwrap_or(root);
+            f.starts_with(root)
+        })
+    });
     if let Some(file_path) = file {
         let contents = read_file_input(&file_path)?;
         if has_frontmatter(&contents) {
@@ -4873,7 +4883,6 @@ fn run_edit(args: EditArgs) -> Result<()> {
             drop(session);
             let _ = fs::remove_file(&tmp_path);
             saving::report(&doc.id, &saved);
-            prune_drafts_for_rune(&store.name, &doc.id);
             // A title the merge settled cleanly renames the file now.
             if !saved.draft_kept && saved.conflicts.is_empty() {
                 let final_path = reconcile_filename(&store, &current, &doc.id)?;
@@ -4913,7 +4922,9 @@ fn run_edit(args: EditArgs) -> Result<()> {
             message.as_deref().unwrap_or(&default_msg),
         )?;
         saving::report(&doc.id, &saved);
-        prune_drafts_for_rune(&store.name, &doc.id);
+        if recovers_draft {
+            prune_drafts_for_rune(&store.name, &doc.id);
+        }
         if output::json() {
             return print_written(&store, &path, saved.change.is_some(), Some(&saved));
         }
@@ -4921,7 +4932,9 @@ fn run_edit(args: EditArgs) -> Result<()> {
     }
     let _lock = lock;
     let final_path = reconcile_filename(&store, &path, &doc.id)?;
-    prune_drafts_for_rune(&store.name, &doc.id);
+    if recovers_draft {
+        prune_drafts_for_rune(&store.name, &doc.id);
+    }
     let committed = maybe_commit(
         &store,
         no_commit,
@@ -5198,7 +5211,6 @@ fn run_comment(args: CommentArgs) -> Result<()> {
             (committed, None)
         }
     };
-    prune_drafts_for_rune(&store.name, &doc.id);
     if output::json() {
         return print_written(&store, &path, committed, saved.as_ref());
     }
