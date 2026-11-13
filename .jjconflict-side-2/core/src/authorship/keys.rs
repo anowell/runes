@@ -198,6 +198,7 @@ impl PersonKeys {
         if let Some(key) = self.public(person)? {
             return Ok(key);
         }
+        test_barrier();
         create_private_dir(&self.dir)?;
         let secret_path = self.secret_path(person);
         let public_path = self.public_path(person);
@@ -263,6 +264,24 @@ impl PersonKeys {
             }
         }
         Ok(file.key)
+    }
+}
+
+/// Test hook: with `RUNES_TEST_KEY_BARRIER=<dir>`, a process that found no
+/// key waits here until two processes have, so a test can make two
+/// creators overlap for certain (at most 10 s).
+fn test_barrier() {
+    let Some(dir) = std::env::var_os("RUNES_TEST_KEY_BARRIER") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let _ = fs::write(dir.join(std::process::id().to_string()), "");
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0) >= 2 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

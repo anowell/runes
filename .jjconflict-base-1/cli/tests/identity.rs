@@ -206,6 +206,72 @@ fn agent_session_is_stable_across_calls() {
     assert!(sessions.iter().all(|s| *s == sessions[0]), "{sessions:?}");
 }
 
+/// Two agent processes get two sessions; one agent process's calls share
+/// one. Each agent is a copy of this test binary running
+/// `agent_session_helper`, which calls `runes` twice.
+#[test]
+fn different_agent_processes_get_different_sessions() {
+    let home = Home::new("agent-sessions");
+    home.ok(
+        &[],
+        &["config", "set", "user.email", "ana@example.com", "--global"],
+    );
+    for agent in ["first", "second"] {
+        let mut cmd = home.env.command(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "agent_session_helper",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("RUNES_SESSION_HELPER", agent)
+        .env("CLAUDECODE", "1");
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Newest first: the second agent's two changes, then the first's.
+    let sessions: Vec<String> = home
+        .log()
+        .iter()
+        .filter(|c| c.message.starts_with("Add "))
+        .filter_map(|c| Some(c.authors.get(1)?.extra[SESSION].clone()))
+        .collect();
+    assert_eq!(sessions.len(), 4, "{sessions:?}");
+    assert_eq!(sessions[0], sessions[1], "{sessions:?}");
+    assert_eq!(sessions[2], sessions[3], "{sessions:?}");
+    assert_ne!(sessions[0], sessions[2], "{sessions:?}");
+}
+
+/// Not a test on its own: does nothing unless run by
+/// `different_agent_processes_get_different_sessions`.
+#[test]
+fn agent_session_helper() {
+    let Ok(agent) = std::env::var("RUNES_SESSION_HELPER") else {
+        return;
+    };
+    for n in 0..2 {
+        let out = Command::new(env!("CARGO_BIN_EXE_runes"))
+            .args([
+                "new",
+                "--project",
+                "test:proj",
+                &format!("By agent {agent} {n}"),
+                "--commit",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn record_never_reads_secret_key() {
@@ -260,10 +326,14 @@ fn key_created_once_per_person_per_machine() {
 
 /// Two processes that both find no key create it at once: they agree on
 /// one key. (Different stores, so the store write lock does not serialize
-/// them.)
+/// them.) A barrier holds each process after it found no key until both
+/// have, so their creations overlap.
 #[test]
 fn two_processes_creating_the_key_at_once_agree() {
     let home = Home::new("key-race");
+    let barrier = home.env.runes_home().join("barrier");
+    fs::create_dir_all(&barrier).unwrap();
+    let barrier_s = barrier.to_string_lossy().to_string();
     let other = home.env.runes_home().join("stores").join("other");
     home.ok(
         &[],
@@ -271,7 +341,7 @@ fn two_processes_creating_the_key_at_once_agree() {
     );
     let spawn = |project: &str| {
         home.cmd(
-            &user(ANA),
+            &[("RUNES_USER", ANA), ("RUNES_TEST_KEY_BARRIER", &barrier_s)],
             &["new", "--project", project, "Race", "--commit"],
         )
         .spawn()
@@ -288,6 +358,11 @@ fn two_processes_creating_the_key_at_once_agree() {
         assert_eq!(head[0].authors[0].key, key);
     }
     assert_eq!(fs::read_dir(home.keys_dir()).unwrap().count(), 2);
+    assert_eq!(
+        fs::read_dir(&barrier).unwrap().count(),
+        2,
+        "both processes found no key before either made one"
+    );
 }
 
 /// A second machine: a replica of the store under another Runes home, with
