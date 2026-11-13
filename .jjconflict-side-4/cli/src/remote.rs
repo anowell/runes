@@ -12,14 +12,17 @@
 //!   the `ssh` program (a command line, split on spaces), and
 //!   `RUNES_REMOTE_RUNES` the `runes` run on the far side.
 
+use runes_core::authorship::escape;
 use runes_core::cache;
 use runes_core::config::Store;
 use runes_core::engine::{Applied, ChangeHash, Engine, LogPage, LogPosition, StoreId, WriteLock};
 use runes_core::exchange::wire::{self, TimeoutReader, Wire};
 use runes_core::exchange::{Peer, PostApply, PutReport, Server};
 use runes_core::{Error, Result};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 /// Where a remote replica is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,11 +144,19 @@ fn now() -> i64 {
         .unwrap_or_default()
 }
 
+/// What a session's far side wrote on stderr: the last bytes, kept for
+/// error reports (ssh's own messages, a shell's "not found").
+const STDERR_KEEP: usize = 4096;
+
 /// A session over `ssh` (or `RUNES_SSH`).
 struct SshPeer {
     wire: Wire<TimeoutReader, ChildStdin>,
     child: Child,
     closed: bool,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    /// The `runes` run on the far side, for messages.
+    remote_runes: String,
 }
 
 impl SshPeer {
@@ -154,25 +165,126 @@ impl SshPeer {
             .args(&argv[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| Error::new(format!("cannot run {}: {e}", argv[0])))?;
+            .map_err(|e| {
+                Error::new(format!(
+                    "cannot reach the remote: cannot run {}: {e}",
+                    escape(&argv[0])
+                ))
+            })?;
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
+        let mut err_pipe = child.stderr.take().expect("piped");
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let keep = stderr.clone();
+        let reader = std::thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = err_pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let mut kept = keep.lock().unwrap_or_else(|e| e.into_inner());
+                kept.extend_from_slice(&chunk[..n]);
+                let over = kept.len().saturating_sub(STDERR_KEEP);
+                kept.drain(..over);
+            }
+        });
         Ok(Self {
             wire: Wire::new(TimeoutReader::new(stdout, wire::idle_timeout()), stdin),
             child,
             closed: false,
+            stderr,
+            reader: Some(reader),
+            remote_runes: std::env::var("RUNES_REMOTE_RUNES").unwrap_or_else(|_| "runes".into()),
         })
     }
 
-    fn check<T>(&mut self, r: Result<T>) -> Result<T> {
-        if r.is_err() {
-            self.closed = true;
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+    /// The far side's exit status, if it ends within a second; else it is
+    /// killed.
+    fn finish(&mut self) -> Option<std::process::ExitStatus> {
+        self.closed = true;
+        let start = std::time::Instant::now();
+        let status = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if start.elapsed() < std::time::Duration::from_secs(1) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    break None;
+                }
+            }
+        };
+        self.join_reader();
+        status
+    }
+
+    /// Let the stderr reader finish, for a short while: a far side's child
+    /// can hold the pipe open after the far side itself is gone.
+    fn join_reader(&mut self) {
+        let start = std::time::Instant::now();
+        while self.reader.as_ref().is_some_and(|r| !r.is_finished())
+            && start.elapsed() < std::time::Duration::from_millis(200)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        r
+        if let Some(reader) = self.reader.take().filter(|r| r.is_finished()) {
+            let _ = reader.join();
+        }
+    }
+
+    /// The last lines the far side wrote on stderr, escaped.
+    fn stderr_tail(&self) -> String {
+        let kept = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        let text = String::from_utf8_lossy(&kept);
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let tail = lines[lines.len().saturating_sub(3)..].join(" / ");
+        escape(&tail)
+    }
+
+    /// Say what went wrong as precisely as the far side's exit status and
+    /// stderr allow: ssh exits 255 when it cannot connect, a shell 127 or
+    /// 126 when the command is missing or not executable.
+    fn explain(&self, err: Error, status: Option<std::process::ExitStatus>) -> Error {
+        let tail = self.stderr_tail();
+        let said = if tail.is_empty() {
+            String::new()
+        } else {
+            format!(": {tail}")
+        };
+        let msg = err.to_string();
+        let code = status.and_then(|s| s.code());
+        match code {
+            Some(255) => Error::new(format!(
+                "cannot reach the remote: ssh failed (exit 255){said}"
+            )),
+            Some(126 | 127) => Error::new(format!(
+                "the far side has no runes: `{}` could not be run there (exit {}){said}",
+                escape(&self.remote_runes),
+                code.unwrap_or_default()
+            )),
+            _ if msg.contains("closed the connection") || msg.contains("closed the stream") => {
+                let how = match status {
+                    Some(s) => format!(" ({s})"),
+                    None => String::new(),
+                };
+                Error::new(format!("{msg}{how}{said}"))
+            }
+            _ => err,
+        }
+    }
+
+    fn check<T>(&mut self, r: Result<T>) -> Result<T> {
+        match r {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                let status = self.finish();
+                Err(self.explain(e, status))
+            }
+        }
     }
 }
 
@@ -220,6 +332,7 @@ impl Peer for SshPeer {
         if !self.closed {
             self.closed = true;
             let status = self.child.wait()?;
+            self.join_reader();
             if r.is_ok() && !status.success() {
                 return Err(Error::new(format!(
                     "the remote session ended with {status}"

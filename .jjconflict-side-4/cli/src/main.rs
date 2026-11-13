@@ -932,9 +932,15 @@ fn enforce_store_guard(path: &Path) {
 }
 
 fn load_context() -> Result<(Vec<Store>, UserConfig, PathBuf)> {
-    let mut stores = discover_stores()?;
     let cwd = std::env::current_dir().map_err(|e| Error::new(e.to_string()))?;
     let user_cfg = UserConfig::load_from_dir(&cwd)?;
+    let stores = known_stores(&user_cfg)?;
+    Ok((stores, user_cfg, cwd))
+}
+
+/// The discovered stores, with `user_cfg`'s store definitions merged in.
+fn known_stores(user_cfg: &UserConfig) -> Result<Vec<Store>> {
+    let mut stores = discover_stores()?;
     // Merge store definitions from KDL config (overrides discovered stores)
     for store_def in &user_cfg.stores {
         if store_def.path.is_empty() {
@@ -956,7 +962,7 @@ fn load_context() -> Result<(Vec<Store>, UserConfig, PathBuf)> {
     for store in &stores {
         enforce_store_guard(&store.path);
     }
-    Ok((stores, user_cfg, cwd))
+    Ok(stores)
 }
 fn split_store_prefix(spec: &str) -> (Option<String>, &str) {
     if let Some((store, rest)) = spec.split_once(':') {

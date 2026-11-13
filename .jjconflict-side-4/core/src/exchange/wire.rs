@@ -10,17 +10,39 @@ use super::{Peer, PutReport, Server, MAX_PUT_BYTES, PROTOCOL_MAX, PROTOCOL_MIN};
 use crate::engine::{ChangeHash, LogPage, LogPosition, StoreId, MAX_CHANGE_BYTES};
 use crate::{Error, Result};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::{self, BufWriter, Read, Write};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The largest JSON frame: a page of 10 000 hashes is about 550 KB.
 pub const MAX_CONTROL_FRAME: usize = 4 << 20;
 /// The largest frame of any kind.
 pub const MAX_FRAME: usize = MAX_CHANGE_BYTES;
-/// Hashes per `log` page and per `lacks` request.
+/// Hashes per `log` page and per `lacks` request, and the most entries any
+/// list in any message may have.
 pub const PAGE: usize = 10_000;
+/// The longest path or text a reply may carry in a list.
+pub const MAX_TEXT: usize = 4096;
 const MAX_LENGTH_DIGITS: usize = 10;
+/// Frames are read in steps of this many bytes, so a peer that announces a
+/// large frame and sends little makes the reader allocate little.
+const READ_STEP: usize = 64 << 10;
+
+/// A stream frames are read from. A transport that can give up on a slow
+/// peer is told when a frame starts (with its length) and ends.
+pub trait FrameRead: Read {
+    /// A frame of `len` bytes starts (`Some`), or the frame ended (`None`).
+    fn frame(&mut self, _len: Option<usize>) {}
+}
+
+impl<T: AsRef<[u8]>> FrameRead for io::Cursor<T> {}
+impl FrameRead for &[u8] {}
+impl<R: FrameRead + ?Sized> FrameRead for &mut R {
+    fn frame(&mut self, len: Option<usize>) {
+        (**self).frame(len)
+    }
+}
 
 /// Write one frame.
 pub fn write_frame(w: &mut impl Write, payload: &[u8]) -> Result<()> {
@@ -30,8 +52,8 @@ pub fn write_frame(w: &mut impl Write, payload: &[u8]) -> Result<()> {
 }
 
 /// Read one frame of at most `max` bytes. `None` at a clean end of stream
-/// (before the first byte of a frame).
-pub fn read_frame(r: &mut impl Read, max: usize) -> Result<Option<Vec<u8>>> {
+/// (before the first byte of a frame). The buffer grows as bytes arrive.
+pub fn read_frame(r: &mut impl FrameRead, max: usize) -> Result<Option<Vec<u8>>> {
     let mut digits = Vec::new();
     loop {
         let mut b = [0u8; 1];
@@ -57,15 +79,18 @@ pub fn read_frame(r: &mut impl Read, max: usize) -> Result<Option<Vec<u8>>> {
             "exchange: the peer sent a frame of {len} bytes; the limit is {max}"
         )));
     }
-    let mut buf = vec![0u8; len];
-    let mut got = 0;
-    while got < len {
+    r.frame(Some(len));
+    let mut buf = Vec::new();
+    while buf.len() < len {
+        let got = buf.len();
+        buf.resize((got + READ_STEP).min(len), 0);
         let n = read_some(r, &mut buf[got..])?;
         if n == 0 {
             return Err(Error::new("exchange: the peer closed the stream mid-frame"));
         }
-        got += n;
+        buf.truncate(got + n);
     }
+    r.frame(None);
     Ok(Some(buf))
 }
 
@@ -75,16 +100,14 @@ fn read_some(r: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
             Ok(n) => return Ok(n),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                return Err(Error::new(
-                    "exchange: the peer stopped responding (timeout)",
-                ))
+                return Err(Error::new(format!("exchange: {e}")))
             }
             Err(e) => return Err(Error::new(format!("exchange: {e}"))),
         }
     }
 }
 
-fn read_json(r: &mut impl Read) -> Result<Option<Value>> {
+fn read_json(r: &mut impl FrameRead) -> Result<Option<Value>> {
     let Some(bytes) = read_frame(r, MAX_CONTROL_FRAME)? else {
         return Ok(None);
     };
@@ -102,18 +125,36 @@ fn write_json(w: &mut impl Write, v: &Value) -> Result<()> {
     write_frame(w, v.to_string().as_bytes())
 }
 
-/// A reader that gives up when no byte arrives for `timeout`: a thread
-/// moves the stream's bytes into a channel.
+/// A reader that gives up on a peer that is silent, slow, or simply takes
+/// too long (rn-esd review finding 9): no byte for the idle timeout; a
+/// frame not finished within the idle timeout plus its length at the
+/// minimum rate; or the whole session past its deadline. A thread moves the
+/// stream's bytes into a channel.
 pub struct TimeoutReader {
     rx: mpsc::Receiver<io::Result<Vec<u8>>>,
     buf: Vec<u8>,
     pos: usize,
     timeout: Duration,
+    session_end: Instant,
+    frame_end: Option<Instant>,
+    /// Bytes a second a frame must arrive at, at least.
+    min_rate: u64,
     eof: bool,
 }
 
 impl TimeoutReader {
-    pub fn new(mut inner: impl Read + Send + 'static, timeout: Duration) -> Self {
+    pub fn new(inner: impl Read + Send + 'static, timeout: Duration) -> Self {
+        Self::with_limits(inner, timeout, session_deadline(), min_rate())
+    }
+
+    /// A reader whose session ends `deadline` from now, and whose frames
+    /// must arrive at `min_rate` bytes a second or faster.
+    pub fn with_limits(
+        mut inner: impl Read + Send + 'static,
+        timeout: Duration,
+        deadline: Duration,
+        min_rate: u64,
+    ) -> Self {
         let (tx, rx) = mpsc::sync_channel(4);
         std::thread::spawn(move || {
             let mut chunk = vec![0u8; 64 << 10];
@@ -138,8 +179,20 @@ impl TimeoutReader {
             buf: Vec::new(),
             pos: 0,
             timeout,
+            session_end: Instant::now() + deadline,
+            frame_end: None,
+            min_rate: min_rate.max(1),
             eof: false,
         }
+    }
+}
+
+impl FrameRead for TimeoutReader {
+    fn frame(&mut self, len: Option<usize>) {
+        self.frame_end = len.map(|len| {
+            let allowance = (len as u64).saturating_mul(1000) / self.min_rate;
+            Instant::now() + self.timeout + Duration::from_millis(allowance)
+        });
     }
 }
 
@@ -149,14 +202,27 @@ impl Read for TimeoutReader {
             if self.eof {
                 return Ok(0);
             }
-            match self.rx.recv_timeout(self.timeout) {
+            let now = Instant::now();
+            let (end, why) = match self.frame_end {
+                Some(f) if f < self.session_end => (f, "the peer sends too slowly"),
+                _ => (self.session_end, "the session took too long"),
+            };
+            let (wait, why) = if now + self.timeout < end {
+                (self.timeout, "the peer stopped responding")
+            } else {
+                (end.saturating_duration_since(now), why)
+            };
+            match self.rx.recv_timeout(wait) {
                 Ok(Ok(chunk)) => {
                     self.buf = chunk;
                     self.pos = 0;
                 }
                 Ok(Err(e)) => return Err(e),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"))
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{why} (timeout)"),
+                    ))
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.eof = true;
@@ -171,13 +237,32 @@ impl Read for TimeoutReader {
     }
 }
 
+fn env_u64(var: &str) -> Option<u64> {
+    std::env::var(var).ok().and_then(|v| v.parse().ok())
+}
+
 /// The idle timeout of a session: `RUNES_EXCHANGE_TIMEOUT_MS`, else 120 s.
 pub fn idle_timeout() -> Duration {
-    std::env::var("RUNES_EXCHANGE_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
+    env_u64("RUNES_EXCHANGE_TIMEOUT_MS")
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_secs(120))
+}
+
+/// The longest a session may last: `RUNES_EXCHANGE_DEADLINE_S`, else 4 h.
+pub fn session_deadline() -> Duration {
+    Duration::from_secs(env_u64("RUNES_EXCHANGE_DEADLINE_S").unwrap_or(4 * 3600))
+}
+
+/// The slowest a peer may send a frame, in bytes a second:
+/// `RUNES_EXCHANGE_MIN_RATE`, else 4096.
+pub fn min_rate() -> u64 {
+    env_u64("RUNES_EXCHANGE_MIN_RATE").unwrap_or(4096).max(1)
+}
+
+/// The most change bytes one session may move in either direction:
+/// `RUNES_EXCHANGE_MAX_BYTES`, else 4 GiB.
+pub fn session_bytes() -> u64 {
+    env_u64("RUNES_EXCHANGE_MAX_BYTES").unwrap_or(4 << 30)
 }
 
 fn hashes_json(hashes: &[ChangeHash]) -> Value {
@@ -189,6 +274,7 @@ fn hashes_json(hashes: &[ChangeHash]) -> Value {
     )
 }
 
+/// A list of at most [`PAGE`] distinct change hashes.
 fn parse_hashes(v: &Value, field: &str) -> Result<Vec<ChangeHash>> {
     let list = v
         .get(field)
@@ -199,11 +285,17 @@ fn parse_hashes(v: &Value, field: &str) -> Result<Vec<ChangeHash>> {
             "exchange: more than {PAGE} hashes at once"
         )));
     }
+    let mut seen = HashSet::with_capacity(list.len());
     list.iter()
         .map(|h| {
-            h.as_str()
+            let h = h
+                .as_str()
                 .and_then(ChangeHash::parse)
-                .ok_or_else(|| Error::new("exchange: bad change hash from the peer"))
+                .ok_or_else(|| Error::new("exchange: bad change hash from the peer"))?;
+            if !seen.insert(h) {
+                return Err(Error::new("exchange: the same change twice in one list"));
+            }
+            Ok(h)
         })
         .collect()
 }
@@ -229,27 +321,48 @@ fn paths_json(paths: &[std::path::PathBuf]) -> Value {
     )
 }
 
-fn parse_paths(v: &Value, field: &str) -> Vec<std::path::PathBuf> {
-    v.get(field)
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(std::path::PathBuf::from)
-                .collect()
+/// A list of at most [`PAGE`] texts of at most [`MAX_TEXT`] bytes (paths
+/// and reasons in a reply: data to show, never opened).
+fn parse_texts(v: &Value, field: &str) -> Result<Vec<String>> {
+    let Some(list) = v.get(field) else {
+        return Ok(Vec::new());
+    };
+    let list = list
+        .as_array()
+        .ok_or_else(|| Error::new(format!("exchange: `{field}` is not a list")))?;
+    if list.len() > PAGE {
+        return Err(Error::new(format!(
+            "exchange: more than {PAGE} entries in `{field}`"
+        )));
+    }
+    list.iter()
+        .map(|t| {
+            t.as_str()
+                .filter(|t| t.len() <= MAX_TEXT)
+                .map(str::to_string)
+                .ok_or_else(|| Error::new(format!("exchange: a bad entry in `{field}`")))
         })
-        .unwrap_or_default()
+        .collect()
+}
+
+fn parse_paths(v: &Value, field: &str) -> Result<Vec<std::path::PathBuf>> {
+    Ok(parse_texts(v, field)?
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect())
 }
 
 /// Serve one session: read requests from `r`, answer on `w`, until the
 /// peer says `bye`, closes the stream, or breaks the protocol (an error is
 /// sent, then returned).
-pub fn serve(server: &mut Server, r: &mut impl Read, w: &mut impl Write) -> Result<()> {
+pub fn serve(server: &mut Server, r: &mut impl FrameRead, w: &mut impl Write) -> Result<()> {
     let mut w = BufWriter::new(w);
     let mut frames_out = 0usize;
     let die_after: Option<usize> = std::env::var("RUNES_TEST_EXCHANGE_DIE_AFTER")
         .ok()
         .and_then(|v| v.parse().ok());
+    // Change bytes this session may still receive.
+    let mut budget = session_bytes();
     loop {
         let req = match read_json(r) {
             Ok(Some(req)) => req,
@@ -266,7 +379,7 @@ pub fn serve(server: &mut Server, r: &mut impl Read, w: &mut impl Write) -> Resu
             w.flush()?;
             return Ok(());
         }
-        let result = handle(server, op, &req, r);
+        let result = handle(server, op, &req, r, &mut budget);
         let (reply, extra) = match result {
             Ok(pair) => pair,
             Err(err) => {
@@ -277,12 +390,14 @@ pub fn serve(server: &mut Server, r: &mut impl Read, w: &mut impl Write) -> Resu
         };
         write_json(&mut w, &reply)?;
         frames_out += 1;
-        for bytes in extra {
+        // Change files are read and sent one at a time.
+        for h in extra {
             if die_after.is_some_and(|n| frames_out >= n) {
                 w.flush()?;
                 // Test hook: the server dies in the middle of a transfer.
                 std::process::exit(9);
             }
+            let bytes = server.change_bytes(h)?;
             write_frame(&mut w, &bytes)?;
             frames_out += 1;
         }
@@ -290,13 +405,14 @@ pub fn serve(server: &mut Server, r: &mut impl Read, w: &mut impl Write) -> Resu
     }
 }
 
-/// One request: its JSON reply and any raw frames that follow it.
+/// One request: its JSON reply and the changes whose files follow it.
 fn handle(
     server: &mut Server,
     op: &str,
     req: &Value,
-    r: &mut impl Read,
-) -> Result<(Value, Vec<Vec<u8>>)> {
+    r: &mut impl FrameRead,
+    budget: &mut u64,
+) -> Result<(Value, Vec<ChangeHash>)> {
     if op != "hello" && !server.greeted() {
         return Err(Error::new("exchange: the session must start with hello"));
     }
@@ -343,20 +459,22 @@ fn handle(
         }
         "get" => {
             let hashes = parse_hashes(req, "hashes")?;
-            let bytes = server.get(&hashes)?;
-            (json!({ "count": bytes.len() }), bytes)
+            server.check_get(&hashes)?;
+            (json!({ "count": hashes.len() }), hashes)
         }
         "put" => {
             let hashes = parse_hashes(req, "hashes")?;
             let mut changes = Vec::with_capacity(hashes.len());
-            // The total is bounded as the frames arrive, not after.
+            // The totals are bounded as the frames arrive, not after.
             let mut total = 0usize;
             for h in hashes {
-                let bytes =
-                    read_frame(r, MAX_FRAME.min(MAX_PUT_BYTES - total))?.ok_or_else(|| {
-                        Error::new("exchange: the peer closed the stream in the middle of a push")
-                    })?;
+                let left =
+                    (MAX_PUT_BYTES - total).min(usize::try_from(*budget).unwrap_or(usize::MAX));
+                let bytes = read_frame(r, MAX_FRAME.min(left))?.ok_or_else(|| {
+                    Error::new("exchange: the peer closed the stream in the middle of a push")
+                })?;
                 total += bytes.len();
+                *budget = budget.saturating_sub(bytes.len() as u64);
                 changes.push((h, bytes));
             }
             let report = server.put(&changes)?;
@@ -377,54 +495,54 @@ fn put_json(r: &PutReport) -> Value {
     })
 }
 
+/// A `put` reply, every list bounded; nothing in it is trusted beyond
+/// being shown.
 fn parse_put(v: &Value) -> Result<PutReport> {
+    let signatures = match v.get("signatures") {
+        None => Vec::new(),
+        Some(list) => {
+            let list = list
+                .as_array()
+                .filter(|l| l.len() <= PAGE)
+                .ok_or_else(|| Error::new("exchange: bad `signatures` from the peer"))?;
+            list.iter()
+                .map(|p| {
+                    let h = p.get(0)?.as_str().and_then(ChangeHash::parse)?;
+                    let why = p.get(1)?.as_str().filter(|w| w.len() <= MAX_TEXT)?;
+                    Some((h, why.to_string()))
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| Error::new("exchange: bad `signatures` from the peer"))?
+        }
+    };
     Ok(PutReport {
-        applied: v
-            .get("applied")
-            .map(|_| parse_hashes_unbounded(v, "applied"))
-            .transpose()?
-            .unwrap_or_default(),
-        paths: parse_paths(v, "paths"),
-        conflicts: parse_paths(v, "conflicts"),
-        drafts_kept: parse_paths(v, "drafts_kept"),
-        signatures: v
-            .get("signatures")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|p| {
-                        let h = ChangeHash::parse(p.get(0)?.as_str()?)?;
-                        Some((h, p.get(1)?.as_str()?.to_string()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        applied: match v.get("applied") {
+            Some(_) => parse_hashes(v, "applied")?,
+            None => Vec::new(),
+        },
+        paths: parse_paths(v, "paths")?,
+        conflicts: parse_paths(v, "conflicts")?,
+        drafts_kept: parse_paths(v, "drafts_kept")?,
+        signatures,
         state: get_str(v, "state")?.to_string(),
     })
 }
 
-fn parse_hashes_unbounded(v: &Value, field: &str) -> Result<Vec<ChangeHash>> {
-    v.get(field)
-        .and_then(Value::as_array)
-        .ok_or_else(|| Error::new(format!("exchange: `{field}` missing")))?
-        .iter()
-        .map(|h| {
-            h.as_str()
-                .and_then(ChangeHash::parse)
-                .ok_or_else(|| Error::new("exchange: bad change hash from the peer"))
-        })
-        .collect()
-}
-
 /// The client end of a session over a byte stream.
-pub struct Wire<R: Read, W: Write> {
+pub struct Wire<R: FrameRead, W: Write> {
     r: R,
     w: W,
+    /// Change bytes this session may still receive.
+    budget: u64,
 }
 
-impl<R: Read, W: Write> Wire<R, W> {
+impl<R: FrameRead, W: Write> Wire<R, W> {
     pub fn new(r: R, w: W) -> Self {
-        Self { r, w }
+        Self {
+            r,
+            w,
+            budget: session_bytes(),
+        }
     }
 
     fn call(&mut self, req: Value) -> Result<Value> {
@@ -438,13 +556,17 @@ impl<R: Read, W: Write> Wire<R, W> {
             .ok_or_else(|| Error::new("exchange: the peer closed the connection"))?;
         if let Some(err) = v.get("error") {
             let msg = err.as_str().unwrap_or("unknown error");
-            return Err(Error::new(format!("remote: {msg}")));
+            let msg: String = msg.chars().take(MAX_TEXT).collect();
+            return Err(Error::new(format!(
+                "remote: {}",
+                crate::authorship::escape(&msg)
+            )));
         }
         Ok(v)
     }
 }
 
-impl<R: Read, W: Write> Peer for Wire<R, W> {
+impl<R: FrameRead, W: Write> Peer for Wire<R, W> {
     fn hello(&mut self, store: Option<&StoreId>) -> Result<StoreId> {
         let mut req = json!({"op": "hello", "versions": [PROTOCOL_MIN, PROTOCOL_MAX]});
         if let Some(id) = store {
@@ -475,9 +597,16 @@ impl<R: Read, W: Write> Peer for Wire<R, W> {
     }
 
     fn log(&mut self, from: u64, limit: usize) -> Result<LogPage> {
-        let v = self.call(json!({"op": "log", "from": from, "limit": limit.min(PAGE)}))?;
+        let limit = limit.min(PAGE);
+        let v = self.call(json!({"op": "log", "from": from, "limit": limit}))?;
+        let hashes = parse_hashes(&v, "hashes")?;
+        if hashes.len() > limit {
+            return Err(Error::new(
+                "exchange: the peer sent a longer log page than asked",
+            ));
+        }
         Ok(LogPage {
-            hashes: parse_hashes(&v, "hashes")?,
+            hashes,
             next: get_u64(&v, "next")?,
             state: get_str(&v, "state")?.to_string(),
             done: v.get("done").and_then(Value::as_bool).unwrap_or(true),
@@ -491,19 +620,22 @@ impl<R: Read, W: Write> Peer for Wire<R, W> {
 
     fn get(&mut self, hashes: &[ChangeHash]) -> Result<Vec<Vec<u8>>> {
         let v = self.call(json!({"op": "get", "hashes": hashes_json(hashes)}))?;
-        let count = get_u64(&v, "count")? as usize;
-        if count != hashes.len() {
+        let count = get_u64(&v, "count")?;
+        if count != hashes.len() as u64 {
             return Err(Error::new(
                 "exchange: the peer sent the wrong number of changes",
             ));
         }
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(hashes.len());
         let mut total = 0usize;
         for _ in 0..count {
-            let bytes = read_frame(&mut self.r, MAX_FRAME.min(MAX_PUT_BYTES - total))?.ok_or_else(
-                || Error::new("exchange: the peer closed the connection mid-transfer"),
-            )?;
+            let left =
+                (MAX_PUT_BYTES - total).min(usize::try_from(self.budget).unwrap_or(usize::MAX));
+            let bytes = read_frame(&mut self.r, MAX_FRAME.min(left))?.ok_or_else(|| {
+                Error::new("exchange: the peer closed the connection mid-transfer")
+            })?;
             total += bytes.len();
+            self.budget = self.budget.saturating_sub(bytes.len() as u64);
             out.push(bytes);
         }
         Ok(out)

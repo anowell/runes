@@ -18,8 +18,18 @@ pub mod wire;
 use crate::authorship::keys::load_claims;
 use crate::authorship::sshsig::SecretKey;
 use crate::engine::{
-    Applied, ChangeHash, Engine, KnownKeys, LogPage, LogPosition, StoreId, Verdict, WriteLock,
+    is_state, Applied, ChangeHash, Engine, KnownKeys, LogPage, LogPosition, StoreId, Verdict,
+    WriteLock,
 };
+
+/// A state the peer sent, checked before it is kept or sent back.
+fn their_state(state: String) -> Result<String> {
+    if is_state(&state) {
+        Ok(state)
+    } else {
+        Err(Error::new("exchange: a bad state from the peer"))
+    }
+}
 use crate::{Error, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,8 +41,10 @@ pub const PROTOCOL_MAX: u64 = 1;
 const GET_BATCH: usize = 200;
 const PUT_BATCH: usize = 1000;
 const PUT_BATCH_BYTES: usize = 64 << 20;
-/// The most a peer may push in one `put`.
+/// The most a peer may push in one `put`, or send in reply to one `get`.
 pub const MAX_PUT_BYTES: usize = 256 << 20;
+/// The most changes a peer may claim to hold in one session.
+pub const MAX_SESSION_CHANGES: u64 = 10_000_000;
 
 /// What a `put` did on the receiving side.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -252,9 +264,37 @@ impl Server {
         self.engine()?.lacks(hashes)
     }
 
-    pub fn get(&self, hashes: &[ChangeHash]) -> Result<Vec<Vec<u8>>> {
+    /// Refuse a `get` whose files would come to more than
+    /// [`MAX_PUT_BYTES`], from their sizes, before reading any of them.
+    pub fn check_get(&self, hashes: &[ChangeHash]) -> Result<()> {
         let engine = self.engine()?;
-        hashes.iter().map(|h| engine.change_bytes(*h)).collect()
+        let mut seen = std::collections::HashSet::new();
+        if !hashes.iter().all(|h| seen.insert(*h)) {
+            return Err(Error::new("exchange: the same change twice in one list"));
+        }
+        if let Some(h) = engine.lacks(hashes)?.first() {
+            return Err(Error::new(format!("change {h} is not in this store")));
+        }
+        let mut total = 0u64;
+        for h in hashes {
+            total += engine.change_size(*h)?;
+            if total > MAX_PUT_BYTES as u64 {
+                return Err(Error::new(format!(
+                    "exchange: a get of more than {MAX_PUT_BYTES} bytes; ask for fewer changes"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The file of one change, read when it is sent.
+    pub fn change_bytes(&self, hash: ChangeHash) -> Result<Vec<u8>> {
+        self.engine()?.change_bytes(hash)
+    }
+
+    pub fn get(&self, hashes: &[ChangeHash]) -> Result<Vec<Vec<u8>>> {
+        self.check_get(hashes)?;
+        hashes.iter().map(|h| self.change_bytes(*h)).collect()
     }
 
     pub fn put(&self, changes: &[(ChangeHash, Vec<u8>)]) -> Result<PutReport> {
@@ -357,6 +397,8 @@ impl Hints {
 #[derive(Clone, Debug, Default)]
 pub struct PullReport {
     pub fetched: usize,
+    /// Damaged change files fetched again ([`Engine::damaged`]).
+    pub repaired: usize,
     pub outcome: ApplyOutcome,
 }
 
@@ -380,32 +422,61 @@ pub fn pull(
     let mut hints = Hints::load(&root, remote);
     engine.sweep_incoming()?;
     peer.hello(Some(&engine.store_id()?))?;
+    let repaired = repair_damaged(engine, peer)?;
     let theirs = peer.state()?;
+    let theirs = LogPosition {
+        state: their_state(theirs.state)?,
+        ..theirs
+    };
     let ours = engine.channel_position()?;
     if theirs.state == ours.state {
         peer.bye()?;
-        return Ok(PullReport::default());
+        return Ok(PullReport {
+            repaired,
+            ..PullReport::default()
+        });
+    }
+    if theirs.changes > MAX_SESSION_CHANGES {
+        return Err(Error::new(format!(
+            "exchange: the peer claims {} changes; a session handles at most {MAX_SESSION_CHANGES}",
+            theirs.changes
+        )));
     }
     let mut from = 0;
     if let Some(state) = &hints.pulled {
-        from = peer.position(state)?.unwrap_or(0);
+        from = peer
+            .position(state)?
+            .filter(|n| *n <= theirs.changes)
+            .unwrap_or(0);
     }
+    // The log is read up to the length the peer claimed, each page exactly
+    // where the last ended: a peer cannot keep a pull paging forever.
     let mut missing = Vec::new();
-    let mut end_state;
-    loop {
-        let page = peer.log(from, wire::PAGE)?;
-        if page.next < from || (page.hashes.is_empty() && !page.done) {
-            return Err(Error::new("exchange: the peer's log pages do not advance"));
+    let mut end_state = theirs.state.clone();
+    while from < theirs.changes {
+        let want = (theirs.changes - from).min(wire::PAGE as u64) as usize;
+        let page = peer.log(from, want)?;
+        if page.hashes.is_empty()
+            || page.hashes.len() > want
+            || page.next != from + page.hashes.len() as u64
+        {
+            return Err(Error::new("exchange: the peer's log pages do not add up"));
         }
         missing.extend(engine.lacks(&page.hashes)?);
         from = page.next;
-        end_state = page.state;
-        if page.done {
-            break;
-        }
+        end_state = their_state(page.state)?;
+    }
+    let mut seen = std::collections::HashSet::new();
+    if !missing.iter().all(|h| seen.insert(*h)) {
+        return Err(Error::new("exchange: the peer's log lists a change twice"));
     }
     for chunk in missing.chunks(GET_BATCH) {
         let bytes = peer.get(chunk)?;
+        if bytes.len() != chunk.len() {
+            return Err(Error::new(
+                "exchange: the peer sent the wrong number of changes",
+            ));
+        }
         for (hash, bytes) in chunk.iter().zip(bytes) {
             engine.receive_change(*hash, &bytes)?;
         }
@@ -420,8 +491,41 @@ pub fn pull(
     hints.save(&root, remote)?;
     Ok(PullReport {
         fetched: missing.len(),
+        repaired,
         outcome,
     })
+}
+
+/// Fetch again, from a peer that has them, the files of changes this store
+/// holds but found damaged (rn-esd review finding 7).
+fn repair_damaged(engine: &Engine, peer: &mut dyn Peer) -> Result<usize> {
+    let damaged = engine.damaged()?;
+    if damaged.is_empty() {
+        return Ok(0);
+    }
+    let mut repaired = 0;
+    for chunk in damaged.chunks(GET_BATCH) {
+        let lacks = peer.lacks(chunk)?;
+        let have: Vec<ChangeHash> = chunk
+            .iter()
+            .filter(|h| !lacks.contains(h))
+            .copied()
+            .collect();
+        if have.is_empty() {
+            continue;
+        }
+        let bytes = peer.get(&have)?;
+        if bytes.len() != have.len() {
+            return Err(Error::new(
+                "exchange: the peer sent the wrong number of changes",
+            ));
+        }
+        for (hash, bytes) in have.iter().zip(bytes) {
+            engine.receive_change(*hash, &bytes)?;
+            repaired += 1;
+        }
+    }
+    Ok(repaired)
 }
 
 /// Send the peer the changes it lacks. Before sending, each unsigned change
@@ -437,6 +541,10 @@ pub fn push(
     let mut hints = Hints::load(&root, remote);
     peer.hello(Some(&engine.store_id()?))?;
     let theirs = peer.state()?;
+    let theirs = LogPosition {
+        state: their_state(theirs.state)?,
+        ..theirs
+    };
     let ours = engine.channel_position()?;
     if theirs.state == ours.state {
         peer.bye()?;
@@ -453,7 +561,14 @@ pub fn push(
     loop {
         let page = engine.log_page(from, wire::PAGE)?;
         if !page.hashes.is_empty() {
-            missing.extend(peer.lacks(&page.hashes)?);
+            let lacks = peer.lacks(&page.hashes)?;
+            let asked: std::collections::HashSet<_> = page.hashes.iter().collect();
+            if !lacks.iter().all(|h| asked.contains(h)) {
+                return Err(Error::new(
+                    "exchange: the peer lacks changes it was not asked about",
+                ));
+            }
+            missing.extend(lacks);
         }
         from = page.next;
         end = end.max(page.next);
@@ -485,7 +600,7 @@ pub fn push(
         report.conflicts.extend(r.conflicts);
         report.drafts_kept.extend(r.drafts_kept);
         report.signatures.extend(r.signatures);
-        report.state = r.state;
+        report.state = their_state(r.state)?;
         batch.clear();
         Ok(())
     };
@@ -515,6 +630,12 @@ pub fn push(
 
 /// Make a new store at `root` that replicates the peer's: the same store id
 /// (so the same root change), then everything the peer has.
+///
+/// A new store is built in a hidden sibling, `.<name>.partial-<pid>`, and
+/// renamed to `root` only once complete, so a failed or interrupted clone
+/// leaves no half store behind and can simply be retried (rn-esd review
+/// finding 13). Partials of dead processes are removed first. A `root` that
+/// already holds this store is pulled into in place.
 pub fn clone(
     root: &Path,
     peer: &mut dyn Peer,
@@ -522,12 +643,60 @@ pub fn clone(
     hook: &dyn PostApply,
 ) -> Result<PullReport> {
     let id = peer.hello(None)?;
-    let engine = Engine::init_with_id(root, &id)?;
-    if engine.store_id()? != id {
-        return Err(Error::new(format!(
-            "{} already holds a different store",
-            root.display()
-        )));
+    if crate::engine::is_store(root) {
+        let engine = Engine::open(root)?;
+        if engine.store_id()? != id {
+            return Err(Error::new(format!(
+                "{} already holds a different store",
+                root.display()
+            )));
+        }
+        return pull(&engine, peer, remote, hook);
     }
-    pull(&engine, peer, remote, hook)
+    if root.exists() && root.read_dir()?.next().is_some() {
+        return Err(Error::new(format!("{} is not empty", root.display())));
+    }
+    let (parent, name) = match (root.parent(), root.file_name()) {
+        (Some(p), Some(n)) => (p, n.to_string_lossy().to_string()),
+        _ => return Err(Error::new(format!("cannot clone into {}", root.display()))),
+    };
+    fs::create_dir_all(parent)?;
+    sweep_partials(parent, &name);
+    let partial = parent.join(format!(".{name}.partial-{}", std::process::id()));
+    if partial.exists() {
+        fs::remove_dir_all(&partial)?;
+    }
+    let built = Engine::init_with_id(&partial, &id).and_then(|engine| {
+        let report = pull(&engine, peer, remote, hook)?;
+        drop(engine);
+        if root.exists() {
+            fs::remove_dir(root)?;
+        }
+        fs::rename(&partial, root)?;
+        Ok(report)
+    });
+    if built.is_err() {
+        let _ = fs::remove_dir_all(&partial);
+    }
+    built
+}
+
+/// Remove the clone partials of `name` in `parent` left by dead processes.
+fn sweep_partials(parent: &Path, name: &str) {
+    let prefix = format!(".{name}.partial-");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name().to_string_lossy().to_string();
+        let Some(pid) = file
+            .strip_prefix(&prefix)
+            .and_then(|p| p.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if pid != std::process::id() as i32 && !crate::engine::process_alive(pid) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }

@@ -175,6 +175,11 @@ impl super::StoreId {
     }
 }
 
+/// Whether `text` is a channel state as the exchange sends it.
+pub fn is_state(text: &str) -> bool {
+    text.len() <= 64 && Merkle::from_base32(text.as_bytes()).is_some()
+}
+
 fn merkle(state: &str) -> Result<Merkle> {
     Merkle::from_base32(state.as_bytes()).ok_or_else(|| Error::new(format!("bad state {state:?}")))
 }
@@ -1076,7 +1081,8 @@ fn pending_name() -> String {
     format!("{}-{:x}.pending", std::process::id(), h.finish())
 }
 
-fn process_alive(pid: i32) -> bool {
+/// Whether process `pid` is running (always true where that cannot be told).
+pub fn process_alive(pid: i32) -> bool {
     #[cfg(unix)]
     {
         // SAFETY: signal 0 only checks that the process exists.

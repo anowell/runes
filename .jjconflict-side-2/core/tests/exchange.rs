@@ -1087,3 +1087,25 @@ fn refused_pushes_leave_no_change_files() {
     }
     assert_eq!(tree(&b.root), before);
 }
+
+/// rn-esd review finding 10: a peer's change message reaches the log with
+/// its control characters escaped; its lines stay lines.
+#[test]
+fn peer_messages_are_escaped() {
+    let (a, b) = pair("escape");
+    let x = a.new_rune("eeeee", "base");
+    pull(&b, &a);
+    a.edit(&x, "edited");
+    let h = *a.engine.change_set().unwrap().last().unwrap();
+    let forged = forge(&a, h, |c| {
+        c.hashed.header.message = "msg\u{1b}[2Jline\r\nFAKE\u{7}LINE".into();
+    });
+    let r = b.greeted().put(&[forged]).unwrap();
+    assert_eq!(r.applied.len(), 1);
+    let log = b.engine.log(1, true).unwrap();
+    assert_eq!(log[0].message, "msg\\u{1b}[2Jline\\u{d}\nFAKE\\u{7}LINE");
+    assert!(log[0]
+        .paths
+        .iter()
+        .all(|p| !p.chars().any(char::is_control)));
+}

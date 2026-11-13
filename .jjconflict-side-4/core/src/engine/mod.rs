@@ -40,7 +40,7 @@ mod exchange;
 mod signatures;
 pub mod store_paths;
 pub use change_file::MAX_CHANGE_BYTES;
-pub use exchange::{Applied, LogPage, Received};
+pub use exchange::{is_state, process_alive, Applied, LogPage, Received};
 pub use signatures::{change_file_authors, verify_change_file, Invalid, KnownKeys, Verdict};
 
 /// The engine pinned by this build (rn-j5m). Benchmark fixtures are cached
@@ -1149,8 +1149,10 @@ impl Engine {
     }
 
     fn info(&self, hash: Hash, with_paths: bool) -> Result<ChangeInfo> {
+        let damaged =
+            |e: &dyn std::fmt::Display| self.note_damaged(ChangeHash(hash), &e.to_string());
         let (header, deps, paths) = if with_paths {
-            let change = e!("read change", self.changes.get_change(&hash))?;
+            let change = self.changes.get_change(&hash).map_err(|e| damaged(&e))?;
             let paths = change_paths(&change);
             (
                 change.hashed.header.clone(),
@@ -1158,21 +1160,24 @@ impl Engine {
                 paths,
             )
         } else {
-            let header = e!("read change header", self.changes.get_header(&hash))?;
+            let header = self.changes.get_header(&hash).map_err(|e| damaged(&e))?;
             (header, Vec::new(), Vec::new())
         };
+        // Messages and paths may come from any peer: control characters are
+        // escaped here, before anything shows them (rn-esd review finding 10).
+        use crate::authorship::{escape, escape_lines};
         Ok(ChangeInfo {
             hash: ChangeHash(hash),
             authors: header.authors.iter().map(Author::from_pijul).collect(),
             timestamp: header.timestamp.as_second(),
-            message: header.message,
+            message: escape_lines(&header.message),
             deps: deps.into_iter().map(ChangeHash).collect(),
-            paths,
+            paths: paths.iter().map(|p| escape(p)).collect(),
             batch: header
                 .description
                 .as_deref()
                 .and_then(|d| d.strip_prefix("batch "))
-                .map(str::to_string),
+                .map(escape),
         })
     }
 

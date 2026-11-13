@@ -1,23 +1,49 @@
 //! `runes pull`, `push`, `sync`, `store clone|publish|remote` and the hidden
 //! `serve --stdio` (rn-esd). Exit codes for pull, push and sync: 0 done and
-//! clean; 2 no remote configured; 3 done, with conflicts left; 1 failure
-//! (the report says what did succeed).
+//! clean; 2 no remote configured; 3 done, with conflicts left (here, or
+//! reported by the remote); 1 failure (the report says what did succeed),
+//! or, when the cause can be told: 4 the remote cannot be reached (ssh
+//! failed), 5 the far side has no `runes`, 6 the peer speaks another
+//! protocol version or holds another store, 7 the peer closed the
+//! connection. With `--json` the report is printed on every outcome,
+//! failures included; `error_kind` names the cause.
 
 use crate::remote::{self, CliHook, Location};
 use crate::user_config;
 use crate::{engine_for, load_context, resolve_commit_author, resolve_store_with_context};
+use runes_core::authorship::escape;
 use runes_core::authorship::keys::PersonKeys;
 use runes_core::authorship::sshsig::SecretKey;
 use runes_core::cache;
 use runes_core::config::Store;
 use runes_core::exchange::{self, PullReport, PushReport};
-use runes_core::model::parse_doc;
+use runes_core::layout;
 use runes_core::paths::runes_home;
 use runes_core::{Error, Result};
 use std::path::{Path, PathBuf};
 
 pub const EXIT_NO_REMOTE: i32 = 2;
 pub const EXIT_CONFLICTS: i32 = 3;
+pub const EXIT_UNREACHABLE: i32 = 4;
+pub const EXIT_NO_REMOTE_RUNES: i32 = 5;
+pub const EXIT_PROTOCOL: i32 = 6;
+pub const EXIT_CLOSED: i32 = 7;
+
+/// What kind of failure an error message reports, and its exit code.
+pub fn error_kind(msg: &str) -> (&'static str, i32) {
+    let has = |s: &str| msg.contains(s);
+    if has("cannot reach the remote") {
+        ("unreachable", EXIT_UNREACHABLE)
+    } else if has("the far side has no runes") {
+        ("no-remote-runes", EXIT_NO_REMOTE_RUNES)
+    } else if has("protocol version") || has("different stores") || has("garbage from the peer") {
+        ("protocol", EXIT_PROTOCOL)
+    } else if has("closed the connection") || has("closed the stream") {
+        ("closed", EXIT_CLOSED)
+    } else {
+        ("failed", 1)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -39,6 +65,8 @@ struct Report {
     drafts: Vec<String>,
     /// Signature problems in what was received.
     signatures: Vec<String>,
+    /// Damaged change files fetched again.
+    repaired: usize,
     errors: Vec<String>,
 }
 
@@ -53,11 +81,19 @@ impl Report {
             "conflicts": self.conflicts,
             "drafts_kept": self.drafts,
             "signature_problems": self.signatures,
+            "repaired": self.repaired,
             "errors": self.errors,
+            "error_kind": self.errors.first().map(|e| error_kind(e).0),
         })
     }
 
     fn print(&self, direction: Direction) {
+        if self.remote.is_empty() {
+            for err in &self.errors {
+                eprintln!("error: {err}");
+            }
+            return;
+        }
         if matches!(direction, Direction::Pull | Direction::Both) {
             println!("Pulled {} change(s) from {}", self.pulled, self.remote);
         }
@@ -82,11 +118,14 @@ impl Report {
         for err in &self.errors {
             eprintln!("error: {err}");
         }
+        if self.repaired > 0 {
+            println!("Repaired {} damaged change file(s)", self.repaired);
+        }
     }
 
     fn exit_code(&self) -> i32 {
-        if !self.errors.is_empty() {
-            1
+        if let Some(e) = self.errors.first() {
+            error_kind(e).1
         } else if !self.conflicts.is_empty() {
             EXIT_CONFLICTS
         } else {
@@ -95,15 +134,14 @@ impl Report {
     }
 }
 
-/// A rune id for a store-relative path, else the path.
-fn rune_label(store: &Store, rel: &Path) -> String {
-    parse_doc(&store.path.join(rel))
-        .map(|d| d.id)
-        .unwrap_or_else(|_| rel.display().to_string())
+/// A rune id for a store-relative path, from its name alone, else the
+/// path, escaped. Paths a remote reports are only shown: never opened.
+fn rune_label(rel: &Path) -> String {
+    escape(&layout::path_id(rel).unwrap_or_else(|| rel.to_string_lossy().into_owned()))
 }
 
-fn labels(store: &Store, paths: &[PathBuf]) -> Vec<String> {
-    let mut out: Vec<String> = paths.iter().map(|p| rune_label(store, p)).collect();
+fn labels(paths: &[PathBuf]) -> Vec<String> {
+    let mut out: Vec<String> = paths.iter().map(|p| rune_label(p)).collect();
     out.sort();
     out.dedup();
     out
@@ -161,17 +199,20 @@ fn do_pull(store: &Store, url: &str, remote: &str, report: &mut Report) -> Resul
     let hook = CliHook {
         store: Some(store.clone()),
     };
-    let PullReport { fetched, outcome } = exchange::pull(&engine, peer.as_mut(), remote, &hook)?;
+    let PullReport {
+        fetched,
+        repaired,
+        outcome,
+    } = exchange::pull(&engine, peer.as_mut(), remote, &hook)?;
     report.pulled += fetched;
-    report.conflicts.extend(labels(store, &outcome.conflicts));
-    report
-        .drafts
-        .extend(labels(store, &outcome.applied.drafts_kept));
+    report.repaired += repaired;
+    report.conflicts.extend(labels(&outcome.conflicts));
+    report.drafts.extend(labels(&outcome.applied.drafts_kept));
     report.signatures.extend(
         outcome
             .signatures
             .iter()
-            .map(|(h, why)| format!("{h}: {why}")),
+            .map(|(h, why)| format!("{h}: {}", escape(why))),
     );
     Ok(())
 }
@@ -188,60 +229,77 @@ fn do_push(store: &Store, url: &str, remote: &str, init: bool, report: &mut Repo
     } = exchange::push(&engine, peer.as_mut(), remote, key.as_ref())?;
     report.pushed += sent.len();
     report.signed += signed.len();
-    report.conflicts.extend(labels(store, &put.conflicts));
+    report.conflicts.extend(labels(&put.conflicts));
     Ok(())
 }
 
-/// `runes pull` / `push` / `sync`: returns the exit code.
+/// `runes pull` / `push` / `sync`: returns the exit code. Every outcome
+/// prints a report under `--json`, an early failure (an unknown store or
+/// remote) included.
 pub fn run(
     direction: Direction,
     store: Option<&str>,
     remote: Option<&str>,
     json: bool,
 ) -> Result<i32> {
-    let (cfg, user_cfg, cwd) = load_context()?;
-    let store = resolve_store_with_context(&cfg, &user_cfg, &cwd, store)?;
-    let Some((name, url)) = pick_remote(&store, remote)? else {
-        let msg = format!(
-            "store '{}' has no remote; add one with `runes store remote add origin <url>`",
-            store.name
-        );
-        if json {
-            let mut r = Report::default();
-            r.errors.push(msg);
-            println!("{}", r.json());
-        } else {
-            eprintln!("{msg}");
+    let mut report = Report::default();
+    let code = match exchange_with(direction, store, remote, &mut report) {
+        Ok(None) => report.exit_code(),
+        Ok(Some(code)) => code,
+        Err(e) => {
+            report.errors.push(e.to_string());
+            report.exit_code()
         }
-        return Ok(EXIT_NO_REMOTE);
     };
-    let mut report = Report {
-        remote: name.clone(),
-        ..Report::default()
-    };
-    if matches!(direction, Direction::Pull | Direction::Both) {
-        if let Err(e) = do_pull(&store, &url, &name, &mut report) {
-            report.errors.push(format!("pull: {e}"));
-        }
-    }
-    if matches!(direction, Direction::Push | Direction::Both) && report.errors.is_empty() {
-        if let Err(e) = do_push(&store, &url, &name, false, &mut report) {
-            report.errors.push(format!("push: {e}"));
-        }
-    }
-    report.conflicts.sort();
-    report.conflicts.dedup();
     if json {
         println!("{}", serde_json::to_string_pretty(&report.json()).unwrap());
     } else {
         report.print(direction);
     }
-    Ok(report.exit_code())
+    Ok(code)
+}
+
+/// The exchange itself; `Some(code)` for an outcome that is not a failure
+/// of the exchange (no remote).
+fn exchange_with(
+    direction: Direction,
+    store: Option<&str>,
+    remote: Option<&str>,
+    report: &mut Report,
+) -> Result<Option<i32>> {
+    let (cfg, user_cfg, cwd) = load_context()?;
+    let store = resolve_store_with_context(&cfg, &user_cfg, &cwd, store)?;
+    let Some((name, url)) = pick_remote(&store, remote)? else {
+        report.errors.push(format!(
+            "store '{}' has no remote; add one with `runes store remote add origin <url>`",
+            store.name
+        ));
+        return Ok(Some(EXIT_NO_REMOTE));
+    };
+    report.remote = name.clone();
+    if matches!(direction, Direction::Pull | Direction::Both) {
+        if let Err(e) = do_pull(&store, &url, &name, report) {
+            report.errors.push(format!("pull: {e}"));
+        }
+    }
+    if matches!(direction, Direction::Push | Direction::Both) && report.errors.is_empty() {
+        if let Err(e) = do_push(&store, &url, &name, false, report) {
+            report.errors.push(format!("push: {e}"));
+        }
+    }
+    // Conflicts that stand here, whichever exchange made them.
+    if let Ok(standing) = engine_for(&store).and_then(|e| e.standing_conflicts()) {
+        report.conflicts.extend(labels(&standing));
+    }
+    report.conflicts.sort();
+    report.conflicts.dedup();
+    Ok(None)
 }
 
 /// Store names and URLs are names in config: plain characters only.
 fn check_name(what: &str, name: &str) -> Result<()> {
     let ok = !name.is_empty()
+        && !name.starts_with('.')
         && name.len() <= 64
         && name
             .bytes()
@@ -250,7 +308,7 @@ fn check_name(what: &str, name: &str) -> Result<()> {
         Ok(())
     } else {
         Err(Error::new(format!(
-            "{what} '{name}' must be 1 to 64 characters from [A-Za-z0-9._-]"
+            "{what} '{name}' must be 1 to 64 characters from [A-Za-z0-9._-], not starting with '.'"
         )))
     }
 }
@@ -388,6 +446,72 @@ pub fn publish(store: Option<&str>, remote_name: &str) -> Result<()> {
 /// `runes serve --stdio [--init] <path>`.
 pub fn serve(path: &Path, init: bool) -> Result<()> {
     crate::enforce_store_guard(path);
-    let (known, _, _) = load_context()?;
+    // Only this home's stores: the global config, never a local one the
+    // working directory happens to sit in.
+    let known = crate::known_stores(&user_config::UserConfig::load_global()?)?;
+    check_served(path, init, &known)?;
     remote::serve_stdio(path, init, &known)
+}
+
+/// What `serve` may serve (rn-esd review finding 15): the path comes from
+/// the client's command line, so only a store this Runes home knows (one
+/// in `stores/` or one defined in the global config) is served, and `--init` only
+/// creates a new store as `<runes home>/stores/<name>`, with a valid name
+/// and an empty or missing directory.
+fn check_served(path: &Path, init: bool, known: &[Store]) -> Result<()> {
+    if known.iter().any(|s| remote::same_path(&s.path, path)) {
+        return Ok(());
+    }
+    let refuse = || {
+        Error::new(format!(
+            "{} is not a store this Runes home serves",
+            escape(&path.display().to_string())
+        ))
+    };
+    if !init {
+        return Err(refuse());
+    }
+    let stores = runes_home()?.join("stores");
+    std::fs::create_dir_all(&stores)?;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(refuse());
+    };
+    let under_stores = match (parent.canonicalize(), stores.canonicalize()) {
+        (Ok(p), Ok(s)) => p == s,
+        _ => false,
+    };
+    let empty = !path.exists() || path.read_dir()?.next().is_none();
+    if !under_stores || !empty {
+        return Err(refuse());
+    }
+    check_name("store name", &name.to_string_lossy())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Paths a remote reports are labelled by name alone: never opened
+    /// (`/dev/zero` would never end), and escaped.
+    #[test]
+    fn remote_paths_are_only_labels() {
+        let got = labels(&[
+            PathBuf::from("/dev/zero"),
+            PathBuf::from("proj/0bd/abcde--x.md"),
+            PathBuf::from("evil\u{1b}[2J"),
+        ]);
+        assert_eq!(got, ["/dev/zero", "evil\\u{1b}[2J", "proj-abcde"]);
+    }
+
+    #[test]
+    fn error_kinds() {
+        assert_eq!(error_kind("push: cannot reach the remote: ssh failed").1, 4);
+        assert_eq!(error_kind("pull: the far side has no runes: x").1, 5);
+        assert_eq!(
+            error_kind("remote: exchange: protocol version mismatch").1,
+            6
+        );
+        assert_eq!(error_kind("exchange: the peer closed the connection").1, 7);
+        assert_eq!(error_kind("anything else").1, 1);
+    }
 }

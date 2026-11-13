@@ -86,6 +86,12 @@ pub fn escape(text: &str) -> String {
         .collect()
 }
 
+/// [`escape`], keeping line breaks: for multi-line text such as a change
+/// message, whose lines are shown as lines.
+pub fn escape_lines(text: &str) -> String {
+    text.split('\n').map(escape).collect::<Vec<_>>().join("\n")
+}
+
 fn is_agent(author: &Author) -> bool {
     author.extra.get(ROLE).map(String::as_str) == Some(ROLE_AGENT)
 }

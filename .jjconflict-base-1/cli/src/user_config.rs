@@ -61,8 +61,18 @@ impl UserConfig {
     }
 
     pub fn load_from_dir(start: &Path) -> Result<Self> {
+        Self::load_files(find_config_paths(start)?)
+    }
+
+    /// The global config alone, ignoring any repo's local config.
+    pub fn load_global() -> Result<Self> {
+        let global = global_config_path()?;
+        Self::load_files(global.exists().then_some(global).into_iter().collect())
+    }
+
+    fn load_files(paths: Vec<PathBuf>) -> Result<Self> {
         let mut config = UserConfig::default();
-        for path in find_config_paths(start)? {
+        for path in paths {
             let text = fs::read_to_string(&path)?;
             let doc = text
                 .parse::<KdlDocument>()

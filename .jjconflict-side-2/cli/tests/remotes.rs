@@ -12,7 +12,8 @@ use std::process::{Command, Output, Stdio};
 mod support;
 use runes_core::authorship::keys::load_claims;
 use runes_core::engine::{ChangeHash, Engine, KnownKeys, Verdict};
-use runes_core::exchange::{self, wire::Wire, ReportConflicts};
+use runes_core::exchange::wire::{TimeoutReader, Wire};
+use runes_core::exchange::{self, Peer, ReportConflicts};
 use support::TestEnv;
 
 const FAKE_SSH: &str = r#"#!/bin/sh
@@ -338,7 +339,8 @@ fn sync_with_conflict_exits_3_and_lists_ids() {
 }
 
 /// The pull of a sync works and its push fails (ssh refuses the second
-/// connection): exit 1, and the report says what was pulled.
+/// connection): exit 4 (unreachable), ssh's own message in the error, and
+/// the report says what was pulled.
 #[test]
 fn sync_push_failure_after_pull_reports_partial() {
     let (_hub, mut others, _) = network("partial", 2);
@@ -350,11 +352,14 @@ fn sync_push_failure_after_pull_reports_partial() {
     let next: u32 = count.trim().parse::<u32>().unwrap() + 2;
     b.extra.push(("FAKE_SSH_FAIL_AT".into(), next.to_string()));
     let (code, json) = b.sync_json(&["sync"]);
-    assert_eq!(code, 1, "{json}");
+    assert_eq!(code, 4, "{json}");
     assert!(json["pulled"].as_u64().unwrap() >= 1, "{json}");
     assert_eq!(json["pushed"], 0);
+    assert_eq!(json["error_kind"], "unreachable", "{json}");
     let errors = json["errors"].as_array().unwrap();
-    assert!(errors[0].as_str().unwrap().starts_with("push:"), "{json}");
+    let err = errors[0].as_str().unwrap();
+    assert!(err.starts_with("push:"), "{json}");
+    assert!(err.contains("Connection refused"), "{json}");
 }
 
 /// The server's stream is cut mid-transfer: the pull fails and applies
@@ -502,7 +507,10 @@ fn serve_stdio_roundtrip() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let wire_in = child.stdout.take().unwrap();
+    let wire_in = TimeoutReader::new(
+        child.stdout.take().unwrap(),
+        std::time::Duration::from_secs(20),
+    );
     let wire_out = child.stdin.take().unwrap();
     let mut wire = Wire::new(wire_in, wire_out);
     let target = hub.env.join("clone");
@@ -568,4 +576,144 @@ fn store_publish_creates_the_remote() {
     m.ok(&["store", "remote", "remove", "origin"]);
     assert_eq!(m.ok(&["store", "remote", "list"]), "");
     let _ = Path::new(&target);
+}
+
+/// `--json` prints the report on every failure, early ones included
+/// (rn-esd review finding 14).
+#[test]
+fn json_report_on_every_failure() {
+    let (_hub, others, _) = network("jsonfail", 1);
+    let a = &others[0];
+    for args in [
+        vec!["pull", "--store", "nope"],
+        vec!["pull", "--remote", "nope"],
+        vec!["push", "--remote", "nope"],
+        vec!["sync", "--store", "nope"],
+    ] {
+        let (code, json) = a.sync_json(&args);
+        assert_eq!(code, 1, "{args:?}: {json}");
+        assert!(!json["errors"].as_array().unwrap().is_empty(), "{json}");
+        assert_eq!(json["error_kind"], "failed");
+    }
+}
+
+/// A far-side `runes` that is only a script: `body` is what it does.
+fn far_side(m: &Machine, name: &str, body: &str) -> String {
+    let path = m.env.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path.to_string_lossy().into_owned()
+}
+
+/// Each way an ssh exchange can fail is told apart, in the message and the
+/// exit code: ssh cannot connect (4), no `runes` on the far side (5), a
+/// protocol mismatch (6), the peer closing the connection (7).
+#[test]
+fn ssh_failures_are_told_apart() {
+    let (_hub, mut others, _) = network("kinds", 2);
+    let b = &mut others[1];
+    let mismatch = {
+        let body = r#"{"error":"exchange: protocol version mismatch: this runes speaks 9 to 9, the peer 1 to 1"}"#;
+        format!("printf '%s\\n%s' {} '{body}'; cat > /dev/null", body.len())
+    };
+    let cases = [
+        (
+            "FAKE_SSH_FAIL_AT",
+            "1".to_string(),
+            4,
+            "unreachable",
+            "Connection refused",
+        ),
+        (
+            "RUNES_REMOTE_RUNES",
+            b.env.join("missing/runes").to_string_lossy().into_owned(),
+            5,
+            "no-remote-runes",
+            "could not be run there",
+        ),
+        (
+            "RUNES_REMOTE_RUNES",
+            far_side(b, "speaks-v9", &mismatch),
+            6,
+            "protocol",
+            "protocol version mismatch",
+        ),
+        (
+            "RUNES_REMOTE_RUNES",
+            far_side(b, "says-nothing", "exit 0"),
+            7,
+            "closed",
+            "closed the connection",
+        ),
+    ];
+    for (var, value, code, kind, text) in cases {
+        b.extra = vec![(var.to_string(), value)];
+        let (got, json) = b.sync_json(&["pull"]);
+        assert_eq!(got, code, "{var}: {json}");
+        assert_eq!(json["error_kind"], kind, "{json}");
+        let err = json["errors"][0].as_str().unwrap();
+        assert!(err.contains(text), "{err}");
+    }
+    b.extra.clear();
+}
+
+/// `serve` serves only stores its Runes home knows, and `--init` creates
+/// one only under `<home>/stores/` (rn-esd review finding 15).
+#[test]
+fn serve_is_scoped_to_known_stores() {
+    let hub = Machine::new("serve-scope", "hub@example.com");
+    hub.init();
+    let outside = hub.env.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let elsewhere = hub.env.join("elsewhere");
+    let stores = hub.env.runes_home().join("stores");
+    let escaping = format!("{}/../../escaped", stores.display());
+    let s = |p: &Path| p.to_string_lossy().to_string();
+    let refused = [
+        (vec![s(&outside)], "unknown"),
+        (vec!["--init".into(), s(&elsewhere)], "init outside stores"),
+        (vec!["--init".into(), escaping], "init escaping"),
+        (
+            vec!["--init".into(), s(&stores.join(".hidden"))],
+            "hidden name",
+        ),
+        (vec!["--init".into(), s(&stores.join("a b"))], "bad name"),
+    ];
+    for (rest, what) in refused {
+        let mut args = vec!["serve", "--stdio"];
+        args.extend(rest.iter().map(String::as_str));
+        let out = hub.cmd(&args).stdin(Stdio::null()).output().unwrap();
+        assert!(!out.status.success(), "{what}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("not a store this Runes home serves")
+                || String::from_utf8_lossy(&out.stderr).contains("must be 1 to 64"),
+            "{what}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!elsewhere.exists());
+    assert!(!hub.env.join("escaped").exists());
+    // A new store under stores/ is served with --init, and then known.
+    let fresh = stores.join("fresh");
+    let mut child = hub
+        .cmd(&["serve", "--stdio", "--init", &fresh.to_string_lossy()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let wire_in = TimeoutReader::new(
+        child.stdout.take().unwrap(),
+        std::time::Duration::from_secs(20),
+    );
+    let mut wire = Wire::new(wire_in, child.stdin.take().unwrap());
+    let id = runes_core::engine::StoreId::new([9; 32], 2026);
+    Peer::hello(&mut wire, Some(&id)).unwrap();
+    Peer::bye(&mut wire).unwrap();
+    drop(wire);
+    assert!(child.wait().unwrap().success());
+    assert!(fresh.join(".pijul").is_dir());
 }

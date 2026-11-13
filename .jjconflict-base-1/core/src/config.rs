@@ -15,7 +15,7 @@ pub fn is_store_dir(path: &Path) -> bool {
 }
 
 /// Discover stores by scanning `<runes home>/stores/`.
-/// Each subdirectory that holds a store becomes one; a jj store is listed
+/// Each non-hidden subdirectory that holds a store becomes one; a jj store is listed
 /// too, so using it reports the migration path.
 pub fn discover_stores() -> Result<Vec<Store>> {
     let stores_dir = crate::paths::runes_home()?.join("stores");
@@ -31,7 +31,8 @@ pub fn discover_stores() -> Result<Vec<Store>> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if is_store_dir(&path) {
+        // Hidden directories are clones in progress (rn-esd), never stores.
+        if !name.starts_with('.') && is_store_dir(&path) {
             stores.push(Store { name, path });
         }
     }
