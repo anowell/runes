@@ -1091,6 +1091,39 @@ impl Trial {
         Ok(None)
     }
 
+    /// rn-c3w case 7: replaying each replica's own log, in its order, on a
+    /// fresh store with no resolver run reproduces that replica's rendering
+    /// of every diverging file: the changes alone draw the file
+    /// differently by apply order, whatever built them.
+    fn order_alone(&mut self, differ: &BTreeSet<String>) -> Res<()> {
+        let keyed = |r: &Replica| -> Res<BTreeMap<String, String>> {
+            Ok(checkout(r)?
+                .into_iter()
+                .map(|(p, t)| (file_key(&p), canonical(&t)))
+                .collect())
+        };
+        let mut all = true;
+        for r in &self.rs {
+            let fresh = Replica::new(&format!("order{:x}", self.seed), "replay");
+            {
+                let lock = fresh.engine.lock_write().map_err(err("lock"))?;
+                testing::apply(&fresh.engine, &lock, &r.engine, &r.log())
+                    .map_err(err("replay apply"))?;
+            }
+            let (mine, again) = (keyed(r)?, keyed(&fresh)?);
+            all &= differ.iter().all(|f| mine.get(f) == again.get(f));
+        }
+        if all {
+            for f in differ {
+                self.symptoms
+                    .entry(f.clone())
+                    .or_default()
+                    .insert(Symptom::DrawnByApplyOrderAlone);
+            }
+        }
+        Ok(())
+    }
+
     /// Runes both renamed and deleted: their presence is a random choice.
     fn unsure(&self) -> BTreeSet<String> {
         self.renamed.intersection(&self.deleted).cloned().collect()
@@ -1141,6 +1174,9 @@ impl Trial {
             let rs: Vec<&Replica> = self.rs.iter().collect();
             let key = differ.iter().next().cloned().unwrap_or_default();
             eprintln!("{}", minimize(&rs, &key, self.seed)?);
+        }
+        if !differ.is_empty() {
+            self.order_alone(&differ)?;
         }
         // A divergence fails the trial, but only after the reports are
         // compared: case 4 is known only when they agree.
@@ -1584,6 +1620,7 @@ fn soak_unknowns_replay_as_classified() {
         (0xc1a5_5028u64, None),
         (0x50a2_0074, Some("rn-c3w/2")),
         (0xc1a5_5165, Some("rn-c3w/6")),
+        (0x60a3_018b, Some("rn-c3w/7")),
     ] {
         let mut stats = BTreeMap::new();
         let k = 3 + (seed % 2) as usize;

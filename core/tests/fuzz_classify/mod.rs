@@ -58,6 +58,10 @@ pub enum Symptom {
     /// replica's log order: the inputs draw the file differently by apply
     /// order.
     ResolutionInputsDrawnByApplyOrder,
+    /// Case 7: replaying each replica's own log, in its order, on a fresh
+    /// store with no resolver reproduces each replica's rendering: the
+    /// same changes draw the file differently by apply order alone.
+    DrawnByApplyOrderAlone,
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +143,13 @@ pub const KNOWN_BUGS: &[KnownBug] = &[
         symptom: Symptom::ResolutionInputsDrawnByApplyOrder,
         kinds: &[FailureKind::RebuildMismatch],
         after_prose_resolution: true,
+    },
+    KnownBug {
+        id: "rn-c3w/7",
+        summary: "same changes, drawn differently by apply order alone (fresh replays reproduce each replica)",
+        symptom: Symptom::DrawnByApplyOrderAlone,
+        kinds: &[FailureKind::Divergence],
+        after_prose_resolution: false,
     },
 ];
 
