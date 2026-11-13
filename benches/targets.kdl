@@ -37,11 +37,16 @@ target "search.page-all-match" tier="standard" gate=#false owner="rn-xzr"
 target "list.all" tier="standard" p95-ms=500 gate=#false owner="rn-xzr"
 target "cache.cold-rebuild" tier="standard" p95-ms=6000 gate=#false owner="rn-xzr"
 target "cache.catch-up-1000" tier="standard" p95-ms=250 gate=#false owner="rn-xzr"
-target "new.one" tier="standard" p95-ms=50 gate=#false owner="rn-6at"
-target "resolve.nocache" tier="standard" p95-ms=60 gate=#false owner="rn-6at"
+// rn-6at rows (bucketed layout): resolve.nocache 35-47ms and diff.one 6-10ms
+// stay at their caps. new.one measured 25-30ms quiet but 52ms at load ~7, so
+// its gate is that worst + 50% (78ms, rounded to 80) rather than the 50ms
+// spec cap. commit.100 names its 100 runes: 276-506ms, so 760ms.
+// smoke-1m commit.one is unmeasured (needs ~10GB free) and stays ungated.
+target "new.one" tier="standard" p95-ms=80 gate=#true owner="rn-6at"
+target "resolve.nocache" tier="standard" p95-ms=60 gate=#true owner="rn-6at"
 target "commit.one" tier="standard" p95-ms=50 gate=#true owner="rn-cjn"
-target "commit.100" tier="standard" gate=#false owner="rn-6at"
-target "diff.one" tier="standard" p95-ms=20 gate=#false owner="rn-6at"
+target "commit.100" tier="standard" p95-ms=760 gate=#true owner="rn-6at"
+target "diff.one" tier="standard" p95-ms=20 gate=#true owner="rn-6at"
 target "commit.one" tier="smoke-1m" p95-ms=80 gate=#false owner="rn-6at"
 target "comment.one" tier="standard" gate=#false owner="rn-ghj"
 target "fold.one" tier="standard" p95-ms=20 gate=#false owner="rn-ghj"
