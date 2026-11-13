@@ -93,6 +93,7 @@ pub fn describe(
     history: &History,
     plan: &Plan,
     wc: &[Change],
+    stale_before: &[String],
     params: &Params,
     refused: &[String],
 ) -> String {
@@ -203,6 +204,7 @@ pub fn describe(
             (false, Uncommitted::Leave) => " (left in the backup only)",
         }
     );
+    out.push_str(&uncommitted_lines(history, wc, stale_before));
     let _ = writeln!(
         out,
         "config: the definition of store '{}' loses its `backend` key ({})",
@@ -220,6 +222,39 @@ pub fn describe(
         for path in refused {
             let _ = writeln!(out, "  {}", crate::authorship::escape(path));
         }
+    }
+    out
+}
+
+/// One line per uncommitted path, with its kind and what each
+/// `--uncommitted` choice does with it (e2e-migration M1).
+fn uncommitted_lines(history: &History, wc: &[Change], stale_before: &[String]) -> String {
+    let mut out = String::new();
+    for c in wc {
+        let path = crate::authorship::escape(&c.path);
+        let (kind, carry, leave) = match (&c.after, history.head_tree.contains_key(&c.path)) {
+            (None, _) if stale_before.contains(&c.path) => (
+                "deleted",
+                "a stale duplicate copy: dropped",
+                "a stale duplicate copy: dropped",
+            ),
+            (None, _) => (
+                "deleted",
+                "absent from the new store (Runes never records a file deletion: `runes delete <id>` makes it a tombstone; `runes commit` writes it back)",
+                "kept in the new store as last committed",
+            ),
+            (Some(_), true) => (
+                "modified",
+                "an unrecorded edit in the new store",
+                "the new store holds the last committed text; the edit stays in the backup",
+            ),
+            (Some(_), false) => (
+                "added",
+                "an unrecorded file in the new store (a new rune is placed in a bucket)",
+                "only in the backup",
+            ),
+        };
+        let _ = writeln!(out, "  {kind} {path}: carry: {carry}; leave: {leave}");
     }
     out
 }
@@ -263,7 +298,7 @@ pub fn migrate(params: &Params, hooks: &mut Hooks) -> Result<Outcome> {
     if !wc.is_empty() && params.uncommitted == Uncommitted::Refuse && !params.dry_run {
         let shown: Vec<&str> = wc.iter().take(10).map(|c| c.path.as_str()).collect();
         return Err(Error::new(format!(
-            "the jj working copy has {} uncommitted file(s) ({}{}). Commit them with the previous runes, or choose --uncommitted carry (keep them as unrecorded edits in the new store) or --uncommitted leave (keep them only in the backup)",
+            "the jj working copy has {} uncommitted file(s) ({}{}). Choose --uncommitted carry (keep them as unrecorded edits in the new store) or --uncommitted leave (keep them only in the backup); `--dry-run --uncommitted carry` lists each file and what each choice does with it",
             wc.len(),
             shown.join(", "),
             if wc.len() > shown.len() { ", …" } else { "" }
@@ -280,6 +315,7 @@ pub fn migrate(params: &Params, hooks: &mut Hooks) -> Result<Outcome> {
         jj: &jj,
         root: store,
     };
+    let stale_before = plan.stale_paths();
     let wc_step = if params.uncommitted == Uncommitted::Carry && !wc.is_empty() {
         Some(plan::working_copy(
             &mut plan,
@@ -292,7 +328,7 @@ pub fn migrate(params: &Params, hooks: &mut Hooks) -> Result<Outcome> {
         None
     };
     let refused = plan.refused_paths(wc_step.as_ref());
-    let plan_text = describe(&history, &plan, &wc, params, &refused);
+    let plan_text = describe(&history, &plan, &wc, &stale_before, params, &refused);
     if !refused.is_empty() && !params.dry_run {
         let shown: Vec<String> = refused
             .iter()

@@ -191,6 +191,10 @@ fn cli_migrate_json() {
     assert_eq!(v["verified"]["runes"], 2, "{v}");
     assert!(PathBuf::from(v["backup"].as_str().unwrap()).is_dir(), "{v}");
     assert_migrated(&s);
+    // After a finished conversion, --rollback undoes it (e2e-migration M7).
+    let (ok, v) = json(&["store", "doctor", "proj", "--rollback"]);
+    assert!(ok, "{v}");
+    assert_eq!(v["action"], "undone", "{v}");
     let (ok, v) = json(&["store", "doctor", "proj", "--rollback"]);
     assert!(!ok);
     assert_eq!(v["error"]["code"], "error", "{v}");
@@ -267,6 +271,15 @@ fn cli_migrate_resumes_after_a_crash_at_each_step() {
         let s = setup(&format!("migrate-resume-{point}"));
         let out = run(&s, &["store", "doctor", "proj", "--from-jj"], Some(point));
         assert!(!out.status.success(), "{point}: not killed");
+        // Plain commands name the interrupted swap at every point, never
+        // the conversion hint (e2e-migration M6).
+        let out = run(&s, &["list", "all", "--project", ""], None);
+        assert!(!out.status.success(), "{point}");
+        assert!(
+            text(&out).contains("interrupted") && !text(&out).contains("uses jj"),
+            "{point}: {}",
+            text(&out)
+        );
         // A new --from-jj refuses while the marker is there.
         let out = run(&s, &["store", "doctor", "proj", "--from-jj"], None);
         assert!(!out.status.success(), "{point}");
@@ -403,4 +416,131 @@ fn cli_half_swapped_store_is_not_used_and_rollback_keeps_later_work() {
     assert!(out.status.success(), "{}", text(&out));
     assert_migrated(&s);
     assert!(s.store.join(path).is_file());
+}
+
+fn find_file(root: &std::path::Path, name: &str) -> Option<PathBuf> {
+    for entry in fs::read_dir(root).ok()?.flatten() {
+        let p = entry.path();
+        if p.file_name().is_some_and(|n| n == name) {
+            return Some(p);
+        }
+        if p.is_dir() && !p.file_name().is_some_and(|n| n == ".pijul") {
+            if let Some(found) = find_file(&p, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// e2e-migration M5: a rollback after the new store stood in place never
+/// deletes edits made there by hand (never recorded): the new store is
+/// moved into the backup directory instead.
+#[test]
+fn cli_rollback_keeps_unrecorded_edits_of_the_new_store() {
+    let s = setup("migrate-rollback-hand-edit");
+    let before = tree_checksum(&s.store.join(".jj")).unwrap();
+    let out = run(
+        &s,
+        &["store", "doctor", "proj", "--from-jj"],
+        Some("migrate-3"),
+    );
+    assert!(!out.status.success(), "not killed");
+    let file = find_file(&s.store, "abc--a.md").expect("migrated rune");
+    let mut text_now = fs::read_to_string(&file).unwrap();
+    text_now.push_str("\nhand edit, never recorded\n");
+    fs::write(&file, &text_now).unwrap();
+    let rel = file.strip_prefix(&s.store).unwrap().to_path_buf();
+    let out = run(&s, &["store", "doctor", "proj", "--rollback"], None);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("never recorded"), "{}", text(&out));
+    assert_rolled_back(&s, &before);
+    let kept = fs::read_dir(backups(&s))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("rolled-back-pijul-store"))
+        .find(|p| p.is_dir())
+        .expect("the new store kept in the backup directory");
+    assert_eq!(fs::read_to_string(kept.join(rel)).unwrap(), text_now);
+}
+
+/// e2e-migration M1: the dry run names every uncommitted path with its kind
+/// and what each `--uncommitted` choice does with it.
+#[test]
+fn cli_migrate_dry_run_lists_each_uncommitted_path() {
+    let s = setup("migrate-uncommitted-list");
+    fs::write(s.store.join("rn/abc--a.md"), "draft").unwrap();
+    fs::remove_file(s.store.join("rn/bcd--b.md")).unwrap();
+    fs::write(
+        s.store.join("rn/cde--c.md"),
+        rune("task", "rn-cde", "C", "new"),
+    )
+    .unwrap();
+    let out = run(
+        &s,
+        &["store", "doctor", "proj", "--from-jj", "--dry-run"],
+        None,
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    let t = text(&out);
+    for line in [
+        "modified rn/abc--a.md: carry: an unrecorded edit",
+        "deleted rn/bcd--b.md: carry: absent from the new store",
+        "added rn/cde--c.md: carry: an unrecorded file",
+    ] {
+        assert!(t.contains(line), "{line}\n{t}");
+    }
+    assert!(
+        t.contains("leave: kept in the new store as last committed"),
+        "{t}"
+    );
+}
+
+/// e2e-migration M7: `store doctor <store> --rollback` after a finished
+/// conversion puts the jj store and the config back and keeps the Pijul
+/// store in the backup directory; refused when the Pijul store holds later
+/// changes. The new build's index is not left for the jj-era binary.
+#[test]
+fn cli_rollback_after_a_finished_conversion() {
+    let s = setup("migrate-undo");
+    let before = tree_checksum(&s.store.join(".jj")).unwrap();
+    let out = run(&s, &["store", "doctor", "proj", "--from-jj"], None);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_migrated(&s);
+    let index = s.env.runes_home().join("cache").join("proj.index.sqlite");
+    assert!(index.exists());
+    // No leftover of the verification's index (e2e-migration L1).
+    let left: Vec<String> = fs::read_dir(s.env.runes_home().join("cache"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("migrating-check"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    let out = run(&s, &["store", "doctor", "proj", "--rollback"], None);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_rolled_back(&s, &before);
+    assert!(!index.exists());
+    let kept = fs::read_dir(backups(&s))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("rolled-back-pijul-store"))
+        .find(|p| p.is_dir())
+        .expect("the Pijul store kept");
+    assert!(runes_core::engine::is_store(&kept));
+
+    // Converted again, then used: the undo is refused and changes nothing.
+    let s = setup("migrate-undo-later");
+    let out = run(&s, &["store", "doctor", "proj", "--from-jj"], None);
+    assert!(out.status.success(), "{}", text(&out));
+    let out = run(&s, &["new", "Later", "--project", "rn", "--commit"], None);
+    assert!(out.status.success(), "{}", text(&out));
+    let out = run(&s, &["store", "doctor", "proj", "--rollback"], None);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains("made after the conversion"),
+        "{}",
+        text(&out)
+    );
+    assert_migrated(&s);
 }

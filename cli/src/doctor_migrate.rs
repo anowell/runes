@@ -35,10 +35,10 @@ fn marker_of(store: &Path) -> Option<PathBuf> {
     .find(|p| p.is_file())
 }
 
-/// Whether `store` is the new store of an interrupted swap (its marker
-/// in its root).
-pub fn marker_in(store: &Path) -> bool {
-    store.join(MARKER).is_file()
+/// Whether a swap of `store` is under way or was interrupted: its marker
+/// in the store or in the store being built (e2e-migration M6).
+pub fn swap_under_way(store: &Path) -> bool {
+    marker_of(store).is_some()
 }
 
 /// Whether a migration of `name` was interrupted.
@@ -66,7 +66,7 @@ fn tell(line: &str) {
 
 /// `store doctor --from-jj | --rollback`, and finishing an interrupted
 /// swap. `--json` (docs/schema.md): `{store, action, ...}`, `action` one of
-/// `dry-run`, `migrated`, `resumed`, `rolled-back`.
+/// `dry-run`, `migrated`, `resumed`, `rolled-back`, `undone`.
 #[cfg(feature = "migrate-jj")]
 pub fn run(
     name: &str,
@@ -87,16 +87,24 @@ pub fn run(
             )));
         }
         if rollback {
-            let swap = cutover::rollback(&marker)?;
+            let done = cutover::rollback(&marker)?;
+            let swap = &done.swap;
             tell(&format!(
                 "Rolled back: the jj store is at {} again and the config is restored.",
                 swap.store.display()
             ));
+            if let Some(kept) = &done.kept_new_store {
+                tell(&format!(
+                    "The Pijul store held edits that were never recorded; it is kept at {} (delete it once nothing there is needed).",
+                    kept.display()
+                ));
+            }
             if output::json() {
                 output::object(serde_json::json!({
                     "store": name,
                     "action": "rolled-back",
                     "path": swap.store.display().to_string(),
+                    "keptNewStore": done.kept_new_store.as_ref().map(|p| p.display().to_string()),
                 }));
             }
             return Ok(());
@@ -114,9 +122,7 @@ pub fn run(
         return Ok(());
     }
     if rollback {
-        return Err(Error::new(format!(
-            "no interrupted migration of '{name}' to roll back"
-        )));
+        return undo_finished(name, &store);
     }
     let uncommitted = Uncommitted::parse(uncommitted)?;
     let home = runes_home()?;
@@ -145,7 +151,8 @@ pub fn run(
                 .filter(|row| row.conflict < 2)
                 .count())
         })();
-        for suffix in ["", "-wal", "-shm"] {
+        // The lock too (e2e-migration L1): nothing else uses this index.
+        for suffix in ["", "-wal", "-shm", ".lock"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
         }
         result
@@ -235,7 +242,68 @@ fn after_swap(swap: &runes_core::migrate::cutover::Swap) {
         swap.backup_store().display()
     ));
     tell("Next, before any agent runs again:");
-    tell("  1. keep every agent stopped: the previous runes binary cannot read the new store;");
+    tell("  1. keep every agent stopped: the previous (jj-era) runes binary is NOT locked out. It still lists the store, writes edits it cannot record, and creates new runes outside the buckets. This build never records those new runes (`runes store doctor` lists them) and keeps its own index file, but an edit the old binary wrote stays in the file as an unrecorded edit;");
     tell("  2. relink the installed runes (e.g. ~/bin/runes) to this build;");
-    tell("  3. then resume agents.");
+    tell("  3. then resume agents. To undo: `runes store doctor <store> --rollback` (refused once the store holds new changes).");
+}
+
+/// `store doctor <store> --rollback` after a finished conversion: undo it
+/// from the latest backup of the store (e2e-migration M7).
+#[cfg(feature = "migrate-jj")]
+fn undo_finished(name: &str, store: &Path) -> Result<()> {
+    use runes_core::migrate::cutover;
+    let home = runes_home()?;
+    let backups = home.join("backups");
+    let prefix = format!("{name}-jj-");
+    let backup = std::fs::read_dir(&backups)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .filter(|p| p.join("store").join(".jj").is_dir() && p.join(cutover::CHANGE_MAP).is_file())
+        .max_by_key(|p| {
+            std::fs::metadata(p.join(cutover::CHANGE_MAP))
+                .and_then(|m| m.modified())
+                .ok()
+        });
+    let Some(backup) = backup else {
+        return Err(Error::new(format!(
+            "no interrupted migration of '{name}', and no jj backup of it in {} to go back to",
+            backups.display()
+        )));
+    };
+    let config = super::user_config::global_config_path()?;
+    let swap = cutover::Swap {
+        name: name.to_string(),
+        store: store.to_path_buf(),
+        migrating: cutover::migrating_path(store),
+        backup,
+        config: config.is_file().then_some(config),
+    };
+    let done = cutover::undo(&swap)?;
+    // The new build's index of the store would describe the Pijul store.
+    let cache = home.join("cache");
+    for suffix in ["", "-wal", "-shm", ".lock"] {
+        let _ = std::fs::remove_file(cache.join(format!("{name}.index.sqlite{suffix}")));
+    }
+    let kept = done
+        .kept_new_store
+        .as_ref()
+        .map(|p| p.display().to_string());
+    tell(&format!(
+        "Undone: the jj store is at {} again and the config is restored; the Pijul store is kept at {}. Relink the jj-era runes before agents resume.",
+        store.display(),
+        kept.as_deref().unwrap_or("?")
+    ));
+    if output::json() {
+        output::object(serde_json::json!({
+            "store": name,
+            "action": "undone",
+            "path": store.display().to_string(),
+            "keptNewStore": kept,
+        }));
+    }
+    Ok(())
 }

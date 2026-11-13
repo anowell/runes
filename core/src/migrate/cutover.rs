@@ -301,15 +301,32 @@ fn changes_since(swap: &Swap, root: &Path) -> Result<Vec<crate::engine::ChangeHa
 }
 
 /// Undo an interrupted (or finished but still marked) swap: the old config
-/// back, the jj store back in place, the new store deleted. Refused when
+/// back, the jj store back in place, the new store deleted (or, when it
+/// stood in place and holds unrecorded edits, moved to
+/// `<backup>/`[`ROLLED_BACK`]). Refused when
 /// the new store holds changes the migration did not make (rn-uf6 review
 /// H2): work recorded after a crash is never deleted by a rollback.
-pub fn rollback(marker: &Path) -> Result<Swap> {
+pub fn rollback(marker: &Path) -> Result<RolledBack> {
     let (swap, _) = read_marker(marker)?;
     let _lock = lock_run(&swap.store)?;
     let (swap, _) = read_marker(marker)?;
     // Until the jj store is back, the new store may have been used.
-    if !swap.store.join(".jj").is_dir() {
+    let was_in_place = !swap.store.join(".jj").is_dir();
+    // Unrecorded edits in a new store that stood in place (a person or
+    // agent edits files directly) are kept: the store is moved into the
+    // backup directory instead of deleted (e2e-migration M5).
+    let mut keep_new = false;
+    if was_in_place {
+        let new_store = [&swap.store, &swap.migrating]
+            .into_iter()
+            .find(|p| is_new_store(p));
+        if let Some(root) = new_store {
+            keep_new = !crate::engine::Engine::open(root)?
+                .modified_paths()?
+                .is_empty();
+        }
+    }
+    if was_in_place {
         let new_store = [&swap.store, &swap.migrating]
             .into_iter()
             .find(|p| is_new_store(p));
@@ -348,15 +365,77 @@ pub fn rollback(marker: &Path) -> Result<Swap> {
             jj.display()
         )));
     }
+    let kept = swap.backup.join(ROLLED_BACK);
+    if keep_new && swap.migrating.exists() && !kept.exists() {
+        fs::create_dir_all(&swap.backup)?;
+        fs::rename(&swap.migrating, &kept)?;
+    }
     // The notes and config copy have nothing to back up any more.
-    if !jj.exists() && swap.backup.is_dir() {
+    if !jj.exists() && !kept.exists() && swap.backup.is_dir() {
         fs::remove_dir_all(&swap.backup)?;
     }
     crash_point("rollback-3");
     if swap.migrating.exists() {
         fs::remove_dir_all(&swap.migrating)?;
     }
-    Ok(swap)
+    Ok(RolledBack {
+        kept_new_store: kept.exists().then_some(kept),
+        swap,
+    })
+}
+
+/// Undo a finished conversion (e2e-migration M7): the old config back, the
+/// jj store from `swap`'s backup back in place, and the Pijul store moved
+/// into the backup directory (`<backup>/`[`ROLLED_BACK`]), never deleted.
+/// Refused, changing nothing, when the Pijul store holds changes the
+/// migration did not make (they would not be carried back).
+pub fn undo(swap: &Swap) -> Result<RolledBack> {
+    let _lock = lock_run(&swap.store)?;
+    let jj = swap.backup_store();
+    if !is_new_store(&swap.store) || !jj.join(".jj").is_dir() {
+        return Err(Error::new(format!(
+            "{} is not a converted store with its jj backup at {}",
+            swap.store.display(),
+            jj.display()
+        )));
+    }
+    let later = changes_since(swap, &swap.store)?;
+    if !later.is_empty() {
+        return Err(Error::new(format!(
+            "the Pijul store at {} holds {} change(s) made after the conversion (first {}); undoing it would leave them behind, so it is refused",
+            swap.store.display(),
+            later.len(),
+            later[0]
+        )));
+    }
+    let kept = swap.backup.join(ROLLED_BACK);
+    if kept.exists() {
+        return Err(Error::new(format!("{} already exists", kept.display())));
+    }
+    if let Some(config) = &swap.config {
+        let before = swap.backup.join(CONFIG_BEFORE);
+        if before.is_file() {
+            fs::copy(&before, config)?;
+        }
+    }
+    fs::rename(&swap.store, &kept)?;
+    fs::rename(&jj, &swap.store)?;
+    Ok(RolledBack {
+        swap: swap.clone(),
+        kept_new_store: Some(kept),
+    })
+}
+
+/// Where a rollback keeps a new store that held unrecorded edits, in the
+/// backup directory.
+pub const ROLLED_BACK: &str = "rolled-back-pijul-store";
+
+/// What [`rollback`] did.
+#[derive(Debug)]
+pub struct RolledBack {
+    pub swap: Swap,
+    /// The new store, kept because it held unrecorded edits.
+    pub kept_new_store: Option<PathBuf>,
 }
 
 #[cfg(test)]
