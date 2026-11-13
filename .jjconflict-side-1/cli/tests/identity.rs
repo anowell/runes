@@ -1,0 +1,400 @@
+//! Authorship as rn-a2j decided it, through the CLI (rn-zoy): who a change
+//! is by, the key it names, the store's key claims, and how `log` and `show`
+//! attribute a change.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+mod support;
+use runes_core::authorship::keys::{load_claims, KeyClaim, CLAIMS_DIR};
+use runes_core::authorship::sshsig::PublicKey;
+use runes_core::authorship::{ON_BEHALF_OF, ROLE, ROLE_AGENT, SESSION};
+use runes_core::engine::{Author, ChangeInfo, ChangeMeta, Engine};
+use support::TestEnv;
+
+const ANA: &str = "Ana Ruiz <ana@example.com>";
+
+struct Home {
+    env: TestEnv,
+    store: PathBuf,
+}
+
+impl Home {
+    fn new(name: &str) -> Self {
+        let env = TestEnv::new(name);
+        let store = env.runes_home().join("stores").join("test");
+        let home = Self { env, store };
+        home.ok(
+            &[],
+            &[
+                "store",
+                "init",
+                "test",
+                "--path",
+                &home.store_s(),
+                "--default",
+            ],
+        );
+        home
+    }
+
+    fn store_s(&self) -> String {
+        self.store.to_string_lossy().to_string()
+    }
+
+    /// `runes` with no identity in the environment, then `envs`.
+    fn cmd(&self, envs: &[(&str, &str)], args: &[&str]) -> Command {
+        let mut cmd = self.env.runes();
+        cmd.env_remove("RUNES_USER").args(args);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+
+    fn ok(&self, envs: &[(&str, &str)], args: &[&str]) -> String {
+        let out = self.cmd(envs, args).output().unwrap();
+        check(args, &out)
+    }
+
+    fn new_rune(&self, envs: &[(&str, &str)], title: &str) -> String {
+        let out = self.ok(envs, &["new", "--project", "test:proj", title, "--commit"]);
+        out.lines()
+            .next()
+            .unwrap()
+            .trim()
+            .trim_start_matches("Created ")
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    fn keys_dir(&self) -> PathBuf {
+        self.env.runes_home().join("keys")
+    }
+
+    fn public_key(&self, slug: &str) -> PublicKey {
+        let line = fs::read_to_string(self.keys_dir().join(format!("{slug}.pub"))).unwrap();
+        PublicKey::from_openssh(&line).unwrap()
+    }
+
+    fn log(&self) -> Vec<ChangeInfo> {
+        Engine::open(&self.store).unwrap().log(100, true).unwrap()
+    }
+
+    fn head(&self) -> ChangeInfo {
+        self.log().into_iter().next().unwrap()
+    }
+}
+
+fn check(args: &[&str], out: &Output) -> String {
+    assert!(
+        out.status.success(),
+        "runes {} failed:\n{}\n{}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+fn user(who: &str) -> [(&'static str, &str); 1] {
+    [("RUNES_USER", who)]
+}
+
+#[test]
+fn person_change_has_one_author() {
+    let home = Home::new("person-one-author");
+    home.new_rune(&user(ANA), "Person change");
+    let head = home.head();
+    assert_eq!(head.authors.len(), 1, "{:?}", head.authors);
+    let person = &head.authors[0];
+    assert_eq!(
+        (person.name.as_str(), person.email.as_str()),
+        ("Ana Ruiz", "ana@example.com")
+    );
+    assert_eq!(person.key, home.public_key("ana@example.com").to_base64());
+    assert!(person.extra.is_empty(), "{:?}", person.extra);
+}
+
+#[test]
+fn agent_change_has_person_then_agent_entry() {
+    let home = Home::new("agent-two-authors");
+    home.ok(
+        &[],
+        &["config", "set", "user.email", "ana@example.com", "--global"],
+    );
+    let agent = [("CLAUDECODE", "1"), ("RUNES_SESSION", "session-7")];
+    home.new_rune(&agent, "Agent change");
+    let head = home.head();
+    assert_eq!(head.authors.len(), 2, "{:?}", head.authors);
+    assert_eq!(head.authors[0].email, "ana@example.com");
+    assert_eq!(
+        head.authors[0].key,
+        home.public_key("ana@example.com").to_base64()
+    );
+    let entry = &head.authors[1];
+    assert_eq!(
+        (
+            entry.name.as_str(),
+            entry.email.as_str(),
+            entry.key.as_str()
+        ),
+        ("claude", "", "")
+    );
+    let expected = [
+        (ON_BEHALF_OF, "ana@example.com"),
+        (ROLE, ROLE_AGENT),
+        (SESSION, "session-7"),
+    ];
+    let got: Vec<(&str, &str)> = entry
+        .extra
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(got, expected);
+    // No new change names an `agents.localhost` identity any more.
+    assert!(home
+        .log()
+        .iter()
+        .flat_map(|c| &c.authors)
+        .all(|a| !a.email.contains("agents.localhost")));
+}
+
+/// Without `RUNES_SESSION`, one agent process's calls share a session id:
+/// the anchor is the nearest non-shell ancestor (here, the test process).
+#[test]
+fn agent_session_is_stable_across_calls() {
+    let home = Home::new("agent-session");
+    home.ok(
+        &[],
+        &["config", "set", "user.email", "ana@example.com", "--global"],
+    );
+    home.new_rune(&[("CLAUDECODE", "1")], "One");
+    home.new_rune(&[("CLAUDECODE", "1")], "Two");
+    let sessions: Vec<String> = home
+        .log()
+        .iter()
+        .filter_map(|c| c.authors.get(1))
+        .map(|a| a.extra[SESSION].clone())
+        .collect();
+    assert!(sessions.len() >= 2, "{sessions:?}");
+    assert!(sessions.iter().all(|s| *s == sessions[0]), "{sessions:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn record_never_reads_secret_key() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("never-reads-secret");
+    home.new_rune(&user(ANA), "First");
+    let secret = home.keys_dir().join("ana@example.com");
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    let before = home.log().len();
+    home.new_rune(&user(ANA), "Second, secret key unreadable");
+    assert_eq!(home.log().len(), before + 1);
+    assert_eq!(
+        home.head().authors[0].key,
+        home.public_key("ana@example.com").to_base64()
+    );
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn key_created_once_per_person_per_machine() {
+    let home = Home::new("key-once");
+    home.new_rune(&user(ANA), "One");
+    let key = home.public_key("ana@example.com");
+    home.new_rune(&user(ANA), "Two");
+    home.new_rune(&user("bo@example.com"), "Three");
+    assert_eq!(home.public_key("ana@example.com"), key);
+    let mut names: Vec<String> = fs::read_dir(home.keys_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "ana@example.com",
+            "ana@example.com.pub",
+            "bo@example.com",
+            "bo@example.com.pub"
+        ]
+    );
+    // One claim per key in the store, recorded once.
+    let claims = load_claims(&home.store);
+    assert_eq!(claims.len(), 2);
+    assert_eq!(claims[&key.to_base64()].person, "ana@example.com");
+    let claim_changes = home
+        .log()
+        .into_iter()
+        .filter(|c| c.paths.iter().any(|p| p.starts_with(CLAIMS_DIR)))
+        .count();
+    assert_eq!(claim_changes, 2);
+}
+
+/// Two processes that both find no key create it at once: they agree on
+/// one key. (Different stores, so the store write lock does not serialize
+/// them.)
+#[test]
+fn two_processes_creating_the_key_at_once_agree() {
+    let home = Home::new("key-race");
+    let other = home.env.runes_home().join("stores").join("other");
+    home.ok(
+        &[],
+        &["store", "init", "other", "--path", &other.to_string_lossy()],
+    );
+    let spawn = |project: &str| {
+        home.cmd(
+            &user(ANA),
+            &["new", "--project", project, "Race", "--commit"],
+        )
+        .spawn()
+        .unwrap()
+    };
+    let (a, b) = (spawn("test:proj"), spawn("other:proj"));
+    for child in [a, b] {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+    }
+    let key = home.public_key("ana@example.com").to_base64();
+    for store in [&home.store, &other] {
+        let head = Engine::open(store).unwrap().log(1, false).unwrap();
+        assert_eq!(head[0].authors[0].key, key);
+    }
+    assert_eq!(fs::read_dir(home.keys_dir()).unwrap().count(), 2);
+}
+
+/// A second machine: a replica of the store under another Runes home, with
+/// its own key for the same person. Each machine records its claim; the
+/// replicas merge without conflict, and `log` maps either key to the person.
+#[test]
+fn second_machine_key_file_recorded_and_concurrent_key_files_merge_clean() {
+    let a = Home::new("machine-a");
+    let b_env = TestEnv::new("machine-b");
+    let b_store = b_env.runes_home().join("stores").join("test");
+    copy_dir(&a.store, &b_store);
+    let b = Home {
+        env: b_env,
+        store: b_store,
+    };
+    b.ok(
+        &[],
+        &["store", "init", "test", "--path", &b.store_s(), "--default"],
+    );
+
+    // Same person on both machines. Only A writes the name to the mailmap,
+    // so the two replicas do not both add `.mailmap`.
+    a.new_rune(&user(ANA), "From A");
+    let from_b = b.new_rune(&user("ana@example.com"), "From B");
+    let (ka, kb) = (
+        a.public_key("ana@example.com"),
+        b.public_key("ana@example.com"),
+    );
+    assert_ne!(ka, kb, "one key per machine");
+    let claim_b = b
+        .log()
+        .into_iter()
+        .find(|c| {
+            c.paths
+                .contains(&KeyClaim::path(&kb).to_string_lossy().to_string())
+        })
+        .expect("B recorded its key claim as a change of its own");
+    assert_eq!(claim_b.authors[0].key, kb.to_base64());
+
+    let ea = Engine::open(&a.store).unwrap();
+    let eb = Engine::open(&b.store).unwrap();
+    let lock = ea.lock_write().unwrap();
+    ea.apply_from(&lock, &eb).unwrap();
+    drop(lock);
+    let claims = load_claims(&a.store);
+    assert_eq!(claims.len(), 2, "{claims:?}");
+    for key in [ka, kb] {
+        assert_eq!(claims[&key.to_base64()].person, "ana@example.com");
+    }
+    for (path, bytes) in ea.checkout().unwrap() {
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(">>>>>>>"), "conflict in {path}: {text}");
+        assert_eq!(fs::read(a.store.join(&path)).unwrap(), bytes, "{path}");
+    }
+
+    // A change whose person entry is a key alone, as Pijul writes it, by B's
+    // key: `log` names the person through the claim, and the mailmap names
+    // them.
+    fs::write(a.store.join("notes.txt"), "pijul-style change\n").unwrap();
+    let lock = ea.lock_write().unwrap();
+    let key_only = Author {
+        key: kb.to_base64(),
+        ..Author::default()
+    };
+    ea.record(
+        &lock,
+        &[PathBuf::from("notes.txt")],
+        &ChangeMeta::new("Key-only author", key_only),
+    )
+    .unwrap()
+    .unwrap();
+    drop(lock);
+    drop(ea);
+    let log = a.ok(&[], &["log", "--all", "--no-pager"]);
+    let line = log
+        .lines()
+        .find(|l| l.contains("Key-only author"))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(line.contains("Ana Ruiz"), "{line}");
+    let line = log
+        .lines()
+        .find(|l| l.contains(&format!("Add {from_b}")))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(line.contains("Ana Ruiz"), "{line}");
+}
+
+#[test]
+fn log_shows_person_via_agent_with_mailmap_display_name() {
+    let home = Home::new("log-via");
+    home.ok(
+        &[],
+        &["config", "set", "user.email", "ana@example.com", "--global"],
+    );
+    // A person's change records the name in the mailmap.
+    let by_ana = home.new_rune(&user(ANA), "By Ana");
+    let id = home.new_rune(&[("CLAUDECODE", "1")], "By claude for Ana");
+    let log = home.ok(&[], &["log", "--all", "--no-pager"]);
+    assert!(log.contains("Ana Ruiz via claude"), "{log}");
+    assert!(
+        log.lines().any(|l| l.contains(&format!("Add {by_ana}"))
+            && l.contains("Ana Ruiz")
+            && !l.contains(" via ")),
+        "{log}"
+    );
+    let shown = home.ok(&[], &["show", &format!("test:{id}")]);
+    assert!(
+        shown.contains("created_by \"Ana Ruiz via claude\""),
+        "{shown}"
+    );
+    // `--changed-by` matches the agent as well as the person.
+    let by_agent = home.ok(
+        &[],
+        &["log", "--all", "--no-pager", "--changed-by", "claude"],
+    );
+    assert!(
+        by_agent.contains("Ana Ruiz via claude") && !by_agent.contains(&by_ana),
+        "{by_agent}"
+    );
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else if entry.file_name() != "runes.lock" {
+            fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}

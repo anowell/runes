@@ -39,6 +39,7 @@ pub const AGENT_ENV_VARS: &[&str] = &[
 /// Variables that would point a child at real state or change its behaviour.
 const CLEARED_ENV_VARS: &[&str] = &[
     "RUNES_USER",
+    "RUNES_SESSION",
     "RUNES_PROJECT",
     "RUNES_THEME",
     "RUNES_TEST_REAL_HOME",

@@ -1,0 +1,24 @@
+[package]
+name = "runes-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rusqlite = { version = "0.35", features = ["bundled"] }
+# The only Pijul crate Runes links (rn-j5m, rn-4wp Licence). beta.26 does not
+# build without `git2` (record.rs, pristine/mod.rs), so all three are named.
+pijul-core = { version = "=1.0.0-beta.26", default-features = false, features = ["ondisk-repos", "text-changes", "git2"] }
+jiff = "0.2"
+similar = "2.7.0"
+getrandom = "0.4"
+# Change signing (rn-zoy): Runes' own SSHSIG over ed25519. BSD-3-Clause,
+# MIT OR Apache-2.0, MIT, MIT OR Apache-2.0.
+ed25519-dalek = "3"
+sha2 = "0.11"
+data-encoding = "2"
+serde_json = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]

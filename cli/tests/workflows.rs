@@ -1024,8 +1024,9 @@ fn show_comment_attribution() {
     );
 }
 
-/// Test: with RUNES_USER unset, an agent shell is attributed to the agent
-/// identity, on behalf of the configured human; the detect knob turns it off.
+/// Test: with RUNES_USER unset, an agent shell's changes are by the
+/// configured human, with the agent as a second author entry (rn-a2j); the
+/// detect knob turns it off.
 #[test]
 fn agent_attribution() {
     let (home, store_path) = setup_store("agent-attr");
@@ -1059,16 +1060,19 @@ fn agent_attribution() {
     .to_string();
     let shown = runes_ok(&home, &["show", &format!("test:{id}")]);
     assert!(
-        shown.contains("created_by \"claude (on behalf of human@example.com)\""),
+        shown.contains("created_by \"human@example.com via claude\""),
         "missing agent attribution: {shown}"
     );
-    let authors: Vec<String> = store_log(Path::new(&store_path))
+    let head = head_change(Path::new(&store_path));
+    let entries: Vec<(&str, &str)> = head
+        .authors
         .iter()
-        .flat_map(|c| c.authors.iter().map(|a| a.email.clone()))
+        .map(|a| (a.name.as_str(), a.email.as_str()))
         .collect();
-    assert!(
-        authors.iter().any(|a| a == "claude@agents.localhost"),
-        "commit not authored by the agent: {authors:?}"
+    assert_eq!(
+        entries,
+        vec![("human@example.com", "human@example.com"), ("claude", "")],
+        "person first, then the agent"
     );
 
     runes_no_user(
@@ -1078,7 +1082,7 @@ fn agent_attribution() {
     );
     let shown = runes_ok(&home, &["show", &format!("test:{id}")]);
     assert!(
-        shown.contains("by claude (on behalf of human@example.com)"),
+        shown.contains("by human@example.com via claude"),
         "missing on-behalf-of attribution: {shown}"
     );
 

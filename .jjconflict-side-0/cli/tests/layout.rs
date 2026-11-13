@@ -112,7 +112,12 @@ fn new_rune_lands_in_todays_bucket_with_a_five_char_id() {
     // and absent from the log.
     let e = s.engine();
     assert!(e.is_tracked(&Path::new("proj").join(&bucket)).unwrap());
+    // (The person's key claim, rn-zoy, is a change of its own.)
     let log = e.log(10, false).unwrap();
+    let log: Vec<_> = log
+        .iter()
+        .filter(|c| !c.message.starts_with("Key of "))
+        .collect();
     assert_eq!(log.len(), 1, "{log:?}");
     // A milestone and its child share the bucket.
     let m = s.ok(&[

@@ -143,9 +143,13 @@ are cut at the first `_` (`claude-code_2-1-218_agent` → `claude-code`). Names
 are lowercased and must match `[a-z0-9][a-z0-9._-]*`; anything else is ignored
 and the next signal is tried.
 
-A detected agent commits as `<agent>@agents.localhost`, named
-`<agent> (on behalf of <your email>)` when `user.email` is configured. Set
-`attribution.detect false` to always commit as `user.email`.
+A detected agent's change has two authors: you first, then an entry naming
+the agent (`{name = "claude", role = "agent", session = <id>, on-behalf-of =
+<your email>}`); `log` and `show` read it as "Ana Ruiz via claude". The
+session id is `RUNES_SESSION` when set, else one id per agent process (kept
+under `$RUNES_HOME/sessions/`). An agent with no person to act for is
+refused. Set `attribution.detect false` to record your changes without the
+agent entry.
 
 ## Names and emails
 
@@ -155,16 +159,30 @@ does not change when someone is renamed. The name lives once per store, in a
 
 ### Who you commit as
 
-Authorship is resolved in this order, first hit wins:
+The person is resolved in this order, first hit wins:
 
 1. `--author` (`email` or `"Name <email>"`)
 2. `RUNES_USER` (same two forms)
-3. a detected AI agent, unless `attribution.detect false`
-4. `user.email` / `user.name` from runes config
-5. `git config user.name` / `user.email`, read from the repo holding the
+3. `user.email` / `user.name` from runes config
+4. `git config user.name` / `user.email`, read from the repo holding the
    nearest runes config (so the machine-global `~/.gitconfig` counts too)
 
-A detected agent still acts on behalf of whichever human identity 4 or 5 finds.
+Steps 1 and 2 skip agent detection; otherwise a detected agent (unless
+`attribution.detect false`) acts on behalf of whichever person 3 or 4 finds.
+
+### Keys
+
+Each person has one ed25519 key per machine, created by Runes on their first
+change: `$RUNES_HOME/keys/<email>` (an unencrypted OpenSSH private key, mode
+0600, usable with `ssh`) and `<email>.pub`. Recording reads only the `.pub`;
+the author entry is `{key, email, name}`, inside the change hash, so the
+email in it cannot later be removed from history. Before your first change
+from a machine, the store records `.runes/keys/<key>.kdl` naming you and the
+machine; that is how `log` maps a key to a person, one file per machine.
+It is a claim, not a proof. Changes are recorded unsigned; signing (an
+SSHSIG over the change hash, namespace `pijul`, as Pijul writes it) happens
+at push. Runes' own bookkeeping changes have the author `{name = "runes"}`
+and are never signed.
 `runes init` writes the same fallback chain into the global config on a
 non-interactive first run.
 
