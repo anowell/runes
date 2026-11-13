@@ -337,8 +337,10 @@ drifts from it.
 | `restore.one` | `runes restore <id> --revision <rev>` | 95 ms |
 | `move.rewrite-refs` | `runes move` of a rune with 10 referrers | 50 ms |
 | `resolve.nocache` | ID to path from directory listings, no index | 60 ms |
-| `cache.catch-up-1000` | first `list` after 1000 changes it has not seen | 130 ms |
-| `cache.cold-rebuild` | first `list` with no index | 10000 ms |
+| `cache.catch-up-1000` | first `list` after 1000 changes it has not seen | 250 ms |
+| `cache.cold-rebuild` | first `list` with no index | 6000 ms |
+| `list.all.after-rebuild` | first `list --all` with no index, every file newer than its change | 6500 ms |
+| `list.fresh.after-touch` | `runes list --fresh` after every file's mtime moved | 5000 ms |
 
 Not shown: targets with `gate=#false` in `benches/targets.kdl` (merge,
 fold, bulk edits) and the 1M-rune tier. The exchange (`sync.noop`,
