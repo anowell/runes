@@ -1247,7 +1247,20 @@ impl Trial {
             reports.push(summarize(&rep, &self.unsure()));
         }
         if reports.windows(2).any(|w| w[0] != w[1]) {
-            let files: BTreeSet<String> = reports.iter().flatten().map(|c| c.0.clone()).collect();
+            // The files the replicas report differently (soak unknown
+            // 0x70a10171: a prose conflict every replica reports alike is
+            // not part of the failure).
+            let files: BTreeSet<String> = reports
+                .iter()
+                .flatten()
+                .map(|c| c.0.clone())
+                .filter(|f| {
+                    let of = |r: &Vec<(String, String, String, String)>| {
+                        r.iter().filter(|c| c.0 == *f).cloned().collect::<Vec<_>>()
+                    };
+                    reports.windows(2).any(|w| of(&w[0]) != of(&w[1]))
+                })
+                .collect();
             // Replicas whose bytes differ report differently: that is the
             // divergence, not a second failure. Case 4 needs agreeing
             // reports, so it is ruled out here.
@@ -1617,7 +1630,9 @@ fn trial_replays_identically() {
 /// amend changed the store", a re-rendered name conflict) now passes;
 /// 0x50a20074 (NotSettled: a fresh replica reported a deletion conflict
 /// the replicas did not have) is rn-c3w bug 2, judged on the bytes before
-/// the reports; 0xc1a55165 (RebuildMismatch) is rn-c3w case 6.
+/// the reports; 0xc1a55165 (RebuildMismatch) is rn-c3w case 6;
+/// 0x70a10171 (NotSettled) is bug 2 once a prose conflict every replica
+/// reports alike is left out of the failure's files.
 #[test]
 fn soak_unknowns_replay_as_classified() {
     for (seed, want) in [
@@ -1625,6 +1640,7 @@ fn soak_unknowns_replay_as_classified() {
         (0x50a2_0074, Some("rn-c3w/2")),
         (0xc1a5_5165, Some("rn-c3w/6")),
         (0x60a3_018b, Some("rn-c3w/7")),
+        (0x70a1_0171, Some("rn-c3w/2")),
     ] {
         let mut stats = BTreeMap::new();
         let k = 3 + (seed % 2) as usize;
