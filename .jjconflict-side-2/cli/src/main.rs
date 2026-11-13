@@ -613,6 +613,8 @@ struct LogEntry {
     author_email: String,
     /// The agent that acted for the author, if any.
     agent: Option<String>,
+    /// Whether the change's signature checks out.
+    verification: authors::Verification,
     description: String,
     changed_files: Vec<String>,
 }
@@ -630,19 +632,35 @@ impl LogEntry {
             author: who.name,
             author_email: who.email,
             agent: who.agent,
+            verification: claims.verify(info.hash),
             description: info.message,
             changed_files: info.paths,
         }
     }
 
-    /// The author as `user.format` asks, then `via <agent>`.
+    /// The author as `user.format` asks, then `via <agent>`, then the
+    /// signature marker.
     fn render_author(&self, display: &UserDisplay) -> String {
-        authors::render(
-            display,
-            &self.author,
-            &self.author_email,
-            self.agent.as_deref(),
+        format!(
+            "{}{}",
+            authors::render(
+                display,
+                &self.author,
+                &self.author_email,
+                self.agent.as_deref(),
+            ),
+            self.verification.marker()
         )
+    }
+
+    /// The author, agent and signature state, for `--json`.
+    fn author_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.author,
+            "email": self.author_email,
+            "agent": self.agent,
+            "verification": self.verification.json(),
+        })
     }
 }
 
@@ -3038,6 +3056,16 @@ fn run_show(args: ShowArgs) -> Result<()> {
             "meta": meta,
             "description": doc.body.trim(),
         });
+        // Who made and last changed the rune, with each change's
+        // signature state (null before its first commit).
+        let history = file_rich_log(&store, Path::new(&rel_path), 50).unwrap_or_default();
+        let mut json = json;
+        json["created_by"] = history
+            .last()
+            .map_or(serde_json::Value::Null, LogEntry::author_json);
+        json["updated_by"] = history
+            .first()
+            .map_or(serde_json::Value::Null, LogEntry::author_json);
         println!("{}", serde_json::to_string_pretty(&json).unwrap());
         return Ok(());
     }
@@ -4345,6 +4373,7 @@ struct MatchedEntry {
     author: String,
     author_email: String,
     agent: Option<String>,
+    verification: authors::Verification,
     description: String,
     rune_ids: Vec<String>,
 }
@@ -4401,6 +4430,7 @@ fn match_log_entries(
             author: entry.author.clone(),
             author_email: entry.author_email.clone(),
             agent: entry.agent.clone(),
+            verification: entry.verification.clone(),
             description: entry.description.clone(),
             rune_ids,
         });
@@ -4475,6 +4505,12 @@ fn print_log_entries_json(entries: &[MatchedEntry]) {
                 "committed_at": entry.timestamp,
                 "runes": entry.rune_ids,
                 "comment": comment,
+                "author": {
+                    "name": entry.author,
+                    "email": entry.author_email,
+                    "agent": entry.agent,
+                },
+                "verification": entry.verification.json(),
             })
         })
         .collect();
@@ -4495,11 +4531,15 @@ fn format_log_entries(
         let ts = format_log_timestamp(entry.timestamp);
         let rev_colored = color::gray(short_rev);
         let ts_colored = color::teal(&ts);
-        let author_colored = color::yellow(&authors::render(
-            display,
-            &entry.author,
-            &entry.author_email,
-            entry.agent.as_deref(),
+        let author_colored = color::yellow(&format!(
+            "{}{}",
+            authors::render(
+                display,
+                &entry.author,
+                &entry.author_email,
+                entry.agent.as_deref(),
+            ),
+            entry.verification.marker()
         ));
 
         if entry.rune_ids.is_empty() {
@@ -6381,6 +6421,7 @@ mod tests {
             author: "test@runes.dev".to_string(),
             author_email: "test@runes.dev".to_string(),
             agent: None,
+            verification: crate::authors::Verification::Unsigned,
             description: "some change".to_string(),
             changed_files: files.iter().map(|f| f.to_string()).collect(),
         }

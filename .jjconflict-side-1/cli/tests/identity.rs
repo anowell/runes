@@ -386,6 +386,76 @@ fn log_shows_person_via_agent_with_mailmap_display_name() {
     );
 }
 
+/// Review rn-zoy finding 3: `log` and `show` say which changes carry a
+/// valid signature, which an invalid one, and which none, in text and JSON.
+#[test]
+fn log_and_show_mark_signature_state() {
+    use runes_core::authorship::keys::PersonKeys;
+    use runes_core::identity::Identity;
+    let home = Home::new("verify-marks");
+    let signed_id = home.new_rune(&user(ANA), "Signed one");
+    let engine = Engine::open(&home.store).unwrap();
+    let signed = engine.log(1, false).unwrap()[0].hash;
+    let invalid_id = home.new_rune(&user(ANA), "Invalid one");
+    let invalid = engine.log(1, false).unwrap()[0].hash;
+    let unsigned_id = home.new_rune(&user(ANA), "Unsigned one");
+    {
+        let lock = engine.lock_write().unwrap();
+        let key = PersonKeys::new(&home.env.runes_home())
+            .secret(&Identity::parse(ANA))
+            .unwrap();
+        engine.sign_unsigned(&lock, &[signed], &key).unwrap();
+        let garbage = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n";
+        engine.set_signature(&lock, invalid, Some(garbage)).unwrap();
+    }
+    drop(engine);
+    let log = home.ok(&[], &["log", "--all", "--no-pager"]);
+    let line = |id: &str| {
+        log.lines()
+            .find(|l| l.contains(id))
+            .unwrap_or_else(|| panic!("{id} not in {log}"))
+            .to_string()
+    };
+    assert!(line(&signed_id).contains("Ana Ruiz (signed)"), "{log}");
+    assert!(line(&invalid_id).contains("(invalid signature)"), "{log}");
+    let plain = line(&unsigned_id);
+    assert!(
+        !plain.contains("(signed)") && !plain.contains("invalid"),
+        "{log}"
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_str(&home.ok(&[], &["log", "--all", "--json"])).unwrap();
+    let state = |id: &str| {
+        json.as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["runes"].as_array().unwrap().iter().any(|r| r == id))
+            .map(|e| {
+                (
+                    e["verification"]["state"].clone(),
+                    e["author"]["email"].clone(),
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(state(&signed_id).0, "signed");
+    assert_eq!(state(&signed_id).1, "ana@example.com");
+    assert_eq!(state(&invalid_id).0, "invalid");
+    assert_eq!(state(&unsigned_id).0, "unsigned");
+
+    let shown = home.ok(&[], &["show", &format!("test:{signed_id}")]);
+    assert!(
+        shown.contains("created_by \"Ana Ruiz (signed)\""),
+        "{shown}"
+    );
+    let shown: serde_json::Value =
+        serde_json::from_str(&home.ok(&[], &["show", &format!("test:{invalid_id}"), "--json"]))
+            .unwrap();
+    assert_eq!(shown["created_by"]["verification"]["state"], "invalid");
+    assert_eq!(shown["created_by"]["email"], "ana@example.com");
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {

@@ -4,7 +4,9 @@
 use runes_core::authorship::keys::{load_claims, machine_name, KeyClaim, PersonKeys, CLAIMS_DIR};
 use runes_core::authorship::{self, session, sshsig::PublicKey};
 use runes_core::config::Store;
-use runes_core::engine::{self, ChangeInfo, ChangeMeta, Engine, WriteLock};
+use runes_core::engine::{
+    self, ChangeHash, ChangeInfo, ChangeMeta, Engine, KnownKeys, Verdict, WriteLock,
+};
 use runes_core::identity::{Identity, UserDisplay};
 use runes_core::paths::runes_home;
 use runes_core::Result;
@@ -99,10 +101,47 @@ fn claim_group(
     Ok(Some((vec![rel], meta)))
 }
 
-/// The store's key claims, read once and only if a change needs them.
+/// What a change's signature shows, as `log` and `show` report it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verification {
+    Unsigned,
+    /// Signed by the first author's key, which the store's claims give to
+    /// `person`.
+    Signed {
+        person: String,
+    },
+    Invalid(String),
+    /// Runes' own fixed-content change.
+    Bookkeeping,
+}
+
+impl Verification {
+    /// What follows the author in text output: nothing for an unsigned
+    /// change, so only a signed one reads as verified.
+    pub fn marker(&self) -> &'static str {
+        match self {
+            Self::Signed { .. } => " (signed)",
+            Self::Invalid(_) => " (invalid signature)",
+            Self::Unsigned | Self::Bookkeeping => "",
+        }
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        match self {
+            Self::Unsigned => serde_json::json!({"state": "unsigned"}),
+            Self::Bookkeeping => serde_json::json!({"state": "bookkeeping"}),
+            Self::Signed { person } => serde_json::json!({"state": "signed", "person": person}),
+            Self::Invalid(why) => serde_json::json!({"state": "invalid", "reason": why}),
+        }
+    }
+}
+
+/// The store's key claims, read once and only if a change needs them, and
+/// the signature check that trusts them.
 pub struct Claims {
     root: PathBuf,
     map: OnceCell<BTreeMap<String, KeyClaim>>,
+    known: OnceCell<KnownKeys>,
 }
 
 impl Claims {
@@ -110,19 +149,40 @@ impl Claims {
         Self {
             root: root.to_path_buf(),
             map: OnceCell::new(),
+            known: OnceCell::new(),
         }
     }
 
+    fn map(&self) -> &BTreeMap<String, KeyClaim> {
+        self.map.get_or_init(|| load_claims(&self.root))
+    }
+
     pub fn person(&self, key: &str) -> Option<String> {
-        self.map
-            .get_or_init(|| load_claims(&self.root))
-            .get(key)
-            .map(|c| c.person.clone())
+        self.map().get(key).map(|c| c.person.clone())
     }
 
     /// Who `info` is attributed to: (name, email, agent).
     pub fn attribute(&self, info: &ChangeInfo) -> authorship::Attribution {
         authorship::attribute(&info.authors, &|key| self.person(key))
+    }
+
+    /// The signature state of change `hash`, against the keys the store's
+    /// claims name.
+    pub fn verify(&self, hash: ChangeHash) -> Verification {
+        let known = self.known.get_or_init(|| {
+            self.map()
+                .iter()
+                .map(|(k, c)| (k.clone(), c.person.clone()))
+                .collect()
+        });
+        let verdict = engine::shared(&self.root).and_then(|e| e.verify(hash, known));
+        match verdict {
+            Ok(Verdict::Unsigned) => Verification::Unsigned,
+            Ok(Verdict::Bookkeeping) => Verification::Bookkeeping,
+            Ok(Verdict::Signed { person, .. }) => Verification::Signed { person },
+            Ok(Verdict::Invalid(why)) => Verification::Invalid(why.to_string()),
+            Err(e) => Verification::Invalid(format!("unreadable: {e}")),
+        }
     }
 }
 
