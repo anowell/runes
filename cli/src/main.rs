@@ -695,14 +695,27 @@ fn main() {
         eprintln!("index-recorded-reads={}", cache::recorded_reads());
     }
     if let Err(err) = result {
+        let message = with_hint(err.to_string());
         // Under --json stdout carries the error as JSON; stderr keeps the
         // line a person reads either way.
         if output::json() {
-            output::error("error", &err.to_string());
+            output::error("error", &message);
         }
-        eprintln!("error: {err}");
+        eprintln!("error: {message}");
         std::process::exit(1);
     }
+}
+
+/// What to do next, for failures whose own text cannot say it.
+fn with_hint(message: String) -> String {
+    if message.contains("open pristine") && message.contains("Permission denied") {
+        // The engine's database is opened read-write by every command.
+        return format!(
+            "{message}. runes needs write access to the store directory, even to read it: \
+             check the permissions of the store's `.pijul` directory"
+        );
+    }
+    message
 }
 
 /// Parse argv, teaching `runes init --help` about this machine's stores.
@@ -729,12 +742,16 @@ fn parse_cli() -> Cli {
         // A usage error under --json is JSON too (exit 2, as clap's).
         if output::args_want_json() && !informational {
             let message = err.render().to_string();
-            let first = message
+            // The whole error, not just its first line: clap names the
+            // missing or bad argument on the lines that follow.
+            let detail = message
                 .lines()
-                .next()
-                .unwrap_or("")
-                .trim_start_matches("error: ");
-            output::error("usage", first);
+                .take_while(|line| !line.starts_with("Usage:") && !line.starts_with("For more"))
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            output::error("usage", detail.trim_start_matches("error: "));
             eprint!("{message}");
             std::process::exit(2);
         }
@@ -2005,6 +2022,18 @@ fn edit_change_snippets(old: &RuneDoc, new: &RuneDoc) -> Vec<String> {
     if old.status != new.status {
         snippets.push(new.status.clone());
     }
+    // A new title rewrites the body's heading too; that is not a body edit.
+    let retitled;
+    let old = if old.title != new.title {
+        snippets.push("title".to_string());
+        retitled = RuneDoc {
+            body: replace_title(&old.body, &new.title),
+            ..old.clone()
+        };
+        &retitled
+    } else {
+        old
+    };
     // Assignee change
     if old.assignee != new.assignee {
         match &new.assignee {
@@ -2667,6 +2696,28 @@ fn run_new(args: NewArgs) -> Result<()> {
         message,
     } = args;
     let relation_inputs = relations;
+    let relations_for_check = &relation_inputs;
+    checks::title(&title)?;
+    for (flag, value) in [
+        ("--status", &status_flag),
+        ("--assignee", &assignee),
+        ("--parent", &parent),
+        ("--milestone", &milestone),
+        ("--id", &id_override),
+    ] {
+        if let Some(v) = value {
+            checks::field_value(flag, v)?;
+        }
+    }
+    for (flag, values) in [
+        ("--label", &labels),
+        ("--relation", relations_for_check),
+        ("--dep", &deps),
+    ] {
+        for v in values {
+            checks::field_value(flag, v)?;
+        }
+    }
     let (cfg, user_cfg, cwd) = load_context()?;
     if file.is_some() && edit {
         return Err(Error::new("Cannot use both --file and --edit"));
@@ -2718,6 +2769,20 @@ fn run_new(args: NewArgs) -> Result<()> {
         store_hint.as_deref(),
         project_arg.as_ref(),
     )?;
+    // `new` is how a project starts, so an unknown one is not refused; a
+    // typo would start one silently, so say so (e2e L4).
+    if !store.path.join(&project_name).is_dir() {
+        let known = checks::project_names(&store);
+        eprintln!(
+            "note: '{project_name}' is a new project in store '{}'{}",
+            store.name,
+            if known.is_empty() {
+                String::new()
+            } else {
+                format!(" (existing: {})", known.join(", "))
+            }
+        );
+    }
     let resolved_assignee = resolved_assignee
         .map(|value| canonical_user_value(&store, &value))
         .transpose()?;
@@ -2969,8 +3034,9 @@ fn resolve_project_for_new(
         }
     }
     Err(Error::new(
-        "Project not specified; provide --project, set RUNES_PROJECT/default_project, \
-        or run from a directory whose name matches a project.",
+        "Project not specified; pass --project, set RUNES_PROJECT or the config key \
+        defaults.project (`runes config set defaults.project <name>`), or run `runes init \
+        --project <name>` in the repo.",
     ))
 }
 
@@ -4448,6 +4514,30 @@ impl FieldEdits {
             || !self.remove_deps.is_empty()
     }
 
+    /// Every value a flag would write into the frontmatter, checked.
+    fn check_values(&self) -> Result<()> {
+        let one = |flag: &str, v: &Option<String>| match v {
+            Some(v) => checks::field_value(flag, v),
+            None => Ok(()),
+        };
+        one("--status", &self.status)?;
+        one("--assignee", &self.assignee)?;
+        one("--milestone", &self.milestone)?;
+        for (flag, values) in [
+            ("--label", &self.add_labels),
+            ("--remove-label", &self.remove_labels),
+            ("--relation", &self.add_relations),
+            ("--remove-relation", &self.remove_relations),
+            ("--dep", &self.add_deps),
+            ("--remove-dep", &self.remove_deps),
+        ] {
+            for v in values {
+                checks::field_value(flag, v)?;
+            }
+        }
+        Ok(())
+    }
+
     fn apply(
         &self,
         doc: &mut RuneDoc,
@@ -4455,6 +4545,7 @@ impl FieldEdits {
         user_cfg: &UserConfig,
         states: &StateConfig,
     ) -> Result<()> {
+        self.check_values()?;
         let FieldEdits {
             title,
             status,
@@ -4571,6 +4662,9 @@ fn run_edit(args: EditArgs) -> Result<()> {
         return run_bulk_edit(&ids, &fields, no_commit, message.as_deref());
     }
     let id = ids.into_iter().next().expect("one id");
+    if let Some(title) = &fields.title {
+        checks::title(title)?;
+    }
     let (cfg, user_cfg, cwd) = load_context()?;
     // An edit that will be recorded needs an author: fail before writing
     // anything (e2e-migration M8).
@@ -5220,7 +5314,13 @@ fn run_commit(args: CommitArgs) -> Result<()> {
 /// the directory a plain rune sits in.
 fn find_container_dir(store: &Store, full_id: &str) -> Result<PathBuf> {
     let path = resolve_full_id(store, full_id)
-        .map_err(|_| Error::new(format!("Container '{full_id}' not found")))?;
+        .map_err(|_| Error::new(format!("--parent '{full_id}': no milestone with that id")))?;
+    if path.file_name().and_then(|n| n.to_str()) != Some(layout::MILESTONE_FILE) {
+        return Err(Error::new(format!(
+            "--parent '{full_id}' is not a milestone: --parent places a rune inside a milestone. \
+             To link to another rune use --dep {full_id} or --relation <kind>:{full_id}"
+        )));
+    }
     path.parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| Error::new("Invalid container path"))

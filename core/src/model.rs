@@ -75,6 +75,9 @@ pub fn slugify(title: &str) -> String {
     while out.ends_with('-') {
         out.pop();
     }
+    // A title that starts with punctuation or an emoji gives no leading dash
+    // (`<id>--<slug>` keeps exactly two).
+    let out = out.trim_start_matches('-').to_string();
     if out.is_empty() {
         "untitled".to_string()
     } else {

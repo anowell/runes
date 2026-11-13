@@ -784,7 +784,7 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
     conn.execute_batch(
         "UPDATE runes SET blocked = EXISTS (
            SELECT 1 FROM rune_deps d LEFT JOIN runes r ON r.id = d.dep_id
-           WHERE d.rune = runes.rowid AND (r.state IS NULL OR r.state != 'closed'))",
+           WHERE d.rune = runes.rowid AND ((r.state != 'closed' AND r.archived != 2) OR (r.state IS NULL AND instr(d.dep_id, ':') = 0)))",
     )?;
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('root', ?1)",
@@ -1055,7 +1055,7 @@ fn update_blocked(conn: &Connection, ids: &[String]) -> Result<()> {
     let mut stmt = conn.prepare_cached(
         "UPDATE runes SET blocked = EXISTS (
            SELECT 1 FROM rune_deps d LEFT JOIN runes r ON r.id = d.dep_id
-           WHERE d.rune = runes.rowid AND (r.state IS NULL OR r.state != 'closed'))
+           WHERE d.rune = runes.rowid AND ((r.state != 'closed' AND r.archived != 2) OR (r.state IS NULL AND instr(d.dep_id, ':') = 0)))
          WHERE id = ?1 OR rowid IN (SELECT rune FROM rune_deps WHERE dep_id = ?1)",
     )?;
     let unique: BTreeSet<&String> = ids.iter().collect();
