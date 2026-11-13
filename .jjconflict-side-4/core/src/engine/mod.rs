@@ -38,6 +38,7 @@ pub use diff::{DiffHunk, DiffLine, FileDiff};
 pub mod change_file;
 mod exchange;
 mod signatures;
+pub mod store_paths;
 pub use change_file::MAX_CHANGE_BYTES;
 pub use exchange::{Applied, LogPage, Received};
 pub use signatures::{change_file_authors, verify_change_file, Invalid, KnownKeys, Verdict};
@@ -547,12 +548,26 @@ fn change_paths(change: &Change) -> Vec<String> {
 }
 
 /// Collects a file's output as lines tagged with the change that introduced
-/// them.
-#[derive(Default)]
+/// them. Its bytes are exactly what pijul-core's working-copy output writes
+/// for the file (`vertex_buffer::ConflictsWriter`, which is private to it),
+/// conflict markers included, so "the file on disk is what the pristine
+/// outputs" is a byte comparison even for a conflicted file (rn-esd review
+/// finding 2a). `output_matches_pijul` pins this to the engine version.
 struct LineCapture {
     text: Vec<u8>,
     /// (byte offset where a vertex's bytes start, its change).
     starts: Vec<(usize, ChangeId)>,
+    new_line: bool,
+}
+
+impl Default for LineCapture {
+    fn default() -> Self {
+        Self {
+            text: Vec::new(),
+            starts: Vec::new(),
+            new_line: true,
+        }
+    }
 }
 
 impl VertexBuffer for LineCapture {
@@ -568,6 +583,9 @@ impl VertexBuffer for LineCapture {
         let mut buf = vec![0; key.end - key.start];
         contents(&mut buf)?;
         self.starts.push((self.text.len(), key.change));
+        if !buf.is_empty() {
+            self.new_line = buf.ends_with(b"\n");
+        }
         self.text.extend_from_slice(&buf);
         Ok(())
     }
@@ -575,11 +593,28 @@ impl VertexBuffer for LineCapture {
     fn output_conflict_marker<C: ChangeStore>(
         &mut self,
         marker: &str,
-        _id: usize,
-        _sides: Option<(&C, &[&Hash])>,
+        id: usize,
+        sides: Option<(&C, &[&Hash])>,
     ) -> std::result::Result<(), std::io::Error> {
+        use std::io::Write;
+        if !self.new_line {
+            self.text.push(b'\n');
+        }
         self.starts.push((self.text.len(), ChangeId::ROOT));
-        self.text.extend_from_slice(marker.as_bytes());
+        write!(self.text, "{marker} {id}")?;
+        if let Some((changes, sides)) = sides {
+            for side in sides {
+                let h = side.to_base32();
+                write!(
+                    self.text,
+                    " [{} {}]",
+                    h.split_at(8).0,
+                    pc::vertex_buffer::change_message(changes, side)
+                )?;
+            }
+        }
+        self.text.push(b'\n');
+        self.new_line = true;
         Ok(())
     }
 }

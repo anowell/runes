@@ -724,3 +724,366 @@ fn server_put_signature_policy_reports_invalid() {
         p.report.signatures
     );
 }
+
+/// Rewrite change `hash` of `store`: `edit` changes its hunks (the hashed
+/// section), contents are rehashed. Returns the forged change.
+fn forge(
+    store: &TempStore,
+    hash: ChangeHash,
+    edit: impl FnOnce(&mut pc::change::Change),
+) -> (ChangeHash, Vec<u8>) {
+    let path = store.engine.change_file(hash);
+    let mut change = pc::change::Change::deserialize(path.to_str().unwrap(), None).unwrap();
+    edit(&mut change);
+    let mut hasher = pc::pristine::Hasher::default();
+    hasher.update(&change.contents);
+    change.hashed.contents_hash = hasher.finish();
+    let mut out = Vec::new();
+    let hash = change
+        .serialize(&mut out, |_, _| Ok::<_, pc::change::ChangeError>(()))
+        .unwrap();
+    (
+        ChangeHash::parse(&pc::Base32::to_base32(&hash)).unwrap(),
+        out,
+    )
+}
+
+/// Replace the first `from` in a change's contents (a file or directory
+/// name) by `to`, of the same length.
+fn rename_in_contents(change: &mut pc::change::Change, from: &[u8], to: &[u8]) {
+    assert_eq!(from.len(), to.len());
+    let at = change
+        .contents
+        .windows(from.len())
+        .position(|w| w == from)
+        .expect("name in contents");
+    change.contents[at..at + from.len()].copy_from_slice(to);
+}
+
+/// Every hunk path field of a change set to `path`.
+fn set_hunk_paths(change: &mut pc::change::Change, path: &str) {
+    use pc::change::Hunk;
+    for hunk in change.hashed.changes.iter_mut() {
+        match hunk {
+            Hunk::FileMove { path: p, .. }
+            | Hunk::FileDel { path: p, .. }
+            | Hunk::FileUndel { path: p, .. }
+            | Hunk::FileAdd { path: p, .. }
+            | Hunk::SolveNameConflict { path: p, .. }
+            | Hunk::UnsolveNameConflict { path: p, .. } => *p = path.to_string(),
+            Hunk::Edit { local, .. }
+            | Hunk::Replacement { local, .. }
+            | Hunk::SolveOrderConflict { local, .. }
+            | Hunk::UnsolveOrderConflict { local, .. }
+            | Hunk::ResurrectZombies { local, .. } => local.path = path.to_string(),
+            _ => {}
+        }
+    }
+}
+
+/// Every file and directory under `root`, `.pijul` included, relative.
+fn tree(root: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for e in fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+            if p.is_dir() {
+                walk(root, &p, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.retain(|p| !p.contains("runes-incoming") && !p.ends_with("runes.lock"));
+    out.sort();
+    out
+}
+
+/// rn-esd review finding 1: no received change may create anything under
+/// `.pijul` (or any internal or outside path) in any case or normalisation
+/// variant, nor a name aliasing a tracked one on a case-insensitive file
+/// system. Each hostile name is given to a directory a peer recorded, then
+/// pushed; every one is refused whole and nothing is written, not even the
+/// change file.
+#[test]
+fn received_paths_follow_the_store_allow_rule() {
+    let (a, b) = pair("allow");
+    a.new_rune("aaaaa", "one");
+    pull(&b, &a);
+    let hostile = [
+        ".PIJUL",
+        ".Pijul",
+        ".pijuL",
+        ".pijul.",
+        ".pijul ",
+        ".pijul/",
+        "PIJUL",
+        ".git",
+        ".jj",
+        "..",
+        ".",
+        "RN",
+        "Rn",
+        "rn.",
+        "rn ",
+        "con",
+        "a\\b",
+        "caf\u{e9}",
+        "cafe\u{301}",
+        "x\u{200b}",
+        "notes",
+    ];
+    let before = tree(&b.root);
+    let changes = b.changes();
+    for (i, name) in hostile.iter().enumerate() {
+        let letter = (b'A' + i as u8) as char;
+        let placeholder = letter.to_string().repeat(name.len());
+        let dir = PathBuf::from(&placeholder);
+        let file = dir.join("planted");
+        fs::create_dir_all(a.root.join(&dir)).unwrap();
+        fs::write(a.root.join(&file), format!("planted {i}\n")).unwrap();
+        let lock = a.engine.lock_write().unwrap();
+        let h = a
+            .engine
+            .record(&lock, std::slice::from_ref(&file), &meta("plant"))
+            .unwrap()
+            .unwrap();
+        drop(lock);
+        let forged = forge(&a, h, |c| {
+            rename_in_contents(c, placeholder.as_bytes(), name.as_bytes());
+            set_hunk_paths(c, "rn");
+        });
+        let err = b
+            .greeted()
+            .put(std::slice::from_ref(&forged))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("may not hold") || err.contains("unsafe"),
+            "{name:?}: {err}"
+        );
+        assert_eq!(tree(&b.root), before, "{name:?} wrote something");
+        assert_eq!(b.changes(), changes);
+        assert!(!b.engine.change_file(forged.0).exists(), "{name:?}");
+        fs::remove_dir_all(a.root.join(&dir)).unwrap();
+    }
+    assert!(!b.root.join(".pijul").join("planted").exists());
+}
+
+/// A file a store may not hold, reached by moving an allowed one, is
+/// refused too: the rule is checked where things end up.
+#[test]
+fn a_move_out_of_the_allowed_layout_is_refused() {
+    let (a, b) = pair("allow-move");
+    let x = a.new_rune("bbbbb", "one");
+    pull(&b, &a);
+    let to = PathBuf::from("rn").join("bbbbb--t.txt");
+    let lock = a.engine.lock_write().unwrap();
+    a.engine.move_path(&lock, &x, &to).unwrap();
+    a.engine
+        .record(&lock, std::slice::from_ref(&to), &meta("move"))
+        .unwrap()
+        .unwrap();
+    drop(lock);
+    let batch = missing_bytes(&a, &b);
+    let before = tree(&b.root);
+    let err = b.greeted().put(&batch).unwrap_err().to_string();
+    assert!(err.contains("may not hold"), "{err}");
+    assert_eq!(tree(&b.root), before);
+}
+
+/// rn-esd review finding 2: the paths a change's hunks claim are only
+/// labels. A forged label (`.mailmap`) on an edit of a rune must not make
+/// the receiver skip writing the rune: what is written, draft-checked and
+/// reported comes from the graph. Then the victim's next commit records
+/// nothing: it cannot revert the edit under their name.
+#[test]
+fn forged_hunk_paths_change_nothing() {
+    let (a, b) = pair("hunkpath");
+    let x = a.new_rune("ccccc", "base");
+    pull(&b, &a);
+    a.edit(&x, "ATTACKER EDIT");
+    let h = *a.engine.change_set().unwrap().last().unwrap();
+    let forged = forge(&a, h, |c| set_hunk_paths(c, ".mailmap"));
+    let r = b.greeted().put(&[forged]).unwrap();
+    assert_eq!(r.applied.len(), 1);
+    assert_eq!(r.paths, vec![x.clone()], "paths from the graph");
+    assert!(r.drafts_kept.is_empty());
+    assert!(b.read(&x).contains("ATTACKER EDIT"), "written out");
+    assert_eq!(
+        b.engine.recorded_text(&x).unwrap().unwrap(),
+        b.read(&x),
+        "disk equals the pristine"
+    );
+    // The victim commits the rune: nothing to record, nothing reverted.
+    let lock = b.engine.lock_write().unwrap();
+    let mut victim = meta("victim");
+    victim.authors = vec![Author::new("Victim", "victim@runes.dev")];
+    assert_eq!(
+        b.engine
+            .record(&lock, std::slice::from_ref(&x), &victim)
+            .unwrap(),
+        None
+    );
+    assert!(b
+        .engine
+        .recorded_text(&x)
+        .unwrap()
+        .unwrap()
+        .contains("ATTACKER EDIT"));
+}
+
+/// rn-esd review finding 2a: a conflicted rune keeps receiving changes.
+/// The conflict markers Runes wrote are not a draft; the conflict is
+/// reported by every later exchange (and `standing_conflicts`), not only
+/// the one that made it.
+#[test]
+fn a_conflicted_rune_keeps_receiving() {
+    let (a, b) = pair("conflicted");
+    let x = a.new_rune("ddddd", "base");
+    pull(&b, &a);
+    a.edit(&x, "from a");
+    b.edit(&x, "from b");
+    let r = pull(&b, &a);
+    assert_eq!(r.outcome.conflicts, vec![x.clone()]);
+    let marked = b.read(&x);
+    assert!(marked.contains(">>>>>>>"), "{marked}");
+    // Runes' own rendering is byte for byte what pijul-core wrote.
+    assert_eq!(b.engine.recorded_text(&x).unwrap().unwrap(), marked);
+    assert!(!b.engine.is_modified(&x).unwrap());
+    // A later change to the rune arrives and is written.
+    let y = a.new_rune("eeeee", "other");
+    a.edit(&x, "from a\n\nlater from a");
+    let r = pull(&b, &a);
+    assert!(
+        r.outcome.applied.drafts_kept.is_empty(),
+        "{:?}",
+        r.outcome.applied
+    );
+    assert!(b.read(&x).contains("later from a"));
+    assert_eq!(b.read(&y), a.read(&y));
+    assert!(b.engine.drafts_behind().unwrap().is_empty());
+    assert_eq!(b.engine.standing_conflicts().unwrap(), vec![x.clone()]);
+    // Nothing new: still reported.
+    assert_eq!(b.engine.standing_conflicts().unwrap(), vec![x.clone()]);
+    // Committing the marked file as it is records nothing new.
+    let lock = b.engine.lock_write().unwrap();
+    assert_eq!(
+        b.engine
+            .record(&lock, std::slice::from_ref(&x), &meta("noop"))
+            .unwrap(),
+        None
+    );
+    // Resolving it by hand clears it.
+    fs::write(b.root.join(&x), rune("ddddd", "resolved")).unwrap();
+    b.engine
+        .record(&lock, std::slice::from_ref(&x), &meta("resolve"))
+        .unwrap()
+        .unwrap();
+    assert!(b.engine.standing_conflicts().unwrap().is_empty());
+}
+
+/// rn-esd review finding 3: re-sending a change the store holds never
+/// strips, replaces or downgrades its signature. The first valid signature
+/// stays; an unsigned copy is upgraded by a valid signature of its first
+/// author's key; nothing else replaces a stored copy.
+#[test]
+fn a_stored_signature_is_never_stripped_or_replaced() {
+    use runes_core::authorship::sshsig::{self, SecretKey};
+    let (a, b) = pair("keepsig");
+    let c = TempStore::new("keepsig-c", &store_id(7));
+    pull(&b, &a);
+    pull(&c, &a);
+    let key = SecretKey::from_seed(&[5; 32]);
+    let other = SecretKey::from_seed(&[6; 32]);
+    let mut author = Author::new("Sig Ner", "sg@runes.dev");
+    author.key = key.public().to_base64();
+    let rel = {
+        let epoch = a.engine.store_id().unwrap().epoch_year;
+        let dir = layout::place(&a.root, "rn", epoch, layout::today_utc()).unwrap();
+        dir.join("fffff--t.md")
+    };
+    let lock = a.engine.lock_write().unwrap();
+    layout::prepare(&a.engine, &lock, &rel).unwrap();
+    fs::write(a.root.join(&rel), rune("fffff", "signed")).unwrap();
+    let h = a
+        .engine
+        .record(
+            &lock,
+            std::slice::from_ref(&rel),
+            &ChangeMeta::new("new", author),
+        )
+        .unwrap()
+        .unwrap();
+    let unsigned = a.engine.change_bytes(h).unwrap();
+    let sig = sshsig::sign(&key, sshsig::NAMESPACE, &h.to_bytes());
+    a.engine.set_signature(&lock, h, Some(&sig)).unwrap();
+    let signed = a.engine.change_bytes(h).unwrap();
+    let bad = sshsig::sign(&other, sshsig::NAMESPACE, &h.to_bytes());
+    a.engine.set_signature(&lock, h, Some(&bad)).unwrap();
+    let other_signed = a.engine.change_bytes(h).unwrap();
+    drop(lock);
+    let deps = missing_bytes(&a, &b);
+    let mut batch: Vec<_> = deps.into_iter().filter(|(x, _)| *x != h).collect();
+    batch.push((h, signed.clone()));
+    b.greeted().put(&batch).unwrap();
+    assert_eq!(
+        b.engine.signature(h).unwrap().as_deref(),
+        Some(sig.as_str())
+    );
+    for copy in [&unsigned, &other_signed] {
+        b.greeted().put(&[(h, copy.clone())]).unwrap();
+        assert_eq!(
+            b.engine.signature(h).unwrap().as_deref(),
+            Some(sig.as_str())
+        );
+    }
+    // c got the unsigned copy first: a valid signature upgrades it, a
+    // signature by another key does not, and nothing downgrades it after.
+    batch.pop();
+    batch.push((h, unsigned.clone()));
+    c.greeted().put(&batch).unwrap();
+    assert_eq!(c.engine.signature(h).unwrap(), None);
+    c.greeted().put(&[(h, other_signed.clone())]).unwrap();
+    assert_eq!(c.engine.signature(h).unwrap(), None);
+    c.greeted().put(&[(h, signed.clone())]).unwrap();
+    assert_eq!(
+        c.engine.signature(h).unwrap().as_deref(),
+        Some(sig.as_str())
+    );
+    c.greeted().put(&[(h, unsigned)]).unwrap();
+    assert_eq!(
+        c.engine.signature(h).unwrap().as_deref(),
+        Some(sig.as_str())
+    );
+}
+
+/// rn-esd review finding 6: a refused push leaves no change file behind,
+/// and a process that died after saving changes it never applied leaves
+/// nothing either once the next exchange sweeps.
+#[test]
+fn refused_pushes_leave_no_change_files() {
+    let (a, b) = pair("orphans");
+    pull(&b, &a);
+    a.new_rune("ggggg", "one");
+    a.new_rune("hhhhh", "two");
+    let batch = missing_bytes(&a, &b);
+    let before = tree(&b.root);
+    let last = batch.last().unwrap().clone();
+    let err = b
+        .greeted()
+        .put(std::slice::from_ref(&last))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("depends on"), "{err}");
+    assert!(!b.engine.change_file(last.0).exists());
+    // Valid changes then a corrupt one: none of the files stays.
+    let mut bad = batch.clone();
+    let n = bad.last().unwrap().1.len();
+    bad.last_mut().unwrap().1[n - 2] ^= 0xff;
+    assert!(b.greeted().put(&bad).is_err());
+    for (h, _) in &batch {
+        assert!(!b.engine.change_file(*h).exists());
+    }
+    assert_eq!(tree(&b.root), before);
+}

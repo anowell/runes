@@ -147,6 +147,25 @@ fn verdict(change: &Change, hash: &pc::Hash, known: &KnownKeys) -> Verdict {
     }
 }
 
+/// Whether `change` carries a valid signature by its first author's key
+/// (a person entry naming that key). Whether the key is known is not asked:
+/// this decides which copy of a change a store keeps (rn-esd review finding
+/// 3), not whom to believe.
+pub(crate) fn first_author_signed(change: &Change, hash: &pc::Hash) -> bool {
+    let Some(Ok(armored)) = signature_of(change) else {
+        return false;
+    };
+    let Ok(signer) = sshsig::verify(armored, NAMESPACE, &hash.to_bytes()) else {
+        return false;
+    };
+    change
+        .hashed
+        .header
+        .authors
+        .first()
+        .is_some_and(|a| is_person(a) && a.0.get("key") == Some(&signer.to_base64()))
+}
+
 /// Whether an author entry is a person's (not an agent's).
 fn is_person(author: &pc::change::Author) -> bool {
     !author.0.contains_key(crate::authorship::ROLE)

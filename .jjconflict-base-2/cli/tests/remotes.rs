@@ -377,7 +377,8 @@ fn exchange_interrupted_transfer_resumes() {
     );
     assert_eq!(b.changes(), before, "nothing applied");
     b.extra.clear();
-    assert_eq!(b.sync_json(&["pull"]).0, 0);
+    let (code, json) = b.sync_json(&["pull"]);
+    assert_eq!(code, 0, "{json}");
     assert_eq!(b.changes(), hub.changes());
     assert_eq!(b.checkout(), hub.checkout());
 }

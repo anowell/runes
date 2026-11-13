@@ -105,11 +105,22 @@ pub fn receive_batch(
     hook: &dyn PostApply,
     changes: &[(ChangeHash, Vec<u8>)],
 ) -> Result<ApplyOutcome> {
-    for (hash, bytes) in changes {
-        engine.receive_change(*hash, bytes)?;
+    let mut saved = Vec::new();
+    let result = (|| {
+        for (hash, bytes) in changes {
+            if engine.receive_change(*hash, bytes)?.saved {
+                saved.push(*hash);
+            }
+        }
+        let hashes: Vec<ChangeHash> = changes.iter().map(|(h, _)| *h).collect();
+        apply_batch(engine, hook, &hashes)
+    })();
+    if result.is_err() {
+        // A refused batch leaves no change file behind.
+        let lock = engine.lock_write()?;
+        engine.discard_received(&lock, &saved)?;
     }
-    let hashes: Vec<ChangeHash> = changes.iter().map(|(h, _)| *h).collect();
-    apply_batch(engine, hook, &hashes)
+    result
 }
 
 /// Apply saved change files as one batch, under the store's write lock,
@@ -367,6 +378,7 @@ pub fn pull(
 ) -> Result<PullReport> {
     let root = engine.root().to_path_buf();
     let mut hints = Hints::load(&root, remote);
+    engine.sweep_incoming()?;
     peer.hello(Some(&engine.store_id()?))?;
     let theirs = peer.state()?;
     let ours = engine.channel_position()?;
