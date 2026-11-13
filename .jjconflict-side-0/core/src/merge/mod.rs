@@ -118,8 +118,9 @@ impl Report {
 /// unrecorded edit (then the draft stays and is reported), and reports what
 /// is left: prose conflicts, files it would not touch, duplicate ids.
 ///
-/// Untracked or deleted paths and files that are not runes are skipped.
-/// Repeating it changes nothing: resolutions are a function of the changes
+/// Untracked or deleted paths and files that are not runes are skipped, so
+/// pass current tracked names: a rune renamed concurrently to two names can
+/// be output under the other one by a later apply. Repeating it changes nothing: resolutions are a function of the changes
 /// the store holds.
 pub fn resolve(engine: &Engine, _lock: &WriteLock, paths: &[PathBuf]) -> Result<Report> {
     let mut report = Report::default();

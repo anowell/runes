@@ -748,6 +748,18 @@ impl Trial {
     fn flush(&mut self, r: usize) -> Res<()> {
         let pending: Vec<PathBuf> = std::mem::take(&mut self.pending[r]).into_iter().collect();
         if !pending.is_empty() {
+            // By id, under the current name: a later delivery can output a
+            // rune renamed concurrently under its other name.
+            let ids: BTreeSet<String> = pending.iter().filter_map(|p| layout::path_id(p)).collect();
+            let tracked = self
+                .engine(r)
+                .tracked_files()
+                .map_err(err("tracked files"))?;
+            let pending: Vec<PathBuf> = tracked
+                .into_iter()
+                .filter(|p| layout::path_id(p).is_some_and(|id| ids.contains(&id)))
+                .chain(pending.into_iter().filter(|p| layout::path_id(p).is_none()))
+                .collect();
             self.resolve(r, &pending)?;
         }
         Ok(())
@@ -837,7 +849,14 @@ impl Trial {
         }
         if has_markers(&text) {
             if markers_outside_prose(&text) && !self.deleted.contains(&id) {
-                return Err(format!("r{r}: {path} has markers outside prose:\n{text}"));
+                let tracked = self.engine(r).tracked_files().unwrap_or_default();
+                let tracked: Vec<_> = tracked
+                    .iter()
+                    .filter(|p| layout::path_id(p).as_deref() == Some(id.as_str()))
+                    .collect();
+                return Err(format!(
+                    "r{r}: {path} has markers outside prose (tracked as {tracked:?}):\n{text}"
+                ));
             }
             return self.resolve_prose(r, &path, &text, &who, secs);
         }
@@ -1111,6 +1130,18 @@ impl Trial {
             .map(|(f, _)| f.clone())
             .collect();
         if !marked.is_empty() {
+            // rn-c3w bug 3 shows as a cycle the resolvers cannot clear,
+            // wherever in the file it lands.
+            for f in &marked {
+                let kinds = testing::conflict_kinds(&self.rs[0].engine, Path::new(f))
+                    .map_err(err("conflict kinds"))?;
+                if kinds.contains(&2) {
+                    self.symptoms
+                        .entry(file_key(f))
+                        .or_default()
+                        .insert(Symptom::CycleOrReorder);
+                }
+            }
             let detail = marked
                 .iter()
                 .map(|f| format!("--- {f}\n{}", out[f]))
@@ -1148,7 +1179,18 @@ impl Trial {
             reports.push(summarize(&rep, &self.unsure()));
         }
         if reports.windows(2).any(|w| w[0] != w[1]) {
-            let files = reports.iter().flatten().map(|c| c.0.clone()).collect();
+            let files: BTreeSet<String> = reports.iter().flatten().map(|c| c.0.clone()).collect();
+            // Replicas whose bytes differ report differently: that is the
+            // divergence, not a second failure. Case 4 needs agreeing
+            // reports, so it is ruled out here.
+            if let Some(mut f) = diverged.filter(|d| files.is_subset(&d.files)) {
+                for s in f.symptoms.values_mut() {
+                    s.remove(&Symptom::VisibleDeletionConflictByOrder);
+                }
+                f.detail
+                    .push_str(&format!("conflict reports differ: {reports:#?}"));
+                return Ok(Some(f));
+            }
             return Ok(Some(self.failure(
                 FailureKind::NotSettled,
                 files,

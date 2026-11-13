@@ -184,7 +184,8 @@ Two runes made concurrently with the same id are both kept; the
 
 - **rn-c3w.** Three pijul-core bugs after a person records a prose
   resolution: it can come back with conflict markers, render differently
-  by pull order, or come back as a cycle. The replica fuzz
+  by pull order, or come back as a cycle. The cycle can land in the
+  comment section, where it is escalated, not resolved. The replica fuzz
   (`core/tests/replica_fuzz.rs`) counts them as known failures under a
   strict predicate and caps their rate; `known_c3w_*` tests pin each.
 - **rn-c3w case 4.** Without any recorded resolution and without Runes:
