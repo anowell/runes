@@ -25,6 +25,12 @@ pub fn start(store: &Store, path: &Path) -> Result<Option<(Base, String)>> {
     Ok(Some((base, disk)))
 }
 
+/// The recorded state of the rune at `path` and the draft on disk, when the
+/// file holds an unrecorded edit (a draft that is not the command's own).
+pub fn draft(store: &Store, path: &Path) -> Result<Option<(Base, String)>> {
+    Ok(start(store, path)?.filter(|(base, disk)| *disk != base.text))
+}
+
 /// Record `result` (the whole file) for the rune at `path` (absolute, its
 /// current name) as an edit made from `base`, keeping `draft` (a draft on
 /// disk made from `draft_base`) unrecorded on top. The caller holds the
@@ -62,6 +68,31 @@ pub fn save(
     // A kept draft is not what was recorded: the row stays modified.
     let when = (saved.change.is_some() && !saved.draft_kept).then(crate::now_epoch_secs);
     cache::refresh(store, std::slice::from_ref(&rel), when)?;
+    Ok(saved)
+}
+
+/// Fold `draft` (made from `base`) onto the rune at `path` (absolute, its
+/// current name) without recording anything: the draft stays unrecorded,
+/// made from what is recorded now. The caller holds the write lock.
+pub fn fold(
+    store: &Store,
+    lock: &WriteLock,
+    path: &Path,
+    draft: &str,
+    base: &Base,
+) -> Result<Saved> {
+    let engine = engine_for(store)?;
+    let rel = path.strip_prefix(&store.path).unwrap_or(path).to_path_buf();
+    let saved = merge::save(
+        &engine,
+        lock,
+        &Edit {
+            path: &rel,
+            result: None,
+            draft: Some((draft, base)),
+        },
+    )?;
+    cache::refresh(store, std::slice::from_ref(&rel), None)?;
     Ok(saved)
 }
 

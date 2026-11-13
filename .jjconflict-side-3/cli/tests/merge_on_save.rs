@@ -650,3 +650,85 @@ fn concurrent_mixed_writers_lose_nothing() {
     );
     s.assert_clean();
 }
+
+/// Write a draft into the rune's file: a status change and a body line.
+fn write_draft(s: &S, id: &str) -> String {
+    let path = s.file(id);
+    let text = fs::read_to_string(&path).unwrap();
+    let draft = text.replacen("## Description\n", "## Description\n\nDRAFT LINE\n", 1);
+    fs::write(&path, &draft).unwrap();
+    draft
+}
+
+/// The command's own edit is recorded, the draft is not, and the draft is
+/// still on disk on top of the recorded text; committing it later records it.
+fn assert_draft_kept(s: &S, id: &str, recorded_has: &str) {
+    let recorded = s.recorded(id);
+    assert!(!recorded.contains("DRAFT LINE"), "{recorded}");
+    assert!(recorded.contains(recorded_has), "{recorded}");
+    let text = s.text(id);
+    assert!(
+        text.contains("DRAFT LINE") && text.contains(recorded_has),
+        "{text}"
+    );
+    assert!(!has_markers(&text), "{text}");
+    s.ok(&["commit", id]);
+    assert_eq!(s.recorded(id), text);
+    s.assert_clean();
+}
+
+#[test]
+fn archive_keeps_unrecorded_draft() {
+    let s = setup("mos-archive");
+    let id = s.new_rune("Archived");
+    write_draft(&s, &id);
+    let v = s.json(&["archive", &id]);
+    assert_eq!(v["merge"]["draftKept"], true, "{v}");
+    assert_draft_kept(&s, &id, "archived #true");
+}
+
+#[test]
+fn delete_keeps_unrecorded_draft() {
+    let s = setup("mos-delete");
+    let id = s.new_rune("Deleted");
+    write_draft(&s, &id);
+    s.ok(&["delete", &id, "--force"]);
+    assert_draft_kept(&s, &id, "deleted #true");
+}
+
+#[test]
+fn restore_keeps_unrecorded_draft() {
+    let s = setup("mos-restore");
+    let id = s.new_rune("Restored");
+    let rev = s.json(&["log", &id])["items"][0]["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.ok(&["edit", &id, "--label", "later"]);
+    write_draft(&s, &id);
+    let v = s.json(&["restore", &id, "--revision", &rev]);
+    assert_eq!(v["merge"]["draftKept"], true, "{v}");
+    assert!(!s.recorded(&id).contains("later"), "{}", s.recorded(&id));
+    assert_draft_kept(&s, &id, "# Restored");
+}
+
+#[test]
+fn move_carries_unrecorded_draft() {
+    let s = setup("mos-move");
+    let id = s.new_rune("Moving");
+    write_draft(&s, &id);
+    let old_path = s.file(&id);
+    let v = s.json(&["move", &id, "--project", "other"]);
+    let new_id = v["id"].as_str().unwrap().to_string();
+    assert_ne!(new_id, id);
+    assert_eq!(v["merge"]["draftKept"], true, "{v}");
+    assert!(!old_path.exists());
+    let recorded = s.recorded(&new_id);
+    assert!(
+        recorded.contains(&format!("task \"{new_id}\"")),
+        "{recorded}"
+    );
+    let text = s.text(&new_id);
+    assert!(text.contains(&format!("task \"{new_id}\"")), "{text}");
+    assert_draft_kept(&s, &new_id, &format!("task \"{new_id}\""));
+}

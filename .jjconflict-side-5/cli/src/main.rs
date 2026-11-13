@@ -4721,6 +4721,24 @@ fn run_move(args: MoveArgs) -> Result<()> {
             source_doc.id
         )));
     }
+    // A draft that is not this command's follows the file (rn-ghj): the
+    // move records the recorded text, then the draft is folded on top at
+    // the new path, unrecorded. Until then a copy waits in the drafts
+    // directory, so a crash cannot lose it.
+    let draft = if no_commit && message.is_none() {
+        None
+    } else {
+        saving::draft(&from_store, &source_path)?
+    };
+    let backup = match &draft {
+        Some((base, disk)) => {
+            let backup = draft_path(&from_store.name, &source_doc.id, &source_doc.title, disk)?;
+            write_atomic(&backup, disk)?;
+            write_atomic(&source_path, &base.text)?;
+            Some(backup)
+        }
+        None => None,
+    };
     let target_path = move_rune(
         &from_store,
         &to_store,
@@ -4771,6 +4789,23 @@ fn run_move(args: MoveArgs) -> Result<()> {
         )?;
         (committed, rewritten)
     };
+    let mut saved = None;
+    if let (Some((base, disk)), Some(backup)) = (draft, backup) {
+        if from_store.name == to_store.name {
+            let lock = engine_for(&to_store)?.lock_write()?;
+            let folded = saving::fold(&to_store, &lock, &target_path, &disk, &base)?;
+            saving::report(&new_id, &folded);
+            saved = Some(folded);
+        } else {
+            // A new file in the other store: the draft, under its new id,
+            // is an unrecorded edit of what the move recorded there.
+            let mut doc = parse_doc_text(&disk, &target_path)?;
+            doc.id = new_id.clone();
+            write_atomic(&target_path, render_doc(&doc))?;
+            cache::refresh(&to_store, &[store_rel(&to_store, &target_path)], None)?;
+        }
+        let _ = fs::remove_file(backup);
+    }
     if output::json() {
         let rel = target_path
             .strip_prefix(&to_store.path)
@@ -4782,6 +4817,7 @@ fn run_move(args: MoveArgs) -> Result<()> {
             serde_json::json!({
                 "previousId": source_doc.id,
                 "rewritten": rewritten.ids(),
+                "merge": saving::json(saved.as_ref()),
             }),
         );
     }
@@ -4798,28 +4834,29 @@ fn run_archive(args: ArchiveArgs) -> Result<()> {
         message,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
-    let (store, path, _lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
-    let (doc, paths) = archive_rune(&path)?;
+    let (store, path, lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
+    let doc = parse_doc(&path)?;
     let default_msg = format!("Archive {}", doc.id);
-    let committed = maybe_commit(
+    let (committed, saved) = rewrite_runes(
         &store,
+        &lock,
+        &user_cfg,
+        &family(&path)?,
         no_commit,
         message.as_deref(),
         &default_msg,
-        &user_cfg,
-        &paths,
+        &|each| !std::mem::replace(&mut each.archived, true),
     )?;
     if output::json() {
-        return print_written(&store, &path, committed, None);
+        return print_written(&store, &path, committed, saved.as_ref());
     }
     Ok(())
 }
 
-/// Archive a rune by its frontmatter flag, in place (a rune never changes
-/// directory, rn-ypb). A milestone takes its children with it. Returns the
-/// doc and the files written.
-fn archive_rune(source_path: &Path) -> Result<(RuneDoc, Vec<PathBuf>)> {
-    let doc = parse_doc(source_path)?;
+/// The rune at `source_path` and, for a milestone, its children: what
+/// archive and delete act on together (a rune never changes directory,
+/// rn-ypb).
+fn family(source_path: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = vec![source_path.to_path_buf()];
     if source_path.file_name().and_then(|s| s.to_str()) == Some(layout::MILESTONE_FILE) {
         let container = source_path
@@ -4832,14 +4869,71 @@ fn archive_rune(source_path: &Path) -> Result<(RuneDoc, Vec<PathBuf>)> {
             }
         }
     }
-    for path in &paths {
-        let mut each = parse_doc(path)?;
-        if !each.archived {
-            each.archived = true;
-            write_atomic(path, render_doc(&each))?;
+    Ok(paths)
+}
+
+/// Rewrite the runes at `paths` (absolute) with `change` (which says
+/// whether it changed the doc) and record them as one change, or leave them
+/// unrecorded with `--no-commit`. A file holding a draft that is not this
+/// command's (rn-ghj) is changed from its recorded text and saved alone
+/// through merge on save: the command's edit is recorded, the draft folded
+/// on top and left unrecorded. Returns whether anything was recorded, and
+/// the save of the first file if it went through merge on save.
+#[allow(clippy::too_many_arguments)]
+fn rewrite_runes(
+    store: &Store,
+    lock: &engine::WriteLock,
+    user_cfg: &UserConfig,
+    paths: &[PathBuf],
+    no_commit: bool,
+    message: Option<&str>,
+    default_msg: &str,
+    change: &dyn Fn(&mut RuneDoc) -> bool,
+) -> Result<(bool, Option<runes_core::merge::Saved>)> {
+    let mut plain = Vec::new();
+    let mut first_saved = None;
+    let mut recorded = false;
+    for (i, path) in paths.iter().enumerate() {
+        let draft = if no_commit && message.is_none() {
+            None
+        } else {
+            saving::draft(store, path)?
+        };
+        match draft {
+            Some((base, disk)) => {
+                let mut doc = parse_doc_text(&base.text, path)?;
+                if !change(&mut doc) {
+                    continue;
+                }
+                let saved = saving::save(
+                    store,
+                    lock,
+                    user_cfg,
+                    path,
+                    &base,
+                    &render_doc(&doc),
+                    Some((&disk, &base)),
+                    message.unwrap_or(default_msg),
+                )?;
+                saving::report(&doc.id, &saved);
+                recorded |= saved.change.is_some();
+                if i == 0 {
+                    first_saved = Some(saved);
+                }
+            }
+            None => {
+                let mut doc = parse_doc(path)?;
+                if change(&mut doc) {
+                    write_atomic(path, render_doc(&doc))?;
+                }
+                plain.push(path.clone());
+            }
         }
     }
-    Ok((doc, paths))
+    if !plain.is_empty() {
+        recorded |= maybe_commit(store, no_commit, message, default_msg, user_cfg, &plain)?;
+    }
+    Ok((recorded, first_saved))
 }
 fn run_delete(args: DeleteArgs) -> Result<()> {
     let DeleteArgs {
@@ -4849,7 +4943,7 @@ fn run_delete(args: DeleteArgs) -> Result<()> {
         message,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
-    let (store, path, _lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
+    let (store, path, lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
     let rel_path = path
         .strip_prefix(&store.path)
         .map_err(|e| Error::new(e.to_string()))?;
@@ -4860,18 +4954,30 @@ fn run_delete(args: DeleteArgs) -> Result<()> {
         return Err(Error::new("Use --force to delete runes"));
     }
     let (doc, recorded) = if committed {
-        let (doc, written) = tombstone_rune(&path)?;
+        // A tombstone (rn-zzo, merge protocol v1): the archived flag plus
+        // `deleted #true`, recorded as an edit. Deleting the file instead
+        // would conflict with concurrent edits in a way Pijul renders by
+        // apply order (docs/merge-protocol.md). Scoped to what this delete
+        // wrote; a draft that is not its own stays a draft (rn-ghj).
+        let doc = parse_doc(&path)?;
         let default_msg = format!("Delete {}", doc.id);
-        // Scoped to what this delete wrote: other pending drafts stay pending
-        // instead of riding along in the "Delete <id>" commit.
-        let recorded = maybe_commit(
+        let (recorded, _) = rewrite_runes(
             &store,
+            &lock,
+            &user_cfg,
+            &family(&path)?,
             no_commit,
             message.as_deref(),
             &default_msg,
-            &user_cfg,
-            &written,
+            &|each| {
+                let archived = !std::mem::replace(&mut each.archived, true);
+                let deleted = !std::mem::replace(&mut each.deleted, true);
+                archived || deleted
+            },
         )?;
+        if !output::json() {
+            println!("Deleted {}", doc.id);
+        }
         (doc, recorded)
     } else {
         let (doc, removed) = delete_rune(&store, &path)?;
@@ -4890,26 +4996,6 @@ fn run_delete(args: DeleteArgs) -> Result<()> {
         }));
     }
     Ok(())
-}
-
-/// Delete a committed rune by tombstone (rn-zzo, merge protocol v1): the
-/// archived flag plus `deleted #true` in its frontmatter, recorded as an
-/// edit. Deleting the file instead would conflict with concurrent edits in
-/// a way Pijul renders by apply order (docs/merge-protocol.md). A milestone
-/// takes its children with it. Returns the doc and the files written.
-fn tombstone_rune(source_path: &Path) -> Result<(RuneDoc, Vec<PathBuf>)> {
-    let (doc, paths) = archive_rune(source_path)?;
-    for path in &paths {
-        let mut each = parse_doc(path)?;
-        if !each.deleted {
-            each.deleted = true;
-            write_atomic(path, render_doc(&each))?;
-        }
-    }
-    if !output::json() {
-        println!("Deleted {}", doc.id);
-    }
-    Ok((doc, paths))
 }
 
 /// Delete a rune, returning its doc and the path removed — a milestone takes
@@ -5429,7 +5515,7 @@ fn run_restore(args: RestoreArgs) -> Result<()> {
         message,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
-    let (store, path, _lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
+    let (store, path, lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
     let rel_path = path
         .strip_prefix(&store.path)
         .map_err(|e| Error::new(e.to_string()))?;
@@ -5442,10 +5528,39 @@ fn run_restore(args: RestoreArgs) -> Result<()> {
                 rel_path.display()
             ))
         })?;
+    let short_rev = &revision[..revision.len().min(12)];
+    // A draft that is not this command's stays a draft on top of the
+    // restored text (rn-ghj); the file keeps its name until it is recorded.
+    let draft = if no_commit && message.is_none() {
+        None
+    } else {
+        saving::draft(&store, &path)?
+    };
+    if let Some((base, disk)) = draft {
+        let doc = parse_doc_text(&contents, &path)?;
+        if !output::json() {
+            println!("Restored {} to revision {short_rev}", doc.id);
+        }
+        let default_msg = format!("Restore {} to revision {short_rev}", doc.id);
+        let saved = saving::save(
+            &store,
+            &lock,
+            &user_cfg,
+            &path,
+            &base,
+            &contents,
+            Some((&disk, &base)),
+            message.as_deref().unwrap_or(&default_msg),
+        )?;
+        saving::report(&doc.id, &saved);
+        if output::json() {
+            return print_written(&store, &path, saved.change.is_some(), Some(&saved));
+        }
+        return Ok(());
+    }
     write_atomic(&path, &contents)?;
     let doc = parse_doc(&path)?;
     let final_path = reconcile_filename(&store, &path, &doc.id)?;
-    let short_rev = &revision[..revision.len().min(12)];
     if !output::json() {
         println!("Restored {} to revision {short_rev}", doc.id);
     }
@@ -5458,6 +5573,7 @@ fn run_restore(args: RestoreArgs) -> Result<()> {
         &user_cfg,
         std::slice::from_ref(&final_path),
     )?;
+    drop(lock);
     if output::json() {
         return print_written(&store, &final_path, committed, None);
     }
