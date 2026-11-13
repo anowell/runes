@@ -995,6 +995,8 @@ fn sync_trial_full_pinned(seed: u64, rounds: usize, log: &mut Vec<String>) -> Re
     }
     let mut drafts: Vec<Draft> = Vec::new();
     let mut prose_resolved: BTreeSet<String> = BTreeSet::new();
+    // Runes whose person-recorded text came back as a cycle (rn-c3w bug 3).
+    let mut came_back: BTreeSet<String> = BTreeSet::new();
     for round in 0..rounds {
         let r = rng.below(ms.len());
         let m = &ms[r];
@@ -1204,6 +1206,9 @@ fn sync_trial_full_pinned(seed: u64, rounds: usize, log: &mut Vec<String>) -> Re
             }
         }
         let out = ms[*r].run(&["commit", &format!("s:{id}"), "-m", "draft"]);
+        if out.status.success() {
+            note_came_back_as_cycle(&ms[*r], id, &mut came_back);
+        }
         if !out.status.success() {
             return Err(full_failure(
                 FailureKind::CommandFailed,
@@ -1255,6 +1260,7 @@ fn sync_trial_full_pinned(seed: u64, rounds: usize, log: &mut Vec<String>) -> Re
                 any = true;
                 fs::write(ms[0].file(id), unmark(&text)).unwrap();
                 ms[0].ok(&["commit", &format!("s:{id}"), "-m", "resolve"]);
+                note_came_back_as_cycle(&ms[0], id, &mut came_back);
                 prose_resolved.insert(id.clone());
             }
         }
@@ -1280,6 +1286,19 @@ fn sync_trial_full_pinned(seed: u64, rounds: usize, log: &mut Vec<String>) -> Re
             &prose_resolved,
             &ms,
         );
+        // rn-c3w bug 3 seen through drafts (0xf6042): a person's record
+        // came back as a cycle, so the working copy holding their text no
+        // longer matches any drawing of the recorded state, and the next
+        // pull folds it as a draft. Only when the recorded states agree
+        // everywhere and only working copies differ.
+        for id in differ.intersection(&came_back) {
+            if recorded_states_agree(std::iter::once(&hub).chain(&ms), id) {
+                f.symptoms
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(Symptom::CycleOrReorder);
+            }
+        }
         for m in std::iter::once(&hub).chain(&ms) {
             for (k, v) in m.files() {
                 if layout::path_id(Path::new(&k)).is_some_and(|i| differ.contains(&i)) {
@@ -1316,6 +1335,77 @@ fn sync_trial_full_pinned(seed: u64, rounds: usize, log: &mut Vec<String>) -> Re
         }
     }
     Ok(())
+}
+
+/// After `m` recorded the rune `id` from a person's text: whether that
+/// record comes back as a cycle (a `>>>>>>> 0` block, the unlabelled
+/// markers of rn-c3w bug 3) when the store's changes are replayed in the
+/// replica's order on a fresh channel. If so, `id` goes in `came_back`.
+fn note_came_back_as_cycle(m: &Machine, id: &str, came_back: &mut BTreeSet<String>) {
+    let v = m.json(&["show", &format!("s:{id}")]);
+    let Some(rel) = v["relPath"].as_str() else {
+        return;
+    };
+    let Ok(engine) = Engine::open(&m.store()) else {
+        return;
+    };
+    let Ok(log) = testing::log(&engine) else {
+        return;
+    };
+    let rel = Path::new(rel);
+    let written = fs::read_to_string(m.store().join(rel)).unwrap_or_default();
+    if let Ok(t) = testing::text_replayed(&engine, rel, &log) {
+        if !has_markers(&written) && t.lines().any(|l| l == ">>>>>>> 0") {
+            came_back.insert(layout::path_id(rel).unwrap_or_else(|| id.to_string()));
+        }
+    }
+}
+
+/// Whether every machine's recorded text of rune `id` is the same.
+fn recorded_states_agree<'a>(ms: impl Iterator<Item = &'a Machine>, id: &str) -> bool {
+    let mut seen: BTreeSet<Option<String>> = BTreeSet::new();
+    for m in ms {
+        let rel = m.json(&["show", &format!("s:{id}")])["relPath"]
+            .as_str()
+            .map(PathBuf::from);
+        let text = rel.and_then(|rel| {
+            Engine::open(&m.store())
+                .ok()?
+                .recorded_text(&rel)
+                .ok()
+                .flatten()
+        });
+        seen.insert(text);
+    }
+    seen.len() == 1 && !seen.contains(&None)
+}
+
+/// 0xf6042 (40 rounds, 1 in 400 trials): rn-c3w bug 3 reached through an
+/// escalated frontmatter conflict. A move of the rune rewrote its root line
+/// while another replica recorded a nested block the field resolver does
+/// not read (`meta6r0 { k "v" }`) under the old root line; the frontmatter
+/// conflict holds that unread block and the root line, so the protocol
+/// escalates it (it never deletes a line it does not read). A person
+/// removes the markers in their draft and records it; replayed, that
+/// record draws as a cycle (`>>>>>>> 0`), so their working copy matches no
+/// drawing of the recorded state and the next pull folds it as a draft,
+/// leaving `draft (temporary)` markers on two replicas while the recorded
+/// states agree. Classified rn-c3w/3; replays exactly (pinned clock and
+/// randomness). Not minimised further.
+#[test]
+fn full_fuzz_f6042_is_bug3_through_an_escalated_frontmatter_conflict() {
+    let mut log = Vec::new();
+    match sync_trial_full(0xf6042, 40, &mut log) {
+        Ok(()) => panic!("0xf6042 converged: bug 3 no longer reached; update the pin"),
+        Err(f) => assert_eq!(
+            classify(&f).map(|b| b.id),
+            Some("rn-c3w/3"),
+            "{:?} in {:?}\n{}",
+            f.kind,
+            f.files,
+            f.detail
+        ),
+    }
 }
 
 /// Full fuzz seeds that failed on review second pass, replayed (operations

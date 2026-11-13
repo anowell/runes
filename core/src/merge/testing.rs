@@ -458,3 +458,15 @@ pub fn graph_edges(engine: &Engine, path: &Path) -> Result<Vec<String>> {
     out.dedup();
     Ok(out)
 }
+
+/// Test support (CLI fuzz 0xf6042, rn-c3w bug 3): `path` as drawn after
+/// replaying `order` alone, one by one, on a fresh channel (never
+/// committed).
+pub fn text_replayed(engine: &Engine, path: &Path, order: &[ChangeHash]) -> Result<String> {
+    let (txn, _main) = engine.raw_txn()?;
+    let order: Vec<Hash> = order.iter().map(|h| raw::pijul_hash(*h)).collect();
+    let scratch = super::replay::channel(engine.raw_changes(), &txn, "runes-probe", &order)?;
+    let v0 = Engine::raw_file_vertex(&txn, &raw::raw_internal(path)?)?
+        .ok_or_else(|| Error::new("not tracked"))?;
+    View::new(engine.raw_changes(), &txn, &scratch).text(v0)
+}
