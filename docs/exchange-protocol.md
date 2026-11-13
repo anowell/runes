@@ -315,7 +315,8 @@ the order.
 
 Local-path remote, small tier (5k runes), release binary as a fresh process,
 p95 of 30 runs (`cargo bench -p runes-bench -- --tier small`), gated in
-`benches/targets.kdl` at the worse of two runs + 50% (Shown):
+`benches/targets.kdl` at the worse of two runs + 50% (Shown; first
+measurement, before the index integration):
 
 | scenario | p95, two runs | target |
 | --- | --- | --- |
@@ -323,26 +324,61 @@ p95 of 30 runs (`cargo bench -p runes-bench -- --tier small`), gated in
 | `pull.100` (100 one-rune changes) | 458, 426 ms | 690 ms |
 | `push.100` (100 one-rune changes, signed) | 569, 565 ms | 855 ms |
 
-After the rn-esd review fixes (2026-11-13, one run, while another
-workspace ran benchmarks on the same machine, so p95s are noisy): `sync.noop`
-p95 9.1 ms, `pull.100` 502 ms, `push.100` 970 ms (p50 108 ms; over its
-855 ms gate in this run), and two new scenarios, measured, not gated:
+### Cost proportional to what moves (rn-esd review finding 12)
 
-| scenario | p50 | p95 | runs |
+Before 2026-11-13 a pull of k runes into a directory of n entries cost
+about k × n change-file reads: every touched file was output on its own,
+and pijul-core's output lists every entry of each directory on the
+prefix's path, reading each entry's name from its change file (a
+256-entry cache). `pull.500` took 9-14 s, and grew with the bucket. Now
+(Shown, `core/src/engine/exchange.rs`, `batch_store.rs`):
+
+- an apply reads through the batch: its changes parsed once (by Runes'
+  checked reader) and served from memory to pijul-core, and every file
+  name read once per batch;
+- several touched files in one directory are output as that directory,
+  with a working copy that writes only them, when every entry the graph has
+  there is in the tree or new in the batch, none moved, and the subtree is
+  no larger than k × n; otherwise file by file as before (Shown:
+  `a_pull_into_a_filled_bucket_outputs_the_bucket_once`,
+  `a_kept_new_file_draft_makes_its_bucket_output_file_by_file`);
+- received files are parsed and checked all before any is saved, with the
+  incoming list, damaged list and channel lookup once per batch; a clone
+  writes them in place (its store is private until renamed; Shown:
+  `received_changes_are_all_checked_before_any_is_saved`,
+  `a_batch_that_fails_to_save_leaves_no_change_files`,
+  `a_clone_writes_change_files_in_place_and_leaves_no_temporaries`);
+- signatures are judged on the apply's parse, not read again (Shown:
+  `a_pull_reports_invalid_signatures`).
+
+`RUNES_PROFILE=1` prints per-phase timings of a pull, push or clone to
+stderr.
+
+Three alternating runs each of the old (`e848545c`) and new binary,
+2026-11-13, load 11-23 (two other agents benchmarking), p50 / p95:
+
+| scenario | before | after | target |
 | --- | --- | --- | --- |
-| `pull.500` (500 new runes, mostly one bucket, after earlier rounds filled it) | 13.4 s | 15.6 s | 3 |
-| `clone` (the whole small-tier store, 14 365 changes, `file://`) | 16.4 s | 21.3 s | 2 |
+| `pull.500` (500 new runes, mostly one existing bucket) | 9.2-14.2 s / 10.8-14.9 s | 191-232 / 412-572 ms | 860 ms |
+| `clone` (a copy of the fixture: 5k runes, 641 changes) | 1.08-1.14 / 1.35-2.39 s | 0.80-1.30 / 1.13-1.95 s | 2.9 s |
+| `pull.100` | 84-98 / 143-260 ms | 65-79 / 113-169 ms | 690 ms |
+| `push.100` | 90-108 / 131-275 ms | 102-136 / 168-562 ms | 855 ms |
+| `sync.noop` | 7.2-8.1 / 8.0-8.8 ms | 7.5-10.6 / 8.8-11.8 ms | 14 ms |
 
-A first `pull.500` round against an emptier bucket measured 1.7 s, so the
-cost still grows with the bucket's size (review finding 12: Not fixed).
-Sampling `clone`: about half the time goes to finding the path of each
-touched file (`find_path` opens each new file's change file once), the rest
-to applying and writing out. A larger change-file cache (4096 entries) did
-not change it (27.3 s against 26.9 s, single runs) and was not kept.
+The fixture clone is bound by writing its 5k files and did not change
+beyond noise. A clone of a larger store (the bench mirror after one run:
+8 609 changes, 13 278 files; `RUNES_PROFILE`, single runs) went from 8.5 s
+to 5.8-6.6 s; what is left is per change or per file (writing change files
+and rune files, reading them back for the post-apply check, pijul-core's
+apply). Not shown: standard tier, over ssh.
 
-These numbers were measured before the exchange was integrated with the
-index of rn-xzr (which replaced the cache a pull used to refresh); after it:
-Not shown.
+What stays O(directory) is inside pijul-core (Shown by `RUNES_PROFILE`): an
+output prefix lists every entry of each directory on its path and reads
+each entry's name from its change file, so even one rune pulled into a
+bucket of 900 spends 105-133 ms in output, against 8-12 ms into a bucket of
+5. Upstream, matching the prefix against the tree's names before reading
+name metadata would make it O(path depth); smaller buckets would cut it in
+proportion (a 250-rune bucket about 4×, Not shown).
 
 Received change files get a plain `fsync` before they are renamed into
 place (a full `sync_all`, `F_FULLFSYNC` on macOS, took `pull.100` to 991 ms).
