@@ -221,6 +221,7 @@ impl Engine {
         let mut change =
             Change::make_change(&*txn.read(), channel, actions, contents, header, Vec::new())
                 .map_err(|err| Error::new(format!("make change: {err}")))?;
+        depend_on_file_heads(txn, channel, &mut change, &[path.to_string()])?;
         if !amends.is_empty() {
             change.hashed.set_change_metadata(amends);
         }

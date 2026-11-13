@@ -203,6 +203,17 @@ Where the rules pick a winner among concurrent changes:
 Clock skew is followed, not corrected: a replica with a fast clock wins
 ties it should not. The order changes arrive in never matters.
 
+Rule 1 needs a change to depend on what its author knew. Pijul's own
+dependencies are only the changes owning the lines a hunk touches, so a
+status edit recorded after a dep line moved would not depend on the move,
+and the rules would treat the two as concurrent: a pull would reorder the
+lines, or set the status/assignee pair back (e2e-migration H1). So every
+change Runes records for a rune file (`runes commit`, merge on save, the
+jj migration) also depends on the file's heads in the channel it is
+recorded against: the changes touching the file that no other such change
+depends on (`engine::depend_on_file_heads`). Changes recorded before this
+rule lack those dependencies. Shown: `core/tests/reorder.rs`.
+
 The file's history is every change in the channel touching the file,
 topologically sorted by dependencies with the ladder breaking ties (Kahn's
 algorithm), so adding a change no other depends on never reorders the rest.

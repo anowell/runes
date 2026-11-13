@@ -1074,12 +1074,16 @@ impl Engine {
         meta: &ChangeMeta,
     ) -> Result<Option<ChangeHash>> {
         let mut present = Vec::new();
+        let mut files = Vec::new();
         let mut deleted_parents = BTreeSet::new();
         for path in paths {
             let name = internal(path)?;
             let full = self.root.join(path);
             if full.exists() {
                 self.track(txn, &name, full.is_dir())?;
+                if !full.is_dir() {
+                    files.push(name.clone());
+                }
                 present.push(name);
             } else if e!("is_tracked", txn.read().is_tracked(&name))? {
                 e!("remove", txn.write().remove_file(&name))?;
@@ -1174,6 +1178,7 @@ impl Engine {
             "make change",
             Change::make_change(&*txn.read(), channel, actions, contents, header, Vec::new())
         )?;
+        depend_on_file_heads(txn, channel, &mut change, &files)?;
         let hash = e!(
             "save change",
             self.changes.save_change(&mut change, |_, _| Ok::<
@@ -2366,4 +2371,66 @@ pub fn shared(root: &Path) -> Result<std::rc::Rc<Engine>> {
     let engine = std::rc::Rc::new(Engine::open(root)?);
     SHARED.with(|m| m.borrow_mut().insert(root.to_path_buf(), engine.clone()));
     Ok(engine)
+}
+
+/// Make `change` depend on every change touching the files `names` that
+/// the channel holds and no other such change depends on (the files'
+/// heads). Pijul's own dependencies are only the changes owning the lines
+/// an edit touches, so an edit of the status line recorded after a dep line
+/// moved would otherwise not depend on the move: the merge rules would see
+/// the two as concurrent although one was made knowing the other, and
+/// resolve them (rn-52k "later = causal dependency first"; rn-cjn).
+pub(crate) fn depend_on_file_heads(
+    txn: &Txn,
+    channel: &Channel,
+    change: &mut Change,
+    names: &[String],
+) -> Result<()> {
+    let mut heads: BTreeSet<Hash> = BTreeSet::new();
+    {
+        let t = txn.read();
+        let ch = channel.read();
+        for name in names {
+            let Some(v0) = Engine::file_vertex(txn, name)? else {
+                continue;
+            };
+            let mut touching: BTreeSet<ChangeId> = BTreeSet::new();
+            for item in e!("touched", t.iter_touched(&v0))? {
+                let (p, id) = e!("touched", item)?;
+                if *p != v0 {
+                    break;
+                }
+                if e!("changeset", t.get_changeset(t.changes(&ch), id))?.is_some() {
+                    touching.insert(*id);
+                }
+            }
+            if !v0.change.is_root()
+                && e!("changeset", t.get_changeset(t.changes(&ch), &v0.change))?.is_some()
+            {
+                touching.insert(v0.change);
+            }
+            let mut depended: BTreeSet<ChangeId> = BTreeSet::new();
+            for id in &touching {
+                for item in e!("deps", t.iter_dep(id))? {
+                    let (from, to) = e!("deps", item)?;
+                    if from != id {
+                        break;
+                    }
+                    depended.insert(*to);
+                }
+            }
+            for id in touching.difference(&depended) {
+                heads.insert((*e!("external", t.get_external(id))?).into());
+            }
+        }
+    }
+    let hashed = &mut change.hashed;
+    for h in heads {
+        if !hashed.dependencies.contains(&h) {
+            hashed.dependencies.push(h);
+        }
+    }
+    let deps = hashed.dependencies.clone();
+    hashed.extra_known.retain(|h| !deps.contains(h));
+    Ok(())
 }
