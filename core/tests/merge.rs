@@ -926,3 +926,33 @@ fn field_resolution_timestamp_is_the_latest_person_change_to_the_file() {
     let info = rs[0].engine.change_info(fields[0].change).unwrap();
     assert_eq!(info.timestamp, T0 + 99);
 }
+
+/// Review L1, pinned (not changed): `archived` and `deleted` are two single
+/// values, each last writer wins. A delete (sets `deleted #true`) concurrent
+/// with a later unarchive (`archived #false`) ends `deleted #true` and
+/// `archived #false`: a deleted rune is hidden whatever `archived` says
+/// (decision 158), so nothing shows it. Making the two one pair, like
+/// status/assignee, would let the later unarchive undo the delete; that is
+/// a protocol choice left to the user.
+#[test]
+fn tombstone_vs_later_unarchive_keeps_deleted() {
+    let archived = |t: &str| t.replacen("\n}\n---", "\n  archived #true\n}\n---", 1);
+    let rs = replicas("l1", 2);
+    rs[0].edit(archived, "a", T0 + 1);
+    rs[1].pull(&rs[0], false);
+    rs[0].edit(
+        |t| t.replacen("  archived #true\n", "  archived #true\n  deleted #true\n", 1),
+        "a",
+        T0 + 10,
+    );
+    rs[1].edit(
+        |t| t.replacen("  archived #true\n", "  archived #false\n", 1),
+        "b",
+        T0 + 20,
+    );
+    converge(&rs, 6);
+    let text = assert_converged(&rs);
+    let f = fields(&text);
+    assert!(f.contains("deleted #true"), "{text}");
+    assert!(f.contains("archived #false"), "{text}");
+}
