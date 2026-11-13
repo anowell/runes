@@ -810,13 +810,14 @@ fn move_carries_unrecorded_draft() {
     s.assert_clean();
 }
 
-/// Pinned (protocol v1 escalates a conflict on the root line): a move
-/// rewrites the root line (`task "<id>" {`), and a draft that replaces the
-/// field line right after it is an order conflict with it in Pijul. The
-/// move is recorded clean; the draft keeps both lines between markers in
-/// the working copy only, and nothing is lost.
+/// A move rewrites the root line (`task "<id>" {`), and a draft that
+/// replaces the field line right after it is an order conflict with it in
+/// Pijul. The field resolver settles the root line with the fields (review
+/// M4: one id on every side, kind by last writer wins), so the fold leaves
+/// the draft clean: the moved id, the draft's status and its body line.
+/// The move is recorded clean, without the draft.
 #[test]
-fn move_with_a_field_draft_conflicts_in_the_draft_only() {
+fn move_with_a_field_draft_merges_in_the_draft() {
     let s = setup("mos-move-field");
     let id = s.new_rune("Moving");
     write_draft(&s, &id);
@@ -826,10 +827,9 @@ fn move_with_a_field_draft_conflicts_in_the_draft_only() {
     let recorded = s.recorded(&new_id);
     assert!(!has_markers(&recorded) && !recorded.contains("DRAFT LINE"));
     let text = s.text(&new_id);
-    assert!(has_markers(&text), "{text}");
+    assert!(!has_markers(&text), "{text}");
     assert!(
-        text.contains(&format!("task \"{new_id}\""))
-            && text.contains("  status \"wip\"")
+        text.contains(&format!("task \"{new_id}\" {{\n  status \"wip\""))
             && text.contains("DRAFT LINE"),
         "{text}"
     );
