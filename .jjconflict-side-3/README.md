@@ -1,0 +1,315 @@
+# Runes
+
+A local-first, CLI-driven issue tracker. Runes keeps issues as markdown files
+with KDL frontmatter in a store, a directory whose history Runes records itself
+with the Pijul engine (`pijul-core`, linked in process). No server, no web UI:
+files, your editor, and the `runes` command.
+
+A rune is a file in a store: `myapp/0bc/a3xk7--add-soft-deletes-to-billing.md`
+
+```markdown
+---
+task "myapp-a3xk7" {
+  status "wip"
+  assignee "anthony@example.com"
+  labels "api" "billing"
+  dep "myapp-q7m2p"
+}
+---
+
+# Add soft deletes to the billing models
+
+## Description
+
+Hard-deleting subscriptions and invoices breaks audit trails and makes
+support debugging impossible after cancellation. Add a deleted_at
+timestamp and filter them from default queries so the app behaves the
+same but the data survives.
+
+## Acceptance
+
+- [ ] Deleted records excluded from all default query scopes
+- [ ] Admin API can still retrieve soft-deleted records
+- [ ] Existing DELETE endpoints set deleted_at instead of removing rows
+```
+
+Metadata, context and acceptance criteria sit in one file you can read, grep
+and edit directly. A local SQLite index (rebuildable, never canonical) serves
+`list`, `search` and `show`.
+
+## Install
+
+```bash
+cargo install --git https://github.com/anowell/runes runes
+```
+
+Building needs a Rust toolchain and a C compiler (SQLite is bundled).
+`pijul-core` needs libgit2 through the `git2` crate: the build links a system
+libgit2 when `pkg-config` finds one (the binary then needs that library at run
+time; on macOS with Homebrew it does), and compiles a bundled copy otherwise.
+
+At run time Runes needs no `pijul`, `jj` or `git` command. If `git` is
+installed, Runes reads `git config user.email` as the last fallback for your
+identity (see [docs/configuration.md](docs/configuration.md)).
+
+## Getting Started
+
+Initialize runes:
+- Creates global config and default store (first run only)
+- Installs agent skill (~/.claude and/or ~/.agents)
+- Creates project config
+
+```bash
+runes init
+```
+
+The project config lives in `<repo>/.runes/`, which ignores itself — nothing about runes lands in your repo's history.
+
+Create your first rune, writing the description in your editor:
+
+```bash
+runes new "My first issue" -e
+```
+
+You get back an ID like `proj-a3xk7`, and saving records the rune. Or pipe the
+content in:
+
+```bash
+echo "Some details" | runes new "My first issue" -f -
+```
+
+`runes quickstart` prints a guide to everything below, generated from the build
+you have and describing this machine's stores and schema. It comes in a human
+variant and an agent variant (`--human` / `--agent`; an agent in the environment
+selects the agent one) — `runes init` installs the agent variant as a skill for
+Claude Code and friends.
+
+Detection also decides what `runes new` does with no `--commit`/`--no-commit`:
+an agent gets an uncommitted draft to fill in and `runes commit <id>` itself,
+while for a human the new rune is recorded right away.
+
+Scripts can skip the text output entirely: every command but `init` takes
+`--json` and prints one JSON object with `"schema": 1` — `runes new "..."
+--json` carries `id`, `path` (absolute) and `committed`. The shapes are in
+[docs/schema.md](docs/schema.md#json-output).
+
+List your runes:
+
+```bash
+runes list
+```
+
+## Usage Guide
+
+### Creating and editing runes
+
+```bash
+# Create an issue (recorded right away; --no-commit leaves it as a draft)
+runes new "Fix the login bug"
+
+# Create and open in $EDITOR
+runes new "Design the API" -e
+
+# Create with metadata
+runes new "Refactor auth" --status wip --label backend --assignee self
+
+# Create a milestone
+runes new "v1 Release" --kind milestone
+
+# Docs and decisions are kinds too, for the context work items keep referring to
+runes new "How sync works" --kind doc
+runes new "Use SQLite for the index" --kind decision --status closed:accepted
+
+# Edit metadata
+runes edit proj-a3xk7 --status closed
+runes edit proj-a3xk7 --label urgent --assignee alice
+
+# Edit body in $EDITOR
+runes edit proj-a3xk7 -e
+
+# Replace body from file (- for stdin)
+runes edit proj-a3xk7 -f notes.md
+```
+
+### Browsing and filtering
+
+```bash
+# List open runes (the default view)
+runes list
+
+# Filter by status, assignee, kind
+runes list --status wip --assignee self       # a state matches its substates too
+runes list --status closed:canceled           # or filter on an exact substate
+runes list --kind milestones
+runes list --kind docs
+
+# Built-in views: open, mine, all, closed
+runes list mine
+runes list closed
+
+# Full-text search titles and bodies (every status, including closed)
+runes search login
+runes search "auth flow" --with-archived
+
+# Show a specific rune
+runes show proj-a3xk7
+
+# View change history
+runes log proj-a3xk7
+```
+
+### Status
+
+Every rune has a `status`: one of three core states, optionally refined by a
+substate and written `state:substate`.
+
+| State | Default substates |
+|-------|-------------------|
+| `todo` (not started) | any |
+| `wip` (in progress) | `design`, `impl`, `review` |
+| `closed` (terminal) | `done`, `canceled`, `duplicate` |
+
+Filtering by a bare state includes its substates (`--status closed` matches
+`closed:canceled`); filtering by `state:substate` is exact. The core states are
+fixed; their substates are configurable:
+
+```bash
+runes config set state.wip.substate "design,impl,review,qa"
+```
+
+### Other operations
+
+```bash
+# Move a rune to another project
+runes move proj-a3xk7 --project otherproject
+
+# Archive a rune
+runes archive proj-a3xk7
+
+# Sync store with its remote (none yet: remotes come with rn-esd)
+runes sync
+```
+
+### Configuration
+
+Runes uses KDL config files at two levels, git-config style — both personal, neither committed:
+
+- **Global** (`~/.runes/config.kdl`) — user identity, stores, default queries
+- **Local** (`<repo>/.runes/config.kdl`) — the same vocabulary, plus the repo's store/project pointer
+
+`runes init` creates both. The local config sets `defaults.project` so commands like `runes new` know which project to target.
+
+Read and write config values with `runes config`:
+
+```bash
+runes config get defaults.project
+runes config set new.task.assignee self
+runes config list
+runes config list --global
+```
+
+See [docs/configuration.md](docs/configuration.md) for the full configuration reference.
+
+### Stores
+
+A store is a directory that holds your runes and their history. Runes
+records each change itself, in process, with the Pijul engine
+(`pijul-core`); one rune's change is one Pijul change. Stores live in the
+Runes home (`$RUNES_HOME`, default `~/.runes`) under `stores/<name>/`. A
+store made by an older runes on jj reports `This store uses jj` and is not
+opened by this build: keep using the previous runes binary for it until the
+migration (rn-uf6) lands.
+
+`runes init` creates the first store for you, so `store init` is only needed for a second one.
+
+```bash
+# List configured stores (* marks the default)
+runes store list
+
+# Add a new store (--path defaults to $RUNES_HOME/stores/<name>)
+runes store init mystore
+
+# Rebuild the index and migrate legacy statuses
+runes store doctor mystore
+```
+
+How a store is laid out (details and the rules behind them in
+[docs/schema.md](docs/schema.md)):
+
+```text
+<store>/
+  myproject/                      # a project is a directory
+    0bc/                          # bucket started 2026-11-12, about 1000 runes
+      a3xk7--fix-login-bug.md     # rune myproject-a3xk7
+      m4q2z--v1-release/          # milestone container
+        _milestone.md
+    0bc.1/                        # the next bucket started that day
+```
+
+- A bucket is named for the UTC date it was started, counted from the year
+  the store was created; a rune never changes bucket. Status, archive and
+  everything else about a rune live in its frontmatter, never in its path.
+- A path cannot be derived from an ID; `runes show <id> --json` gives it.
+- New IDs have 5 characters (6 from 32,768 runes in a project, 7 from
+  1,048,576).
+- The index lives in `$RUNES_HOME/cache/<store>.sqlite`; deleting it is safe.
+
+## What is measured
+
+Latency targets, p95 wall time of the release binary as a fresh process with
+a warm OS cache, 30 runs, at the `standard` tier (a generated store of 100k
+runes plus 20k edits). These are **targets, not results**: a gated target
+that is missed fails `cargo bench -p runes-bench -- --tier standard`. The
+source of truth is `benches/targets.kdl`, which also holds the `small` tier
+(5k runes) that `just ci` runs; `cli/tests/docs.rs` fails if this table
+drifts from it.
+
+| Target | Command measured | p95 |
+|--------|------------------|-----|
+| `startup` | `runes --version` | 11 ms |
+| `list.page` | `runes list` (a page of 50) | 20 ms |
+| `list.all` | `runes list --all` | 500 ms |
+| `list.fresh` | `runes list --fresh` | 310 ms |
+| `show.one` | `runes show <id>` | 12 ms |
+| `log.one` | `runes log <id>` | 10 ms |
+| `search.one-match` | `runes search <term>` with one match | 12 ms |
+| `search.page-all-match` | `runes search <term>` matching every rune | 93 ms |
+| `new.one` | `runes new <title> --commit` | 80 ms |
+| `commit.one` | `runes commit <id>` after an edit | 50 ms |
+| `commit.100` | `runes commit` of 100 named runes | 760 ms |
+| `diff.one` | `runes diff <id>` of an unrecorded edit | 20 ms |
+| `diff.revision` | `runes diff <id> -r <rev>`, 100 changes back | 37 ms |
+| `show.revision` | `runes show <id> --revision <rev>` | 54 ms |
+| `restore.one` | `runes restore <id> --revision <rev>` | 95 ms |
+| `move.rewrite-refs` | `runes move` of a rune with 10 referrers | 50 ms |
+| `resolve.nocache` | ID to path from directory listings, no index | 60 ms |
+| `cache.catch-up-1000` | first `list` after 1000 changes it has not seen | 130 ms |
+| `cache.cold-rebuild` | first `list` with no index | 10000 ms |
+
+Not shown: targets with `gate=#false` in `benches/targets.kdl` (merge,
+fold, bulk edits, sync) and the 1M-rune tier. Some gates above have missed
+in runs made while other work loaded the machine; those runs are recorded
+with the work that made them, not here.
+
+## Licence
+
+Runes is licensed under the GNU General Public License, version 3 or (at your
+option) any later version (`GPL-3.0-or-later`); the full text is in
+[LICENSE](LICENSE). Every crate in this workspace declares it, and
+`core/tests/licences.rs` fails when one does not.
+
+Runes links `pijul-core` (GPL-2.0-or-later) and no other Pijul crate. The
+same test fails if a dependency's licence cannot be combined with
+GPL-3.0-or-later, or if another `pijul-*` or `thrussh*` crate enters the
+build.
+
+**Open question** (not resolved, and not legal advice): `pijul-core` depends
+on `pijul-macros`, a proc-macro crate published as GPL-2.0-only, and also on
+`imara-diff`, published as Apache-2.0 only. The Free Software Foundation
+considers Apache-2.0 incompatible with GPL-2.0 (and compatible with GPL-3.0). Whether the licence of a proc-macro used
+at build time reaches the distributed binary has not been settled with the
+Pijul maintainer. Until it is, `pijul-macros` is the one listed exception in
+the licence test.
+
+Outside contributions to the crates in this repository need a contributor
+agreement (Decided, 2026-11-12).

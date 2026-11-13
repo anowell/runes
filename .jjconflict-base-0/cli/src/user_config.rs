@@ -49,6 +49,8 @@ pub struct StoreDefinition {
     pub name: String,
     pub backend: String,
     pub path: String,
+    /// `remote "<name>" "<url>"` children, in order (rn-esd).
+    pub remotes: Vec<(String, String)>,
 }
 
 impl UserConfig {
@@ -132,6 +134,7 @@ impl UserConfig {
                             name,
                             backend,
                             path,
+                            remotes: store_remote_nodes(node),
                         });
                     }
                 }
@@ -469,6 +472,9 @@ pub fn config_list(path: &Path) -> Result<Vec<(String, String)>> {
                     if let Some(v) = value_string(node, "path") {
                         pairs.push((format!("{prefix}.path"), v));
                     }
+                    for (remote, url) in store_remote_nodes(node) {
+                        pairs.push((format!("{prefix}.remote.{remote}"), url));
+                    }
                 }
             }
             // old format
@@ -625,6 +631,61 @@ pub fn config_unset(path: &Path, key: &str) -> Result<()> {
         }
     }
     write_doc(path, &doc)
+}
+
+/// The `remote "<name>" "<url>"` children of a `store` node.
+fn store_remote_nodes(node: &KdlNode) -> Vec<(String, String)> {
+    let Some(children) = node.children() else {
+        return Vec::new();
+    };
+    children
+        .nodes()
+        .iter()
+        .filter(|n| n.name().value() == "remote")
+        .filter_map(|n| {
+            let mut args = n
+                .entries()
+                .iter()
+                .filter(|e| e.name().is_none())
+                .filter_map(|e| e.value().as_string());
+            Some((args.next()?.to_string(), args.next()?.to_string()))
+        })
+        .collect()
+}
+
+/// Set remote `remote` of store `store` to `url` in the config at `path`.
+pub fn store_remote_set(path: &Path, store: &str, remote: &str, url: &str) -> Result<()> {
+    let mut doc = load_or_empty_doc(path)?;
+    let node = find_or_create_node(&mut doc, "store", Some(store));
+    let children = node.children_mut().get_or_insert_with(KdlDocument::new);
+    children
+        .nodes_mut()
+        .retain(|n| !(n.name().value() == "remote" && first_value_ref(n) == Some(remote)));
+    let mut child = KdlNode::new("remote");
+    child.push(KdlEntry::new(KdlValue::String(remote.to_string())));
+    child.push(KdlEntry::new(KdlValue::String(url.to_string())));
+    children.nodes_mut().push(child);
+    write_doc(path, &doc)
+}
+
+/// Remove remote `remote` of store `store`; whether it was there.
+pub fn store_remote_remove(path: &Path, store: &str, remote: &str) -> Result<bool> {
+    let mut doc = load_or_empty_doc(path)?;
+    let Some(node) = find_node_mut(&mut doc, "store", Some(store)) else {
+        return Ok(false);
+    };
+    let Some(children) = node.children_mut().as_mut() else {
+        return Ok(false);
+    };
+    let before = children.nodes().len();
+    children
+        .nodes_mut()
+        .retain(|n| !(n.name().value() == "remote" && first_value_ref(n) == Some(remote)));
+    let removed = children.nodes().len() != before;
+    if removed {
+        write_doc(path, &doc)?;
+    }
+    Ok(removed)
 }
 
 fn load_or_empty_doc(path: &Path) -> Result<KdlDocument> {
