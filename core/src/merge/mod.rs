@@ -473,7 +473,7 @@ fn conflicts_of(
         .unwrap_or_else(|| path.display().to_string());
     let commit = id
         .map(|i| format!("runes commit {i}"))
-        .unwrap_or_else(|| "runes commit".into());
+        .unwrap_or_else(|| "runes commit --store <store>".into());
     let mut out = Vec::new();
     for (area, spans) in by_area {
         let mut prompt = String::new();

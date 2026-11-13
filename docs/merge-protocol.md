@@ -333,6 +333,20 @@ such trials in 2,400 (`known_file_deletes_diverge`). A tombstone is an edit
 of one frontmatter line and cannot conflict that way. Removing a
 tombstoned file from disk is a local purge, never recorded.
 
+So `runes commit` never records the deletion of a recorded rune's file
+(e2e finding H3; Decided): a file removed by hand is written back from its
+recorded text and reported (`runes delete <id>` makes the tombstone); a
+purged tombstone is skipped and stays purged; a file renamed by hand to a
+name that does not carry its id is not recorded as a move. A project-wide
+commit (`--store`, `--project`, or none) also skips, and reports under
+`skipped` (`{path, id, reason, restored}`; `note:` lines on stderr), a rune
+file that does not parse or whose frontmatter is not valid KDL, a file whose
+name says another id than it holds (a hand copy), and a path outside the
+store allow-rule; `runes commit <id>` records what it names (apart from a
+deletion) and fails, with the reason, when it records nothing.
+`runes store doctor` reports the same states under `problems` and writes
+removed runes back. Shown: `cli/tests/commit_screen.rs`.
+
 ## The mailmap
 
 A separate rule of protocol v1 (e2e finding H1), for the store's
@@ -370,7 +384,7 @@ resolving give the same bytes. Shown: `core/tests/mailmap.rs`
 A conflict left in any file that is not a rune (a hand edit of a
 `.kinds` template on two replicas) is reported as the file's, never as a
 rune's: `File <path> has N conflict(s). It is not a rune...`, resolved by
-editing it and running the project-wide `runes commit`
+editing it and running `runes commit --store <store>`
 (`a_non_rune_conflict_prompt_names_the_file`).
 
 ## Versions

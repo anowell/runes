@@ -83,7 +83,7 @@ pub fn save(
     // A new name in the mailmap is recorded on its own.
     let mailmap = PathBuf::from(MAILMAP_FILE);
     if store.path.join(&mailmap).exists() && engine.is_modified(&mailmap).unwrap_or(false) {
-        commit_scope(store, &[mailmap], None, message, &author)?;
+        commit_scope(store, &[mailmap], None, message, &author, false)?;
     }
     // A kept draft is not what was recorded: the row stays modified.
     let when = (saved.change.is_some() && !saved.draft_kept).then(crate::now_epoch_secs);

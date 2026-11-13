@@ -183,5 +183,9 @@ fn a_non_rune_conflict_prompt_names_the_file() {
     );
     assert!(!c.prompt.contains("Rune "), "{}", c.prompt);
     assert!(!c.prompt.contains("comment on the rune"), "{}", c.prompt);
-    assert!(c.prompt.contains("`runes commit`"), "{}", c.prompt);
+    assert!(
+        c.prompt.contains("`runes commit --store <store>`"),
+        "{}",
+        c.prompt
+    );
 }

@@ -1254,7 +1254,9 @@ impl Engine {
             let Some(id) = id_of(&text) else { continue };
             let candidates: Vec<&PathBuf> = untracked
                 .iter()
-                .filter(|(other, _)| *other == id)
+                // A file whose name does not say its id is not a move
+                // (e2e L7): recording it would hide the rune from `show`.
+                .filter(|(other, p)| *other == id && crate::layout::path_matches(p, &id))
                 .map(|(_, p)| p)
                 .collect();
             if let [to] = candidates[..] {
