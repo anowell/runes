@@ -79,6 +79,17 @@ pub const ANY_STATE: &[FailureKind] = &[
     FailureKind::CommentsLost,
 ];
 
+/// What bugs 1 and 3 can show as. Not a lost or duplicated comment: rn-c3w
+/// documents no comment loss, so a Runes comment bug is never excused as
+/// one of them (review T2).
+pub const AFTER_RECORD: &[FailureKind] = &[
+    FailureKind::Divergence,
+    FailureKind::FreshDiffers,
+    FailureKind::MarkersOutsideProse,
+    FailureKind::NotSettled,
+    FailureKind::NotConverged,
+];
+
 /// rn-c3w: three pijul-core bugs after a recorded prose resolution.
 pub const KNOWN_BUGS: &[KnownBug] = &[
     KnownBug {
@@ -92,14 +103,14 @@ pub const KNOWN_BUGS: &[KnownBug] = &[
         id: "rn-c3w/1",
         summary: "recorded resolution comes back with conflict markers",
         symptom: Symptom::RecordComesBackWithMarkers,
-        kinds: ANY_STATE,
+        kinds: AFTER_RECORD,
         after_prose_resolution: true,
     },
     KnownBug {
         id: "rn-c3w/3",
         summary: "recorded resolution comes back as a cycle or reordered",
         symptom: Symptom::CycleOrReorder,
-        kinds: ANY_STATE,
+        kinds: AFTER_RECORD,
         after_prose_resolution: true,
     },
     KnownBug {
@@ -133,4 +144,57 @@ pub fn classify(f: &Failure) -> Option<&'static KnownBug> {
                 f.files.iter().all(|file| has(file, bug.symptom))
             }
     })
+}
+
+/// The lines of `text` outside conflict regions, and those inside (marker
+/// lines dropped), blank lines left out.
+pub fn split_conflicts(text: &str) -> (Vec<String>, Vec<String>) {
+    let (mut outside, mut inside) = (Vec::new(), Vec::new());
+    let mut depth = 0usize;
+    for l in text.lines() {
+        if l.starts_with(">>>>>>>") {
+            depth += 1;
+            continue;
+        }
+        if l.starts_with("<<<<<<<") {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if l.starts_with("=======") || l.trim().is_empty() {
+            continue;
+        }
+        if depth > 0 {
+            inside.push(l.to_string());
+        } else {
+            outside.push(l.to_string());
+        }
+    }
+    (outside, inside)
+}
+
+/// Case 4's location rule (review T2): the renderings differ only inside
+/// the deletion conflict. Outside it, two renderings may differ only by
+/// lines the other draws inside its conflict (the documented untouched
+/// comment pulled into it); any other difference is not case 4.
+pub fn differs_only_inside_conflicts(texts: &[&str]) -> bool {
+    let split: Vec<(Vec<String>, Vec<String>)> = texts.iter().map(|t| split_conflicts(t)).collect();
+    let count = |v: &[String]| {
+        let mut m: BTreeMap<String, usize> = BTreeMap::new();
+        for l in v {
+            *m.entry(l.clone()).or_default() += 1;
+        }
+        m
+    };
+    for (oi, _) in &split {
+        for (oj, ij) in &split {
+            let (ci, cj, inj) = (count(oi), count(oj), count(ij));
+            for (l, n) in &ci {
+                let extra = n.saturating_sub(cj.get(l).copied().unwrap_or(0));
+                if extra > inj.get(l).copied().unwrap_or(0) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }

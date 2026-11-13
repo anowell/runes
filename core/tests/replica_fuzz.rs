@@ -30,12 +30,18 @@
 //! the same changes render a file differently, one clean and another with
 //! a deletion conflict; bug 3, the re-output (or another replica's
 //! rendering) holds a cycle conflict, or the recorded lines in another
-//! order.
+//! order. A symptom counts only while the file still shows it when the
+//! trial ends (bug 1: markers on some replica; bug 3: a cycle on some
+//! replica, or the file's last record came back reordered); a later record
+//! that comes back as written clears it. A lost or duplicated comment is
+//! never bug 1 or 3 (rn-c3w documents no comment loss).
 //!
 //! Case 4 (rn-zzo) needs no prose resolution: replicas with the same
 //! changes draw a deletion conflict differently by apply order, the
 //! conflict is visible (markers) on every replica, every file involved
-//! shows it, and every replica reports the same conflicts (reports come
+//! shows it, the renderings differ only inside the deletion conflict
+//! (outside it, only by lines another replica draws inside), and every
+//! replica reports the same conflicts (reports come
 //! from a canonical replay). Anything else fails the run. Known
 //! failures are capped per bug at `max(1, 2 × baseline_rate × trials)`
 //! with the rates in `replica_fuzz.baseline.kdl`.
@@ -462,7 +468,8 @@ fn compare(
         if zombie && clean {
             entry.insert(Symptom::PullOrderDeletionConflict);
         }
-        if zombie && visible {
+        let all: Vec<&str> = texts.iter().flatten().map(|t| t.as_str()).collect();
+        if zombie && visible && fuzz_classify::differs_only_inside_conflicts(&all) {
             entry.insert(Symptom::VisibleDeletionConflictByOrder);
         }
         if cycle {
@@ -497,6 +504,8 @@ struct Trial {
     renamed: BTreeSet<String>,
     prose_resolved: BTreeSet<String>,
     symptoms: BTreeMap<String, BTreeSet<Symptom>>,
+    /// Files whose last recorded prose resolution came back reordered.
+    reordered: BTreeSet<String>,
     log: Vec<String>,
     stats: BTreeMap<&'static str, u64>,
     step: i64,
@@ -519,6 +528,7 @@ impl Trial {
             renamed: BTreeSet::new(),
             prose_resolved: BTreeSet::new(),
             symptoms: BTreeMap::new(),
+            reordered: BTreeSet::new(),
             log: Vec::new(),
             stats: BTreeMap::new(),
             step: 0,
@@ -898,7 +908,17 @@ impl Trial {
         self.log
             .push(format!("{}: r{r} person resolves {path}", self.step));
         let back = checkout(&self.rs[r])?.remove(path).unwrap_or_default();
-        if back != written {
+        if back == written {
+            // A record that re-outputs as written supersedes an earlier
+            // record's symptom in this file (review T2: a symptom seen once
+            // does not excuse the file for the rest of the trial).
+            if let Some(s) = self.symptoms.get_mut(&file_key(path)) {
+                s.remove(&Symptom::RecordComesBackWithMarkers);
+                s.remove(&Symptom::CycleOrReorder);
+                s.remove(&Symptom::RecordOther);
+            }
+            self.reordered.remove(&file_key(path));
+        } else {
             let kinds = testing::conflict_kinds(self.engine(r), Path::new(path))
                 .map_err(err("conflict kinds"))?;
             let sorted = |t: &str| {
@@ -920,10 +940,47 @@ impl Trial {
             self.stat("record_not_reproduced");
             self.log
                 .push(format!("    record not reproduced: {symptom:?}"));
+            if symptom == Symptom::CycleOrReorder && !kinds.contains(&2) {
+                self.reordered.insert(file_key(path));
+            }
             self.symptoms
                 .entry(file_key(path))
                 .or_default()
                 .insert(symptom);
+        }
+        Ok(())
+    }
+
+    /// Keep a recorded-resolution symptom only while the file still shows
+    /// it at the end (review T2): bug 1, markers on some replica; bug 3, a
+    /// cycle on some replica, or the file's last record came back
+    /// reordered.
+    fn current_symptoms(&mut self) -> Res<()> {
+        let mut markers: BTreeSet<String> = BTreeSet::new();
+        let mut cycles: BTreeSet<String> = BTreeSet::new();
+        for r in &self.rs {
+            for (path, text) in checkout(r)? {
+                let key = file_key(&path);
+                if !self.symptoms.contains_key(&key) {
+                    continue;
+                }
+                if has_markers(&text) {
+                    markers.insert(key.clone());
+                }
+                let kinds = testing::conflict_kinds(&r.engine, Path::new(&path))
+                    .map_err(err("conflict kinds"))?;
+                if kinds.contains(&2) {
+                    cycles.insert(key);
+                }
+            }
+        }
+        for (key, s) in self.symptoms.iter_mut() {
+            if !markers.contains(key) {
+                s.remove(&Symptom::RecordComesBackWithMarkers);
+            }
+            if !cycles.contains(key) && !self.reordered.contains(key) {
+                s.remove(&Symptom::CycleOrReorder);
+            }
         }
         Ok(())
     }
@@ -1008,6 +1065,7 @@ impl Trial {
     /// The trial's final checks; the first failure found.
     fn check(&mut self) -> Res<Option<Failure>> {
         let Some(rounds) = self.converge()? else {
+            self.current_symptoms()?;
             return Ok(Some(self.failure(
                 FailureKind::NotConverged,
                 self.prose_resolved.clone(),
@@ -1016,6 +1074,7 @@ impl Trial {
         };
         let m = self.stats.entry("max_converge_passes").or_default();
         *m = (*m).max(rounds as u64);
+        self.current_symptoms()?;
         let k = self.rs.len();
         let logs: BTreeSet<BTreeSet<String>> = self
             .rs
@@ -1372,6 +1431,33 @@ fn known_failure_predicate_matches_each_bug() {
         &[("a.md", VisibleDeletionConflictByOrder)],
     );
     assert_eq!(classify(&f).map(|b| b.id), Some("rn-c3w/4"));
+}
+
+/// Review T2: a lost comment is never excused as bug 1 or bug 3, even in
+/// a file whose recorded resolution came back reordered.
+#[test]
+fn classify_rejects_comment_loss_in_reordered_file() {
+    use FailureKind::*;
+    use Symptom::*;
+    for s in [CycleOrReorder, RecordComesBackWithMarkers] {
+        let f = failure(CommentsLost, &["a.md"], &["a.md"], &[("a.md", s)]);
+        assert_eq!(classify(&f).map(|b| b.id), None, "{s:?}");
+    }
+}
+
+/// Review T2: case 4 holds only when the renderings differ inside the
+/// deletion conflict (a line drawn inside on one replica may be outside
+/// on another); a difference elsewhere in the file is not case 4.
+#[test]
+fn classify_case4_requires_divergence_inside_deletion_conflict() {
+    use fuzz_classify::differs_only_inside_conflicts as inside_only;
+    let a = "head\n>>>>>>> 1 [X]\nside a\n======= 1\n<<<<<<< 1\ncomment c\ntail\n";
+    let b = "head\n>>>>>>> 1 [X]\nside a\ncomment c\n======= 1\n<<<<<<< 1\ntail\n";
+    assert!(inside_only(&[a, b]));
+    let c = "head\n>>>>>>> 1 [X]\nside a\ncomment c\n======= 1\n<<<<<<< 1\ntail changed\n";
+    assert!(!inside_only(&[a, c]));
+    let d = "head\nstatus wip\n>>>>>>> 1 [X]\nside a\n======= 1\n<<<<<<< 1\ncomment c\ntail\n";
+    assert!(!inside_only(&[a, d]));
 }
 
 #[test]

@@ -715,11 +715,7 @@ fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
                 if draft.is_some() {
                     plan.out.orphaned.push(PathBuf::from(old));
                 } else if bytes.is_some() {
-                    file_ops.push(Op::Remove(
-                        old.clone(),
-                        fingerprint(bytes.as_deref()),
-                        None,
-                    ));
+                    file_ops.push(Op::Remove(old.clone(), fingerprint(bytes.as_deref()), None));
                 }
             }
             (None, Some(new)) => {

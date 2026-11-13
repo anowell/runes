@@ -869,7 +869,11 @@ fn draft_field_edits_survive_pulls() {
                 "  status ",
                 format!("  status \"wip:r{r}\"\n  ZZstatus "),
             ),
-            ("labels", "\n}\n", format!("\n  labels \"drafted{r}\"\n}}\n")),
+            (
+                "labels",
+                "\n}\n",
+                format!("\n  labels \"drafted{r}\"\n}}\n"),
+            ),
             ("custom", "\n}\n", format!("\n  priority{r} \"high\"\n}}\n")),
             ("title", &title, format!("# Drafted title {r}")),
         ];
@@ -901,6 +905,62 @@ fn draft_field_edits_survive_pulls() {
             assert!(!runes_core::cache::has_conflict_markers(&text), "{text}");
             ms[2].ok(&["commit", &sid, "-m", "draft"]);
             sync_until_quiet(&ms, &[2, 0, 1]);
+        }
+    }
+}
+
+/// Black-box C1 matrix (pulled): a person on r1 hand-edits labels, a dep
+/// or the milestone (unrecorded); r0 edits a field of the same rune and
+/// syncs; r1 pulls. Every hand edit is still in r1's file.
+#[test]
+fn hand_edited_fields_survive_pulled_field_edits() {
+    let (_hub, ms, _) = network("sm-c1-matrix", 2);
+    let ops: [&[&str]; 4] = [
+        &["--status", "wip"],
+        &["--assignee", "cy@example.com"],
+        &["--label", "agentlabel"],
+        &["--title", "Retitled"],
+    ];
+    for field in ["labels", "dep", "milestone"] {
+        for op in ops {
+            let id = ms[0].json(&[
+                "new",
+                "--project",
+                "s:proj",
+                "Matrix",
+                "--commit",
+                "--label",
+                "base",
+            ])["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            sync_until_quiet(&ms, &[0, 1]);
+            let hand = match field {
+                "labels" => "  labels \"base\" \"draftlabel\"\n",
+                "dep" => "  labels \"base\"\n  dep \"proj-hand1\"\n",
+                _ => "  labels \"base\"\n  milestone \"m-hand\"\n",
+            };
+            ms[1].write(&id, "  labels \"base\"\n", hand, true);
+            let sid = format!("s:{id}");
+            let mut args = vec!["edit", sid.as_str(), "-m", "op"];
+            args.extend_from_slice(op);
+            ms[0].ok(&args);
+            ms[0].sync();
+            let (code, v) = ms[1].sync();
+            assert_eq!(code, 0, "{v}");
+            let text = ms[1].read(&id);
+            let kept = match field {
+                "labels" => "\"draftlabel\"",
+                "dep" => "  dep \"proj-hand1\"\n",
+                _ => "  milestone \"m-hand\"\n",
+            };
+            assert!(
+                text.contains(kept) && !runes_core::cache::has_conflict_markers(&text),
+                "{field} × {op:?}: hand edit lost by a pull:\n{text}"
+            );
+            ms[1].ok(&["commit", &sid, "-m", "hand"]);
+            sync_until_quiet(&ms, &[1, 0]);
         }
     }
 }

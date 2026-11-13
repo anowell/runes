@@ -910,9 +910,16 @@ fn c1_drafts(text: &str) -> Vec<(&'static str, String)> {
         .find(|l| l.starts_with("  status "))
         .unwrap()
         .to_string();
-    let title = text.lines().find(|l| l.starts_with("# ")).unwrap().to_string();
+    let title = text
+        .lines()
+        .find(|l| l.starts_with("# "))
+        .unwrap()
+        .to_string();
     vec![
-        ("status", text.replacen(&status, "  status \"wip:review\"", 1)),
+        (
+            "status",
+            text.replacen(&status, "  status \"wip:review\"", 1),
+        ),
         (
             "labels",
             text.replacen(&status, &format!("{status}\n  labels \"drafted\""), 1),
@@ -1056,7 +1063,10 @@ fn save_does_not_overwrite_a_draft_written_during_the_save() {
         );
         let text = s.text(&id);
         let recorded = s.recorded(&id);
-        assert!(text.contains("SECOND DRAFT"), "had draft {had_draft}:\n{text}");
+        assert!(
+            text.contains("SECOND DRAFT"),
+            "had draft {had_draft}:\n{text}"
+        );
         assert!(!recorded.contains("SECOND DRAFT"), "{recorded}");
         assert!(!has_markers(&text), "{text}");
         if had_draft {
@@ -1070,6 +1080,78 @@ fn save_does_not_overwrite_a_draft_written_during_the_save() {
             assert!(!recorded.contains("the command's comment"), "{recorded}");
         }
         s.ok(&["commit", &id]);
+    }
+    s.assert_clean();
+}
+
+/// Black-box C1 matrix (local): a person hand-edits labels, a dep or the
+/// milestone (unrecorded) together with a body line; then a command on the
+/// same rune edits a field. Every hand-edited line is still in the file,
+/// and `draftKept` is reported.
+#[test]
+fn hand_edited_fields_survive_local_field_edits() {
+    let s = setup("mos-c1-matrix");
+    let other = s.new_rune("Dep target");
+    let ops: Vec<Vec<String>> = vec![
+        vec!["--status".into(), "wip".into()],
+        vec!["--assignee".into(), "cy@example.com".into()],
+        vec!["--label".into(), "agentlabel".into()],
+        vec!["--dep".into(), other.clone()],
+        vec!["--title".into(), "Retitled".into()],
+    ];
+    for field in ["labels", "dep", "milestone"] {
+        for op in &ops {
+            let id = s.json(&[
+                "new",
+                "--project",
+                "test:proj",
+                "Matrix",
+                "--commit",
+                "--label",
+                "base",
+            ])["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let path = s.file(&id);
+            let text = fs::read_to_string(&path).unwrap();
+            let hand = match field {
+                "labels" => ("  labels \"base\"\n", "  labels \"base\" \"draftlabel\"\n"),
+                "dep" => (
+                    "  labels \"base\"\n",
+                    "  labels \"base\"\n  dep \"proj-hand1\"\n",
+                ),
+                _ => (
+                    "  labels \"base\"\n",
+                    "  labels \"base\"\n  milestone \"m-hand\"\n",
+                ),
+            };
+            assert!(text.contains(hand.0), "{text}");
+            let draft = text.replacen(hand.0, hand.1, 1).replacen(
+                "## Description\n",
+                "## Description\n\nDRAFT BODY\n",
+                1,
+            );
+            fs::write(&path, &draft).unwrap();
+            let mut args = vec!["edit", id.as_str()];
+            args.extend(op.iter().map(String::as_str));
+            let v = s.json(&args);
+            assert_eq!(v["merge"]["draftKept"], true, "{field} {op:?}: {v}");
+            let after = s.text(&id);
+            let kept = match field {
+                "labels" => "\"draftlabel\"",
+                "dep" => "  dep \"proj-hand1\"\n",
+                _ => "  milestone \"m-hand\"\n",
+            };
+            for l in [kept, "DRAFT BODY", "\"base\""] {
+                assert!(
+                    after.contains(l),
+                    "{field} × {op:?}: hand-edited {l:?} lost:\n{after}"
+                );
+            }
+            assert!(!has_markers(&after), "{field} × {op:?}:\n{after}");
+            s.ok(&["commit", &id]);
+        }
     }
     s.assert_clean();
 }
