@@ -4,7 +4,7 @@
 
 - **Store**: an independent version-controlled directory (e.g. `proj`, `work`), recorded with the Pijul engine. Each rune change is one Pijul change.
 - **Project**: a directory inside a store. Creating a directory creates a project.
-- **Rune doc**: a markdown file with KDL frontmatter. Can be a task or milestone.
+- **Rune doc**: a markdown file with KDL frontmatter, of one kind (`task`, `bug`, `milestone`, `doc`, `decision`, or a project's own; see [Kinds](#kinds)).
 - **Ref**: canonical identifier using `<store>:<project-id>` syntax (e.g. `proj:runes-cx3`).
 
 ## Store Layout
@@ -15,8 +15,8 @@
     myproject/                        # project directory
       0bc/                            # bucket started 2026-11-12
         a3xk7--fix-login-bug.md       # task (id: myproject-a3xk7)
-        m01q2--v1-release/            # milestone container
-          _milestone.md               # milestone doc (id: myproject-m01q2)
+        m4q2z--v1-release/            # milestone container
+          _milestone.md               # milestone doc (id: myproject-m4q2z)
           b2fzz--design-api.md        # child task
       0bc.1/                          # second bucket started that day
       0bd/                            # bucket started 2026-11-13
@@ -25,14 +25,18 @@
 Runes live in **buckets** of about 1000 (decision rn-ypb, built in rn-6at):
 
 - A bucket is named for the UTC date it was started, `<ymd>`: `y` is the
-  number of years since the store's epoch year (the year it was created), `m`
-  the month and `d` the day, each one base-36 character (`1`-`9`, `a`-`v`).
-  From year 36 the year takes two characters. A second bucket started the same
-  day is `<ymd>.1`, then `<ymd>.2`.
+  number of years since the store's epoch year (the UTC year of `store
+  init`), `m` the month and `d` the day, each one base-36 character (`0`-`9`
+  then `a`-`z`: a month is `1`-`c`, a day `1`-`v`). From year 36 the year
+  takes two characters. A second bucket started the same day is `<ymd>.1`,
+  then `<ymd>.2` (`layout::Bucket::name`, `Bucket::parse`; tests
+  `bucket_name_from_date`, `next_bucket_fills_then_starts_a_new_one` in
+  `core/src/layout.rs`).
 - A new rune goes in the project's latest bucket until it holds 1000 entries
   (rune files and milestone containers), then into a new bucket named for
-  today. Each replica decides from what it sees, so a bucket can end up
-  slightly over 1000; that is accepted.
+  today (or, if a clock ahead of this one started the latest bucket, the next
+  suffix of that bucket's date). Each replica decides from what it sees, so a
+  bucket can end up slightly over 1000; that is accepted (`layout::next_bucket`).
 - **A rune never changes bucket** inside its project: retitling renames the
   file in place, closing and archiving only change frontmatter. `runes move` to
   another project puts it in that project's latest bucket.
@@ -163,15 +167,15 @@ All rune docs are markdown with KDL frontmatter in a node block:
 
 ```markdown
 ---
-task "myproject-a3x" {
+task "myproject-a3xk7" {
   status "todo"
   assignee "alice"
   labels "backend" "urgent"
-  milestone "myproject-m01"
+  milestone "myproject-m4q2z"
   relations {
-    blocks "myproject-b2f"
+    blocks "myproject-b2fzz"
   }
-  dep "myproject-c1z"
+  dep "myproject-c6zpd"
 }
 ---
 
@@ -407,8 +411,13 @@ Tests: `list_fits_width_60` … `_200`, `list_not_truncated_when_piped`,
 ## Hierarchy
 
 - Milestone containers are directories with a `_milestone.md` control doc.
-- Child rune docs live in the same directory.
-- Parent completion can be inferred from child status (policy configurable).
+- Child rune docs live in the same directory (`runes new --parent
+  <milestone-id>`, `runes move --parent`); the `milestone` field links a rune
+  to a milestone without moving it.
+- `list --kind milestones` counts the runes in each milestone's container by
+  state (`children` in JSON; `count_milestone_children` in `cli/src/main.rs`).
+  Runes linked only by the `milestone` field are not counted. Nothing changes
+  a milestone's status from its children's.
 - Archiving sets `archived #true` in the frontmatter (a milestone's children
   too); nothing moves. Archived runes are hidden from `list` and `search`
   unless `--archived` or `--with-archived` is given.
