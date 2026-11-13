@@ -137,9 +137,8 @@ disagrees with the target order.
 `Report::conflicts` lists what was not resolved, each with an `Area`
 (`Frontmatter`, `Comments`, `Prose`, `NewerProtocol`), a reason and a
 prompt. The prompt names the rune, lists each side with who wrote it, when,
-and in which change, sides ordered by the ladder (Pijul renders sides in
-local apply order, which differs between replicas), then the base text the
-sides replaced, and ends:
+and in which change (authors and sides ordered by the ladder), then the base
+text the sides replaced, and ends:
 
 > To resolve: edit <rune> so it says what every side meant, remove the
 > conflict markers (lines starting with >>>>>>>, ======= or <<<<<<<), then
@@ -147,6 +146,27 @@ sides replaced, and ends:
 > versions and say so in a comment on the rune; do not guess.
 
 A prose conflict does not stop fields and comments from resolving.
+
+The report is a function of the changes, not of the replica. Pijul draws a
+conflict by the order the replica applied its changes (sides, nesting, and
+in rn-c3w case 4 which lines a deletion conflict holds), so a file left in
+conflict is described from a **canonical replay**: its history applied in
+the history order to a scratch channel that is never committed. The
+resolvers' reasons for stopping are read from the replay too. Replicas with
+the same changes report the same conflicts, word for word, even where their
+working copies draw them differently.
+
+## Deleting a rune
+
+Protocol v1 assumes a rune is deleted by a tombstone, a frontmatter flag
+merged like any single value, never by deleting its file. A file deletion
+concurrent with edits to the rune (a person's, or a Runes field resolution
+built on a replica that had not seen the deletion) leaves the edited lines
+alive as fragments of a deleted file, and Pijul renders those fragments by
+apply order with no conflict marker on either side: the soak showed four
+such trials in 2,400 (`known_file_deletes_diverge`). A tombstone is an edit
+of one frontmatter line and cannot conflict that way. Removing a
+tombstoned file from disk is a local purge, never recorded.
 
 ## Versions
 
@@ -162,18 +182,19 @@ Two runes made concurrently with the same id are both kept; the
 
 ## Known limits
 
-- **Open: 0.6% of soak trials.** In the 2,400-trial soak, 15 trials failed
-  outside the rn-c3w predicate: replicas with the same changes render a
-  rune differently, with a deletion conflict, where no person recorded a
-  resolution (the rn-c3w bug 2 mechanism, reached through Runes'
-  resolutions and rune deletes), or report its conflicts differently. Not
-  fixed in v1; pinned by `known_soak_failures_outside_the_predicate`.
-
 - **rn-c3w.** Three pijul-core bugs after a person records a prose
   resolution: it can come back with conflict markers, render differently
   by pull order, or come back as a cycle. The replica fuzz
   (`core/tests/replica_fuzz.rs`) counts them as known failures under a
   strict predicate and caps their rate; `known_c3w_*` tests pin each.
+- **rn-c3w case 4.** Without any recorded resolution and without Runes:
+  two concurrent deletes sharing a blank line, next to a rewrite and a
+  comment, make Pijul mark an edge to a vertex the deleting change never
+  saw as deleted, depending on apply order. The same changes then draw the
+  deletion conflict differently (one replica shows an untouched comment
+  inside it). The conflict is visible on every replica and reported
+  identically (canonical replay); the bytes differ until a person resolves
+  it. Pinned by `known_c3w_case4_prose_deletes_drawn_by_apply_order`.
 - **Concurrent renames.** A rune renamed concurrently to two names is
   output under either name at random. Same id, same text, different path.
   Pinned by `known_concurrent_rename_name_is_nondeterministic`.

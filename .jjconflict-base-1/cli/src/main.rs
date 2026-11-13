@@ -4918,22 +4918,24 @@ fn run_delete(args: DeleteArgs) -> Result<()> {
     if committed && !force {
         return Err(Error::new("Use --force to delete runes"));
     }
-    let (doc, removed) = delete_rune(&store, &path)?;
-    let recorded = if committed {
+    let (doc, recorded) = if committed {
+        let (doc, written) = tombstone_rune(&path)?;
         let default_msg = format!("Delete {}", doc.id);
-        // Scoped to what this delete removed: other pending drafts stay pending
+        // Scoped to what this delete wrote: other pending drafts stay pending
         // instead of riding along in the "Delete <id>" commit.
-        maybe_commit(
+        let recorded = maybe_commit(
             &store,
             no_commit,
             message.as_deref(),
             &default_msg,
             &user_cfg,
-            &removed,
-        )?
+            &written,
+        )?;
+        (doc, recorded)
     } else {
+        let (doc, removed) = delete_rune(&store, &path)?;
         cache::refresh(&store, &store_relative(&store, &removed), None)?;
-        false
+        (doc, false)
     };
     if output::json() {
         output::object(serde_json::json!({
@@ -4942,10 +4944,35 @@ fn run_delete(args: DeleteArgs) -> Result<()> {
             "path": path.display().to_string(),
             "relPath": rel_path.display().to_string(),
             "deleted": true,
+            "tombstone": committed,
             "committed": recorded,
         }));
     }
     Ok(())
+}
+
+/// Delete a committed rune by tombstone (rn-zzo, merge protocol v1): the
+/// archived flag plus `deleted #true` in its frontmatter, recorded as an
+/// edit. Deleting the file instead would conflict with concurrent edits in
+/// a way Pijul renders by apply order (docs/merge-protocol.md). A milestone
+/// takes its children with it. Returns the doc and the files written.
+fn tombstone_rune(source_path: &Path) -> Result<(RuneDoc, Vec<PathBuf>)> {
+    let (doc, paths) = archive_rune(source_path)?;
+    for path in &paths {
+        let mut each = parse_doc(path)?;
+        if !each
+            .frontmatter_extra
+            .iter()
+            .any(|l| l.trim() == "deleted #true")
+        {
+            each.frontmatter_extra.push("deleted #true".to_string());
+            write_atomic(path, render_doc(&each))?;
+        }
+    }
+    if !output::json() {
+        println!("Deleted {}", doc.id);
+    }
+    Ok((doc, paths))
 }
 
 /// Delete a rune, returning its doc and the path removed — a milestone takes

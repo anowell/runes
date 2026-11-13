@@ -125,6 +125,7 @@ pub fn resolve(engine: &Engine, _lock: &WriteLock, paths: &[PathBuf]) -> Result<
     let mut report = Report::default();
     let paths: BTreeSet<PathBuf> = paths.iter().cloned().collect();
     let mut writes: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut to_report: Vec<(PathBuf, Position<pc::ChangeId>, BTreeMap<Area, String>)> = Vec::new();
     {
         let (txn, channel) = engine.raw_txn()?;
         let view = View::new(engine.raw_changes(), &txn, &channel);
@@ -137,7 +138,8 @@ pub fn resolve(engine: &Engine, _lock: &WriteLock, paths: &[PathBuf]) -> Result<
                 continue;
             }
             let before = view.text(v0)?;
-            let built = resolve_file(&view, path, v0, &mut report)?;
+            let (built, stuck) = resolve_file(&view, path, v0, &mut report)?;
+            to_report.push((path.clone(), v0, stuck));
             if !built.is_empty() {
                 changed = true;
                 writes.push((path.clone(), before, view.text(v0)?));
@@ -146,6 +148,12 @@ pub fn resolve(engine: &Engine, _lock: &WriteLock, paths: &[PathBuf]) -> Result<
         if changed {
             e!("commit", txn.commit())?;
         }
+    }
+    for (path, v0, stuck) in to_report {
+        let id = crate::layout::path_id(&path);
+        report
+            .conflicts
+            .extend(report_conflicts(engine, &path, id.as_deref(), v0, &stuck)?);
     }
     for (path, before, after) in writes {
         let full = engine.root().join(&path);
@@ -208,7 +216,7 @@ fn resolve_file(
     path: &Path,
     v0: Position<pc::ChangeId>,
     report: &mut Report,
-) -> Result<Vec<Hash>> {
+) -> Result<(Vec<Hash>, BTreeMap<Area, String>)> {
     let file = FileRef::new(view, v0)?;
     let id = crate::layout::path_id(path);
     let mut built = Vec::new();
@@ -228,7 +236,7 @@ fn resolve_file(
                     path.display()
                 ),
             });
-            return Ok(built);
+            return Ok((built, BTreeMap::new()));
         }
         let items = view.items(v0)?;
         match fields::build(view, &file, &hist, &items)? {
@@ -275,17 +283,65 @@ fn resolve_file(
             path.display()
         )));
     }
-    let hist = History::read(view, &file)?;
+    Ok((built, stuck))
+}
+
+/// The conflicts left in a file, described from a canonical replay: the
+/// file's history applied in its deterministic order to a scratch channel
+/// (never committed). Pijul draws a conflict by the order changes were
+/// applied (rn-c3w), so describing the replica's own graph would let two
+/// replicas with the same changes report differently; the replay depends on
+/// the changes alone.
+fn report_conflicts(
+    engine: &Engine,
+    path: &Path,
+    id: Option<&str>,
+    v0: Position<pc::ChangeId>,
+    stuck: &BTreeMap<Area, String>,
+) -> Result<Vec<Conflict>> {
+    let (txn, channel): (RawTxn, RawChannel) = engine.raw_txn()?;
+    {
+        let view = View::new(engine.raw_changes(), &txn, &channel);
+        if !raw::raw_is_alive(&txn, &channel, v0)? {
+            return Ok(Vec::new());
+        }
+        let items = view.items(v0)?;
+        if stuck.is_empty() && !items.iter().any(|it| matches!(it, Item::Begin(_))) {
+            return Ok(Vec::new());
+        }
+    }
+    let file = {
+        let view = View::new(engine.raw_changes(), &txn, &channel);
+        let file = FileRef::new(&view, v0)?;
+        let hist = History::read(&view, &file)?;
+        (file, hist.nodes.iter().map(|n| n.hash).collect::<Vec<_>>())
+    };
+    let scratch = e!(
+        "scratch channel",
+        txn.write()
+            .open_or_create_channel(&pc::small_string::SmallString::from_str("runes-report"))
+    )?;
+    for h in &file.1 {
+        e!(
+            "replay",
+            txn.write()
+                .apply_change_rec(engine.raw_changes(), &mut *scratch.write(), h)
+        )?;
+    }
+    let view = View::new(engine.raw_changes(), &txn, &scratch);
+    let hist = History::read(&view, &file.0)?;
     let items = view.items(v0)?;
-    report.conflicts.extend(conflicts_of(
-        view,
-        path,
-        id.as_deref(),
-        &hist,
-        &items,
-        &stuck,
-    )?);
-    Ok(built)
+    // Why the resolvers stop, read from the replay too (built changes are
+    // dropped; this only describes).
+    let mut reasons = stuck.clone();
+    if let Outcome::Escalate(why) = fields::build(&view, &file.0, &hist, &items)? {
+        reasons.insert(Area::Frontmatter, why);
+    }
+    if let Outcome::Escalate(why) = comments::build(&view, &file.0, &hist, &items)? {
+        reasons.insert(Area::Comments, why);
+    }
+    // Dropped uncommitted: the scratch channel never existed.
+    conflicts_of(&view, path, id, &hist, &items, &reasons)
 }
 
 /// After a field resolution: the region renders as the block, unconflicted.
@@ -442,10 +498,11 @@ fn describe(view: &View, hist: &History, span: &[Item]) -> Result<String> {
                 }
             }
         }
-        let nodes: Vec<&history::Node> = changes
+        let mut nodes: Vec<&history::Node> = changes
             .iter()
             .filter_map(|h| hist.index.get(h).map(|&i| &hist.nodes[i]))
             .collect();
+        nodes.sort_by_key(|n| n.key());
         let who: Vec<String> = nodes
             .iter()
             .map(|n| {

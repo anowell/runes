@@ -3882,3 +3882,29 @@ fn log_items(json: &str) -> Vec<serde_json::Value> {
     assert_eq!(parsed["schema"], 1, "{json}");
     parsed["items"].as_array().expect("items").clone()
 }
+
+/// Test: deleting a committed rune is a tombstone (rn-zzo): the file stays,
+/// flagged `archived #true` and `deleted #true`, recorded as an edit, and
+/// the rune leaves the default list. A file deletion would conflict with
+/// concurrent edits in a way Pijul renders by apply order.
+#[test]
+fn delete_of_a_committed_rune_is_a_tombstone() {
+    let (home, store_path) = setup_store("delete-tombstone");
+    let store = Path::new(&store_path);
+    let id = rune_id(&runes_ok(
+        &home,
+        &["new", "--project", "test:proj", "Tombstone me", "--commit"],
+    ))
+    .to_string();
+    let path = find_rune_file(store, &id);
+    runes_ok(&home, &["delete", &format!("test:{id}"), "--force"]);
+    let text = fs::read_to_string(&path).expect("the tombstoned file stays");
+    assert!(
+        text.contains("  archived #true\n") && text.contains("  deleted #true\n"),
+        "{text}"
+    );
+    let listed = runes_ok(&home, &["list", "--store", "test", "--project", "proj"]);
+    assert!(!listed.contains(&id), "tombstoned rune listed: {listed}");
+    let name = path.file_name().unwrap().to_string_lossy().to_string();
+    assert!(head_change(store).paths.join("\n").contains(&name));
+}

@@ -26,10 +26,16 @@
 //! failure involves is a file of such a resolution; (c) one of those files
 //! shows the bug's symptom: bug 1, the recorded resolution re-outputs with
 //! conflict markers on the replica that recorded it; bug 2, replicas with
-//! the same changes render a file differently and one has a deletion
-//! conflict in it (rn-c3w shows one clean, the other conflicted; the fuzz
-//! also sees two conflicted renderings that differ); bug 3, the re-output holds a cycle conflict, or the
-//! recorded lines in another order. Anything else fails the run. Known
+//! the same changes render a file differently, one clean and another with
+//! a deletion conflict; bug 3, the re-output (or another replica's
+//! rendering) holds a cycle conflict, or the recorded lines in another
+//! order.
+//!
+//! Case 4 (rn-zzo) needs no prose resolution: replicas with the same
+//! changes draw a deletion conflict differently by apply order, the
+//! conflict is visible (markers) on every replica, every file involved
+//! shows it, and every replica reports the same conflicts (reports come
+//! from a canonical replay). Anything else fails the run. Known
 //! failures are capped per bug at `max(1, 2 × baseline_rate × trials)`
 //! with the rates in `replica_fuzz.baseline.kdl`.
 //!
@@ -119,13 +125,16 @@ enum Symptom {
     /// Bug 1: a recorded prose resolution re-outputs with markers (not a
     /// cycle) on the replica that recorded it.
     RecordComesBackWithMarkers,
-    /// Bug 2: same changes, the file renders differently by pull order,
-    /// and a replica has a deletion conflict in it.
+    /// Bug 2: same changes, one replica renders the file clean and another
+    /// with a deletion conflict.
     PullOrderDeletionConflict,
     /// Bug 3: a cycle conflict, or the recorded lines in another order.
     CycleOrReorder,
     /// A recorded resolution re-outputs differently in no known way.
     RecordOther,
+    /// Case 4: same changes, the file drawn differently by apply order with
+    /// a deletion conflict, and the conflict visible on every replica.
+    VisibleDeletionConflictByOrder,
 }
 
 #[derive(Clone, Debug)]
@@ -146,6 +155,9 @@ struct KnownBug {
     symptom: Symptom,
     /// Failure kinds the bug can show as.
     kinds: &'static [FailureKind],
+    /// Only after a person recorded a prose resolution in the file
+    /// (conditions (a) and (b)).
+    after_prose_resolution: bool,
 }
 
 const ANY_STATE: &[FailureKind] = &[
@@ -161,38 +173,55 @@ const ANY_STATE: &[FailureKind] = &[
 const KNOWN_BUGS: &[KnownBug] = &[
     KnownBug {
         id: "rn-c3w/2",
-        summary: "same changes, different rendering by pull order, a deletion conflict",
+        summary: "same changes, one replica clean and another with a deletion conflict",
         symptom: Symptom::PullOrderDeletionConflict,
         kinds: &[FailureKind::Divergence, FailureKind::FreshDiffers],
+        after_prose_resolution: true,
     },
     KnownBug {
         id: "rn-c3w/1",
         summary: "recorded resolution comes back with conflict markers",
         symptom: Symptom::RecordComesBackWithMarkers,
         kinds: ANY_STATE,
+        after_prose_resolution: true,
     },
     KnownBug {
         id: "rn-c3w/3",
         summary: "recorded resolution comes back as a cycle or reordered",
         symptom: Symptom::CycleOrReorder,
         kinds: ANY_STATE,
+        after_prose_resolution: true,
+    },
+    KnownBug {
+        id: "rn-c3w/4",
+        summary: "same changes, a deletion conflict drawn by apply order, visible everywhere",
+        symptom: Symptom::VisibleDeletionConflictByOrder,
+        kinds: &[FailureKind::Divergence, FailureKind::FreshDiffers],
+        after_prose_resolution: false,
     },
 ];
 
 /// The known bug a failure is, if (a) a person recorded a prose resolution,
 /// (b) every file involved is one they resolved, and (c) one of those files
 /// shows the bug's symptom. Never for errors or rebuild mismatches.
+///
+/// Case 4 needs no prose resolution, but every file involved must show its
+/// symptom (a deletion conflict drawn by apply order, visible on every
+/// replica), and the trial's conflict reports must agree (checked before
+/// the failure is raised).
 fn classify(f: &Failure) -> Option<&'static KnownBug> {
-    if f.prose_resolved.is_empty() || f.files.is_empty() || !f.files.is_subset(&f.prose_resolved) {
+    if f.files.is_empty() {
         return None;
     }
+    let resolved = !f.prose_resolved.is_empty() && f.files.is_subset(&f.prose_resolved);
+    let has = |file: &String, s: Symptom| f.symptoms.get(file).is_some_and(|x| x.contains(&s));
     KNOWN_BUGS.iter().find(|bug| {
         bug.kinds.contains(&f.kind)
-            && f.files.iter().any(|file| {
-                f.symptoms
-                    .get(file)
-                    .is_some_and(|s| s.contains(&bug.symptom))
-            })
+            && if bug.after_prose_resolution {
+                resolved && f.files.iter().any(|file| has(file, bug.symptom))
+            } else {
+                f.files.iter().all(|file| has(file, bug.symptom))
+            }
     })
 }
 
@@ -204,6 +233,7 @@ struct Config {
     budget: Duration,
     replicas: Option<usize>,
     steps: usize,
+    file_deletes: bool,
 }
 
 impl Config {
@@ -222,6 +252,7 @@ impl Config {
                     .unwrap_or(60),
             ),
             replicas: var("RUNES_FUZZ_REPLICAS").and_then(|s| s.parse().ok()),
+            file_deletes: file_deletes_from_env(),
             steps: var("RUNES_FUZZ_STEPS")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(40),
@@ -347,6 +378,17 @@ fn rune_text(id: &str, comments: bool) -> String {
     t
 }
 
+/// `runes delete` of a committed rune: `archived #true` and `deleted #true`.
+fn tombstone(text: &str) -> String {
+    let mut t = text.to_string();
+    for flag in ["  archived #true\n", "  deleted #true\n"] {
+        if !t.contains(flag) {
+            t = t.replacen("\n}\n---\n", &format!("\n{flag}}}\n---\n"), 1);
+        }
+    }
+    t
+}
+
 /// Whether the frontmatter or the comment section holds conflict markers.
 /// A comment section starts at a `## Comments` heading outside any
 /// conflict: when the heading sits in one, the conflict started in the
@@ -449,6 +491,14 @@ fn prose_edit(text: &str, rng: &mut Rng, tag: &str) -> Option<String> {
 
 // --- the trial -----------------------------------------------------------
 
+/// `RUNES_FUZZ_FILE_DELETES=1`: delete runes by deleting their file, as
+/// `runes delete` does today, instead of the tombstone flag. The file's
+/// lines that concurrent edits (Runes' field resolutions among them) keep
+/// alive render by apply order (`known_file_deletes_diverge`).
+fn file_deletes_from_env() -> bool {
+    std::env::var("RUNES_FUZZ_FILE_DELETES").is_ok_and(|v| v == "1")
+}
+
 type Res<T> = Result<T, String>;
 
 fn err<E: std::fmt::Display>(what: &'static str) -> impl FnOnce(E) -> String {
@@ -515,25 +565,34 @@ fn compare(
         if canon.len() < 2 {
             continue;
         }
-        let mut zombie = false;
+        let (mut zombie, mut cycle) = (false, false);
         for (r, p) in rs.iter().zip(&paths) {
             if let Some(path) = p.get(f) {
-                zombie |= testing::conflict_kinds(&r.engine, Path::new(path))
-                    .map_err(err("conflict kinds"))?
-                    .contains(&1);
+                let kinds = testing::conflict_kinds(&r.engine, Path::new(path))
+                    .map_err(err("conflict kinds"))?;
+                zombie |= kinds.contains(&1);
+                cycle |= kinds.contains(&2);
             }
         }
+        let visible = texts.iter().all(|t| t.is_some_and(|t| has_markers(t)));
         let actual = paths
             .iter()
             .find_map(|p| p.get(f))
             .cloned()
             .unwrap_or(f.clone());
         let key = file_key(&actual);
-        if zombie {
-            symptoms
-                .entry(key.clone())
-                .or_default()
-                .insert(Symptom::PullOrderDeletionConflict);
+        let entry = symptoms.entry(key.clone()).or_default();
+        let clean = texts.iter().any(|t| t.is_some_and(|t| !has_markers(t)));
+        if zombie && clean {
+            entry.insert(Symptom::PullOrderDeletionConflict);
+        }
+        if zombie && visible {
+            entry.insert(Symptom::VisibleDeletionConflictByOrder);
+        }
+        if cycle {
+            // rn-c3w bug 3: a replica that pulled in another order shows
+            // the recorded resolution as a cycle too.
+            entry.insert(Symptom::CycleOrReorder);
         }
         if detail.is_empty() {
             for (r, t) in rs.iter().zip(&texts) {
@@ -566,10 +625,12 @@ struct Trial {
     stats: BTreeMap<&'static str, u64>,
     step: i64,
     opn: usize,
+    /// Delete runes by deleting their file (else by tombstone).
+    file_deletes: bool,
 }
 
 impl Trial {
-    fn new(seed: u64, k: usize) -> Res<Self> {
+    fn new(seed: u64, k: usize, file_deletes: bool) -> Res<Self> {
         let mut t = Self {
             rng: Rng::new(seed),
             seed,
@@ -586,6 +647,7 @@ impl Trial {
             stats: BTreeMap::new(),
             step: 0,
             opn: 0,
+            file_deletes,
         };
         for n in 0..2 {
             let with_comment = t.rng.chance(70);
@@ -796,6 +858,12 @@ impl Trial {
                 self.log
                     .push(format!("{}: r{r} rename {path} -> {to}", self.step));
                 return Ok(());
+            }
+            7 if !self.file_deletes => {
+                // `runes delete` as a tombstone: a frontmatter flag, merged
+                // like any single value (see `file_deletes`).
+                self.stat("tombstones");
+                tombstone(&text)
             }
             7 => {
                 {
@@ -1022,14 +1090,21 @@ impl Trial {
             let rs: Vec<&Replica> = self.rs.iter().collect();
             compare(&rs, &self.renamed, &self.unsure(), &mut self.symptoms)?
         };
-        if !differ.is_empty() {
-            return Ok(Some(self.failure(FailureKind::Divergence, differ, detail)));
+        if !differ.is_empty() && std::env::var("RUNES_FUZZ_MINIMIZE").is_ok() {
+            let rs: Vec<&Replica> = self.rs.iter().collect();
+            let key = differ.iter().next().cloned().unwrap_or_default();
+            eprintln!("{}", minimize(&rs, &key, self.seed)?);
         }
+        // A divergence fails the trial, but only after the reports are
+        // compared: case 4 is known only when they agree.
+        let diverged = (!differ.is_empty())
+            .then(|| self.failure(FailureKind::Divergence, differ.clone(), detail));
         let out = checkout(&self.rs[0])?;
         let marked: BTreeSet<String> = out
             .iter()
             .filter(|(f, t)| {
                 f.ends_with(".md")
+                    && !differ.contains(&file_key(f))
                     && markers_outside_prose(t)
                     && !layout::path_id(Path::new(f)).is_some_and(|id| self.deleted.contains(&id))
             })
@@ -1051,7 +1126,12 @@ impl Trial {
         // renamed rune's conflicts by its id).
         let mut reports = Vec::new();
         for r in 0..k {
-            let paths: Vec<PathBuf> = checkout(&self.rs[r])?.keys().map(PathBuf::from).collect();
+            // The working copy's names, as `runes` passes them (a rune
+            // renamed concurrently can be named differently in a checkout).
+            let paths = self
+                .engine(r)
+                .tracked_files()
+                .map_err(err("tracked files"))?;
             let rep = self.resolve(r, &paths)?;
             if !rep.resolutions.is_empty() {
                 let files = rep
@@ -1065,19 +1145,7 @@ impl Trial {
                     format!("r{r} still resolves: {:?}", rep.resolutions),
                 )));
             }
-            let unsure = self.unsure();
-            let summary: Vec<(String, String, String, String)> = rep
-                .conflicts
-                .iter()
-                .filter(|c| !unsure.contains(&file_key(&c.path.to_string_lossy())))
-                .map(|c| {
-                    let path = c.path.to_string_lossy().to_string();
-                    let key = file_key(&path);
-                    let prompt = c.prompt.replace(&path, &key);
-                    (key, format!("{:?}", c.area), c.reason.clone(), prompt)
-                })
-                .collect();
-            reports.push(summary);
+            reports.push(summarize(&rep, &self.unsure()));
         }
         if reports.windows(2).any(|w| w[0] != w[1]) {
             let files = reports.iter().flatten().map(|c| c.0.clone()).collect();
@@ -1086,6 +1154,9 @@ impl Trial {
                 files,
                 format!("conflict reports differ: {reports:#?}"),
             )));
+        }
+        if let Some(f) = diverged {
+            return Ok(Some(f));
         }
         *self.stats.entry("escalated_at_end").or_default() += reports[0].len() as u64;
         // A fresh replica, every change in a random order.
@@ -1096,7 +1167,7 @@ impl Trial {
             let lock = fresh.engine.lock_write().map_err(err("lock"))?;
             testing::apply(&fresh.engine, &lock, &self.rs[0].engine, &log)
                 .map_err(err("fresh apply"))?;
-            let paths: Vec<PathBuf> = checkout(&fresh)?.keys().map(PathBuf::from).collect();
+            let paths = fresh.engine.tracked_files().map_err(err("tracked files"))?;
             let rep = merge::resolve(&fresh.engine, &lock, &paths).map_err(err("fresh resolve"))?;
             if !rep.resolutions.is_empty() {
                 let files = rep
@@ -1108,6 +1179,22 @@ impl Trial {
                     FailureKind::NotSettled,
                     files,
                     format!("a fresh replica resolves: {:?}", rep.resolutions),
+                )));
+            }
+            let fresh_report = summarize(&rep, &self.unsure());
+            if fresh_report != reports[0] {
+                let files = fresh_report
+                    .iter()
+                    .chain(&reports[0])
+                    .map(|c| c.0.clone())
+                    .collect();
+                return Ok(Some(self.failure(
+                    FailureKind::NotSettled,
+                    files,
+                    format!(
+                        "a fresh replica reports {fresh_report:#?}\nr0 reports {:#?}",
+                        reports[0]
+                    ),
                 )));
             }
         }
@@ -1171,6 +1258,24 @@ impl Trial {
     }
 }
 
+/// A report's conflicts by rune id (paths differ under concurrent renames),
+/// leaving out runes both renamed and deleted.
+fn summarize(
+    rep: &merge::Report,
+    unsure: &BTreeSet<String>,
+) -> Vec<(String, String, String, String)> {
+    rep.conflicts
+        .iter()
+        .filter(|c| !unsure.contains(&file_key(&c.path.to_string_lossy())))
+        .map(|c| {
+            let path = c.path.to_string_lossy().to_string();
+            let key = file_key(&path);
+            let prompt = c.prompt.replace(&path, &key);
+            (key, format!("{:?}", c.area), c.reason.clone(), prompt)
+        })
+        .collect()
+}
+
 /// A trial's operations log.
 type Ops = Vec<String>;
 
@@ -1179,9 +1284,10 @@ fn trial(
     seed: u64,
     k: usize,
     steps: usize,
+    file_deletes: bool,
     stats: &mut BTreeMap<&'static str, u64>,
 ) -> Result<Option<(Failure, Ops)>, (String, Ops)> {
-    let mut t = Trial::new(seed, k).map_err(|e| (e, Vec::new()))?;
+    let mut t = Trial::new(seed, k, file_deletes).map_err(|e| (e, Vec::new()))?;
     let res = t.run(steps).and_then(|_| t.check());
     for (key, v) in &t.stats {
         let e = stats.entry(key).or_default();
@@ -1208,7 +1314,7 @@ fn run(config: &Config) -> Report {
         let k = config.replicas.unwrap_or(3 + (seed % 2) as usize);
         report.trials += 1;
         *report.replicas.entry(k).or_default() += 1;
-        match trial(seed, k, config.steps, &mut report.stats) {
+        match trial(seed, k, config.steps, config.file_deletes, &mut report.stats) {
             Ok(None) => {}
             Ok(Some((f, log))) => match classify(&f) {
                 Some(bug) => report.known.entry(bug.id).or_default().push(seed),
@@ -1291,6 +1397,14 @@ fn known_failure_predicate_matches_each_bug() {
         &[("a.md", CycleOrReorder)],
     );
     assert_eq!(classify(&f).map(|b| b.id), Some("rn-c3w/3"));
+    // Case 4 needs no prose resolution.
+    let f = failure(
+        Divergence,
+        &["a.md"],
+        &[],
+        &[("a.md", VisibleDeletionConflictByOrder)],
+    );
+    assert_eq!(classify(&f).map(|b| b.id), Some("rn-c3w/4"));
 }
 
 #[test]
@@ -1344,6 +1458,21 @@ fn known_failure_predicate_rejects_divergence_outside_resolved_file() {
     }
     // A failure naming no file is never confined to a resolved one.
     let f = failure(Divergence, &[], &["a.md"], &[("a.md", CycleOrReorder)]);
+    assert!(classify(&f).is_none());
+    // Case 4: every diverging file must show it, and only as a divergence.
+    let f = failure(
+        Divergence,
+        &["a.md", "b.md"],
+        &[],
+        &[("a.md", VisibleDeletionConflictByOrder)],
+    );
+    assert!(classify(&f).is_none());
+    let f = failure(
+        NotSettled,
+        &["a.md"],
+        &[],
+        &[("a.md", VisibleDeletionConflictByOrder)],
+    );
     assert!(classify(&f).is_none());
 }
 
@@ -1624,36 +1753,248 @@ fn known_c3w_bug3_resolution_as_cycle() {
     );
 }
 
-/// Expected failure: trials of the rn-zzo soak (seed 0xc0ffee00, 2,400
-/// trials) that failed outside the known-bug predicate, 15 in all (0.6%).
-/// Two shapes: pull-order divergence with a deletion conflict where no
-/// person recorded a resolution (the rn-c3w bug 2 mechanism, reached
-/// through Runes' own resolutions and rune deletes), and replicas whose
-/// conflict reports differ. Not fixed in rn-zzo. When this test fails,
-/// none of them fails any more: re-run the soak.
+/// Expected failure, a construction Runes avoids: `runes delete` as a file
+/// deletion. Edits made concurrently with the deletion (people's, and Runes'
+/// own field resolutions) keep some of the deleted file's lines alive, and
+/// those fragments render by apply order, without a deletion conflict
+/// marker on either side. Rune deletion is a tombstone flag instead (the
+/// fuzz's default); with file deletion these four trials of the rn-zzo soak
+/// (seed 0xc0ffee00) diverge, with the tombstone they pass. Replayed by
+/// seed: their minimised change sets (12-21 changes, see
+/// `RUNES_FUZZ_MINIMIZE`) are too large to port by hand.
 #[test]
-fn known_soak_failures_outside_the_predicate() {
-    const SEEDS: &[u64] = &[
-        0xc0ffee1b, 0xc0ffef65, 0xc0ffef7b, 0xc0ffefef, 0xc0fff127, 0xc0fff167, 0xc0fff16e,
-        0xc0fff17d, 0xc0fff26d, 0xc0fff340, 0xc0fff421, 0xc0fff5d4, 0xc0fff5d7, 0xc0fff66b,
-        0xc0fff685,
-    ];
-    let mut failing = Vec::new();
+fn known_file_deletes_diverge() {
+    const SEEDS: &[u64] = &[0xc0ffef7b, 0xc0fff340, 0xc0fff5d7, 0xc0fff66b];
     let mut stats = BTreeMap::new();
+    let mut diverged = Vec::new();
     for &seed in SEEDS {
         let k = 3 + (seed % 2) as usize;
-        let fails = match trial(seed, k, 40, &mut stats) {
-            Ok(None) => false,
-            Ok(Some((f, _))) => classify(&f).is_none(),
-            Err(_) => true,
-        };
-        if fails {
-            failing.push(format!("0x{seed:x}"));
+        if let Ok(Some((f, _))) = trial(seed, k, 40, true, &mut stats) {
+            if f.kind == FailureKind::Divergence && classify(&f).is_none() {
+                diverged.push(seed);
+            }
+        }
+        let tomb = trial(seed, k, 40, false, &mut stats);
+        assert!(
+            matches!(tomb, Ok(None)),
+            "0x{seed:x} with tombstones: {:?}",
+            tomb.map(|f| f.map(|f| f.0.kind))
+        );
+    }
+    assert!(
+        !diverged.is_empty(),
+        "file deletion no longer diverges in these trials: re-run the soak with RUNES_FUZZ_FILE_DELETES=1"
+    );
+}
+
+// --- shrinking a divergence ---------------------------------------------------
+
+/// The text of the rune `key` (an id or a path) in `r`'s checkout.
+fn text_of(r: &Replica, key: &str) -> Res<Option<String>> {
+    Ok(checkout(r)?
+        .into_iter()
+        .find(|(p, _)| file_key(p) == key)
+        .map(|(_, t)| t))
+}
+
+/// Shrink a divergence of `key` between two replicas to the fewest changes
+/// that still diverge when applied in each replica's order (`RUNES_FUZZ_MINIMIZE`).
+fn minimize(rs: &[&Replica], key: &str, seed: u64) -> Res<String> {
+    let mut pair = None;
+    'find: for a in 0..rs.len() {
+        for b in a + 1..rs.len() {
+            let (x, y) = (text_of(rs[a], key)?, text_of(rs[b], key)?);
+            if x.map(|t| canonical(&t)) != y.map(|t| canonical(&t)) {
+                pair = Some((a, b));
+                break 'find;
+            }
         }
     }
-    eprintln!("soak failures still failing: {}", failing.join(" "));
-    assert!(
-        !failing.is_empty(),
-        "none of the soak's unknown failures fails any more: re-run the soak"
+    let Some((a, b)) = pair else {
+        return Ok(format!("minimize {key}: no differing pair"));
+    };
+    let (oa, ob) = (rs[a].log(), rs[b].log());
+    let src = &rs[a].engine;
+    let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for h in &oa {
+        let info = src.change_shape(*h).map_err(err("shape"))?.info;
+        deps.insert(
+            h.to_string(),
+            info.deps.iter().map(|d| d.to_string()).collect(),
+        );
+    }
+    let replay = |keep: &BTreeSet<String>,
+                  n: usize|
+     -> Res<(Option<String>, Option<String>, Replica, Replica)> {
+        let x = Replica::new(&format!("min{seed:x}"), &format!("x{n}"));
+        let y = Replica::new(&format!("min{seed:x}"), &format!("y{n}"));
+        for (r, order) in [(&x, &oa), (&y, &ob)] {
+            let hs: Vec<_> = order
+                .iter()
+                .filter(|h| keep.contains(&h.to_string()))
+                .copied()
+                .collect();
+            let lock = r.engine.lock_write().map_err(err("lock"))?;
+            testing::apply(&r.engine, &lock, src, &hs).map_err(err("apply"))?;
+        }
+        let (tx, ty) = (text_of(&x, key)?, text_of(&y, key)?);
+        Ok((tx, ty, x, y))
+    };
+    let diverges = |t: &(Option<String>, Option<String>, Replica, Replica)| {
+        t.0.as_ref().map(|t| canonical(t)) != t.1.as_ref().map(|t| canonical(t))
+    };
+    let mut keep: BTreeSet<String> = oa.iter().map(|h| h.to_string()).collect();
+    if !diverges(&replay(&keep, 0)?) {
+        return Ok(format!(
+            "minimize {key}: r{a}/r{b} orders do not reproduce by plain apply"
+        ));
+    }
+    let mut n = 1;
+    loop {
+        let mut shrunk = false;
+        for h in oa.iter().rev().map(|h| h.to_string()) {
+            if !keep.contains(&h) {
+                continue;
+            }
+            // Drop h and everything depending on it.
+            let mut drop = BTreeSet::from([h.clone()]);
+            loop {
+                let more: Vec<String> = keep
+                    .iter()
+                    .filter(|c| !drop.contains(*c) && deps[*c].iter().any(|d| drop.contains(d)))
+                    .cloned()
+                    .collect();
+                if more.is_empty() {
+                    break;
+                }
+                drop.extend(more);
+            }
+            let trial: BTreeSet<String> = keep.difference(&drop).cloned().collect();
+            n += 1;
+            if diverges(&replay(&trial, n)?) {
+                keep = trial;
+                shrunk = true;
+            }
+        }
+        if !shrunk {
+            break;
+        }
+    }
+    let (tx, ty, x, y) = replay(&keep, n + 1)?;
+    let mut out = format!(
+        "=== minimized {key}: {} changes (r{a} order vs r{b} order)\n",
+        keep.len()
+    );
+    for (name, order) in [("A", &oa), ("B", &ob)] {
+        let hs: Vec<String> = order
+            .iter()
+            .map(|h| h.to_string())
+            .filter(|h| keep.contains(h))
+            .collect();
+        out.push_str(&format!(
+            "order {name}: {}\n",
+            hs.iter().map(|h| &h[..8]).collect::<Vec<_>>().join(" ")
+        ));
+    }
+    for h in oa.iter().filter(|h| keep.contains(&h.to_string())) {
+        out.push_str(&format!(
+            "--- change {}\n{}\n",
+            &h.to_string()[..8],
+            testing::change_text(src, *h).map_err(err("text"))?
+        ));
+    }
+    let kinds = |r: &Replica| -> Vec<u8> {
+        checkout(r)
+            .ok()
+            .and_then(|o| o.keys().find(|p| file_key(p) == key).cloned())
+            .and_then(|p| testing::conflict_kinds(&r.engine, Path::new(&p)).ok())
+            .unwrap_or_default()
+    };
+    out.push_str(&format!(
+        "--- A renders (kinds {:?}):\n{}\n--- B renders (kinds {:?}):\n{}\n",
+        kinds(&x),
+        tx.unwrap_or_default(),
+        kinds(&y),
+        ty.unwrap_or_default()
+    ));
+    Ok(out)
+}
+
+/// rn-c3w case 4 (found by the rn-zzo soak, seed 0xc0fff127, minimised):
+/// four plain edits, no resolution recorded by anyone, no Runes change.
+/// u0 rewrites paragraph two; u1 comments; u2 (who has u0's rewrite)
+/// deletes paragraph three with the blank line before it; u3 deletes
+/// paragraph two with the blank line after it (the same blank line). Applied in two orders,
+/// the same changes draw the deletion conflict differently: one replica
+/// also shows the untouched comment inside a deletion conflict. Both
+/// replicas show a conflict, and Runes reports the same on both (it
+/// describes a canonical replay).
+#[test]
+fn known_c3w_case4_prose_deletes_drawn_by_apply_order() {
+    let base = rune_text("rn-x", true);
+    let rs: Vec<Replica> = (0..4)
+        .map(|i| Replica::new("c3w4", &format!("u{i}")))
+        .collect();
+    let path = "rn/0bc/x--case4.md";
+    rs[0].write(path, &base, "origin", T0).unwrap();
+    for r in &rs[1..] {
+        r.pull(&rs[0], false);
+    }
+    let edit = |r: &Replica, f: &dyn Fn(&str) -> String, secs: i64| {
+        let t = f(&r.read(path));
+        r.write(path, &t, &r.name, secs).unwrap()
+    };
+    let q = edit(
+        &rs[0],
+        &|t| t.replace("Paragraph two\nhas two lines.", "u0 rewrote this."),
+        T0 + 10,
+    );
+    let c = edit(&rs[1], &|t| comment(t, "u1 comment"), T0 + 20);
+    rs[2].pull(&rs[0], false);
+    let d3 = edit(&rs[2], &|t| t.replace("\nParagraph three.\n", ""), T0 + 30);
+    let d2 = edit(
+        &rs[3],
+        &|t| t.replace("Paragraph two\nhas two lines.\n\n", ""),
+        T0 + 40,
+    );
+    let base_log = rs[0].log();
+    let mut seen = BTreeSet::new();
+    let mut reports = BTreeSet::new();
+    for order in [[q, c, d3, d2], [c, d2, q, d3]] {
+        let m = Replica::new("c3w4", "m");
+        m.apply(&rs[0], &base_log[..base_log.len() - 1]);
+        for h in order {
+            let from = rs.iter().find(|r| r.log().contains(&h)).unwrap();
+            m.apply(from, &[h]);
+        }
+        let text = String::from_utf8(m.checkout().remove(path).unwrap()).unwrap();
+        assert!(has_markers(&text), "a conflict is visible:\n{text}");
+        let lock = m.engine.lock_write().unwrap();
+        let rep = merge::resolve(&m.engine, &lock, &[PathBuf::from(path)]).unwrap();
+        assert!(rep.resolutions.is_empty(), "{rep:?}");
+        reports.insert(format!("{:?}", rep.conflicts));
+        if std::env::var("RUNES_C3W4_DUMP").is_ok() {
+            eprintln!(
+                "=== order {:?}\n{text}",
+                order
+                    .iter()
+                    .map(|h| h.to_string()[..8].to_string())
+                    .collect::<Vec<_>>()
+            );
+            for e in testing::graph_edges(&m.engine, Path::new(path)).unwrap() {
+                eprintln!("  {e}");
+            }
+        }
+        seen.insert(canonical(&text));
+    }
+    assert_eq!(
+        reports.len(),
+        1,
+        "both replicas report the same: {reports:#?}"
+    );
+    assert_eq!(
+        seen.len(),
+        2,
+        "rn-c3w case 4 is gone: both apply orders draw the same conflict"
     );
 }

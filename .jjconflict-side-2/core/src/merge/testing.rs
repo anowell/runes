@@ -269,3 +269,77 @@ pub fn tamper(engine: &Engine, h: ChangeHash) -> Result<ChangeHash> {
     )?;
     Ok(raw::change_hash(saved))
 }
+
+/// Change `h` in Pijul's text format (to read a minimised repro).
+pub fn change_text(engine: &Engine, h: ChangeHash) -> Result<String> {
+    use pc::changestore::ChangeStore;
+    let hash = raw::pijul_hash(h);
+    let c = engine
+        .raw_changes()
+        .get_change(&hash)
+        .map_err(|e| Error::new(format!("{e:?}")))?;
+    let mut out = Vec::new();
+    c.write(engine.raw_changes(), Some(hash), true, &mut out)
+        .map_err(|e| Error::new(format!("{e:?}")))?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Every edge of the file's graph reachable from its inode, deleted edges
+/// included, one per line in replica-independent terms
+/// (`<change8>[start..end] -FLAGS-> <change8>[start..end] by <change8>`),
+/// sorted: two replicas' graphs compare line by line.
+pub fn graph_edges(engine: &Engine, path: &Path) -> Result<Vec<String>> {
+    use pc::{ChannelTxnT, EdgeFlags, GraphTxnT, Vertex};
+    let (txn, channel) = engine.raw_txn()?;
+    let Some(v0) = Engine::raw_file_vertex(&txn, &raw::raw_internal(path)?)? else {
+        return Ok(Vec::new());
+    };
+    let view = View::new(engine.raw_changes(), &txn, &channel);
+    let name = |c: pc::ChangeId| -> Result<String> {
+        Ok(match view.ext(c)? {
+            Some(h) => super::graph::b32(&h)[..8].to_string(),
+            None => "root".to_string(),
+        })
+    };
+    let show = |v: Vertex<pc::ChangeId>| -> Result<String> {
+        Ok(format!(
+            "{}[{}..{}]",
+            name(v.change)?,
+            v.start.0.as_u64(),
+            v.end.0.as_u64()
+        ))
+    };
+    let t = txn.read();
+    let ch = channel.read();
+    let graph = t.graph(&*ch);
+    let start = *e!("graph", t.find_block(graph, v0))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![start];
+    let mut out = Vec::new();
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        for edge in e!(
+            "graph",
+            pc::pristine::iter_adjacent(&*t, graph, v, EdgeFlags::empty(), EdgeFlags::all())
+        )? {
+            let edge = e!("graph", edge)?;
+            if edge.flag().contains(EdgeFlags::PARENT) {
+                continue;
+            }
+            let dest = *e!("graph", t.find_block(graph, edge.dest()))?;
+            out.push(format!(
+                "{} -{:?}-> {} by {}",
+                show(v)?,
+                edge.flag(),
+                show(dest)?,
+                name(edge.introduced_by())?
+            ));
+            stack.push(dest);
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
