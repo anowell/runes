@@ -106,12 +106,30 @@ fn find_root_line_index(fm_lines: &[String]) -> Option<usize> {
     fm_lines.iter().position(|line| !line.trim().is_empty())
 }
 
+/// The root node: the frontmatter's first node, a kind (a bare identifier,
+/// not indented) whose first argument is the quoted rune id. A field placed
+/// above it (`  status "todo"`, as a merge can draw one) is not taken for
+/// the root: the frontmatter is invalid, and the file is reported so, with
+/// the id its name gives.
 fn parse_root_line(line: &str, doc: &mut RuneDoc) -> Result<()> {
     let trimmed = line.trim();
-    let mut parts = trimmed.split_whitespace();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
     let kind = parts
         .next()
         .ok_or_else(|| Error::new("frontmatter missing root node kind"))?;
+    let arg = parts.next().unwrap_or("").trim_start();
+    let is_ident = kind
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+        && kind
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if line.starts_with(char::is_whitespace) || !is_ident || !arg.starts_with('"') {
+        return Err(Error::new(format!(
+            "frontmatter must start with the root node (`<kind> \"<id>\" {{`), not `{trimmed}`"
+        )));
+    }
     doc.kind = kind.to_string();
     if let Some(id_value) = extract_first_quoted_value(trimmed) {
         doc.id = id_value;
@@ -552,6 +570,21 @@ mod tests {
         path.push(format!("runes-test-doc-{}-{unique}.md", std::process::id()));
         fs::write(&path, contents).expect("write temp doc");
         path
+    }
+
+    /// A field drawn above the root line is not the root: no rune with id
+    /// `todo` (review of rn-ghj, `list` showed one).
+    #[test]
+    fn field_above_the_root_line_is_invalid_not_the_root() {
+        let text =
+            "---\n  status \"todo\"\ntask \"proj-abcde\" {\n  labels \"x\"\n}\n---\n\n# T\n";
+        let err = parse_doc_text(text, Path::new("proj/0bd/abcde--t.md")).unwrap_err();
+        assert!(err.to_string().contains("root node"), "{err}");
+        let ok = "---\ntask \"proj-abcde\" {\n  status \"todo\"\n}\n---\n\n# T\n";
+        let doc = parse_doc_text(ok, Path::new("proj/0bd/abcde--t.md")).unwrap();
+        assert_eq!((doc.kind.as_str(), doc.id.as_str()), ("task", "proj-abcde"));
+        let entry = crate::index::scan::entry("proj/0bd/abcde--t.md", text);
+        assert_eq!(entry.id, "proj-abcde");
     }
 
     #[test]

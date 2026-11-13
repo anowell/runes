@@ -1454,7 +1454,9 @@ fn mass_touch_updates_stats_and_keeps_flags() {
     assert_eq!(counts["index-recorded-reads"], 0);
     let want: BTreeSet<String> = ids[..2].iter().cloned().collect();
     assert_eq!(modified_ids(&listing), want);
-    let row = s.row(&[], &ids[1]).unwrap();
+    // Every row: ids[1]'s file time is an hour back, so on a 50-row page of
+    // 61 it can fall off (rows tied on time are ordered by id).
+    let row = s.row(&["--all"], &ids[1]).unwrap();
     assert_eq!(row["title"], "Restored bulk 1");
     let mut after = touched(&s);
     after.remove(&ids[1]);
