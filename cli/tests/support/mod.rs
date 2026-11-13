@@ -106,9 +106,12 @@ impl TestEnv {
             .env("RUNES_TEST_GUARD", "1")
     }
 
+    /// `program` under this environment, run from the temp home unless the
+    /// test picks another directory: inheriting the cargo working directory
+    /// would let a `.runes/config.kdl` in the checkout leak into the test.
     pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut cmd = Command::new(program);
-        self.apply(&mut cmd);
+        self.apply(&mut cmd).current_dir(&self.home);
         cmd
     }
 
