@@ -23,7 +23,8 @@
 //! - **Duplicate ids** (one id at two paths at once): the copies are one
 //!   rune left at two paths (a stale copy, the usual result of a rename that
 //!   did not delete the old file) unless their kinds differ or both copies
-//!   are edited after the second appeared; then they are distinct runes and
+//!   are edited after the second appeared, or only the older copy is and
+//!   the newer one's text differs (it would be lost); then they are distinct runes and
 //!   the later one gets a new id (allocated like `runes new`), with its own
 //!   references rewritten. Of a stale pair, the copy edited later is the
 //!   rune (else the newer path); the other is dropped.
@@ -662,7 +663,17 @@ impl Planner {
                     .iter()
                     .any(|p| events.edited_after(p, at));
                 let this_edited = events.edited_after(&ch.path, at);
-                let distinct = self.keys[existing].kind != kind || (others_edited && this_edited);
+                // Only the older copy goes on: this copy's text would be
+                // dropped, so it is a rune of its own unless Pijul already
+                // holds that text (rn-uf6 review H1).
+                let text_lost = others_edited
+                    && !this_edited
+                    && self.keys[existing]
+                        .pijul
+                        .as_ref()
+                        .is_none_or(|(_, held)| held.blob != blob);
+                let distinct =
+                    self.keys[existing].kind != kind || (others_edited && this_edited) || text_lost;
                 if distinct {
                     let project = id
                         .split_once('-')

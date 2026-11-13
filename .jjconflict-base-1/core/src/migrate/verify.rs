@@ -6,8 +6,10 @@
 //!   the same bytes: other files at the same path, runes by id in a bucket
 //!   (bytes equal once an `archived #true` line is removed, for runes that
 //!   were under `_archive/`; with the new id for runes given one). A
-//!   duplicate id must match one of its copies; the others are counted as
-//!   dropped. No other files, and no id at two paths.
+//!   duplicate id must match one of its copies; the others are dropped,
+//!   and each dropped copy's text must be one Pijul recorded for that rune
+//!   at some change (else it would be lost). No other files, and no id at
+//!   two paths.
 //! - **Changes**: one change per replayed commit, in order, with its date,
 //!   message and authors; the rest are Runes' fixed-content changes.
 //! - **History**: per rune, as many changes as jj commits that touched it
@@ -142,7 +144,8 @@ pub fn verify(jj: &JjStore, engine: &Engine, expect: &Expect) -> Result<Report> 
     }
     let (pijul_runes, dropped) =
         compare_tree("", &jj_files, &recorded, epoch, expect.reids, &mut report);
-    report.dropped_copies = dropped;
+    report.dropped_copies = dropped.len();
+    check_dropped(engine, &dropped, &pijul_runes, &mut report)?;
     report.runes = pijul_runes.len();
     report.other_files = recorded.len() - pijul_runes.len();
 
@@ -304,9 +307,15 @@ pub fn verify(jj: &JjStore, engine: &Engine, expect: &Expect) -> Result<Report> 
     Ok(report)
 }
 
+/// A jj copy of a rune that the Pijul tree does not hold: id, jj path,
+/// bytes.
+type Dropped = (String, String, Vec<u8>);
+
+/// The Pijul tree's runes: id -> (path, bytes).
+type PijulRunes = BTreeMap<String, (String, Vec<u8>)>;
+
 /// The tree comparison of one point in history (`label` names it in
-/// failures). Returns the Pijul runes by id, and how many jj copies were
-/// dropped.
+/// failures). Returns the Pijul runes by id, and the jj copies dropped.
 fn compare_tree(
     label: &str,
     jj_files: &BTreeMap<String, Vec<u8>>,
@@ -314,7 +323,7 @@ fn compare_tree(
     epoch: i16,
     reids: &[(String, String)],
     report: &mut Report,
-) -> (BTreeMap<String, (String, Vec<u8>)>, usize) {
+) -> (PijulRunes, Vec<Dropped>) {
     let new_ids: HashMap<&str, &str> = reids
         .iter()
         .map(|(o, n)| (n.as_str(), o.as_str()))
@@ -360,9 +369,9 @@ fn compare_tree(
             report.fail(format!("{label}{path} is missing"));
         }
     }
-    let mut dropped = 0;
+    let mut dropped = Vec::new();
     for (id, copies) in &jj_runes {
-        let mut matched = 0;
+        let mut matched: BTreeSet<&str> = BTreeSet::new();
         let mut ids = vec![(id.as_str(), None)];
         for (old, new) in reids {
             if old == id {
@@ -381,7 +390,7 @@ fn compare_tree(
                 .find(|(jpath, jbytes)| same_text(pbytes, jpath, jbytes, reid))
             {
                 Some((jpath, _)) => {
-                    matched += 1;
+                    matched.insert(jpath.as_str());
                     // Same name, once the bucket is taken out of the path.
                     let mut parts: Vec<&str> = ppath.split('/').collect();
                     parts.remove(1);
@@ -407,7 +416,11 @@ fn compare_tree(
                 None => report.fail(format!("{label}{pid} differs from every jj copy of {id}")),
             }
         }
-        dropped += copies.len().saturating_sub(matched);
+        for (jpath, bytes) in copies {
+            if !matched.contains(jpath.as_str()) {
+                dropped.push((id.clone(), jpath.clone(), (*bytes).clone()));
+            }
+        }
     }
     for id in pijul_runes.keys() {
         if !jj_runes.contains_key(id) && !new_ids.contains_key(id.as_str()) {
@@ -415,6 +428,42 @@ fn compare_tree(
         }
     }
     (pijul_runes, dropped)
+}
+
+/// Each dropped copy's text must be one that Pijul recorded for its rune
+/// (ignoring the `archived` flag): a copy is dropped only as a stale
+/// duplicate of text the rune's history already holds, never as the one
+/// place some text lives (rn-uf6 review H1).
+fn check_dropped(
+    engine: &Engine,
+    dropped: &[Dropped],
+    pijul_runes: &PijulRunes,
+    report: &mut Report,
+) -> Result<()> {
+    let mut versions: HashMap<&str, Vec<Vec<u8>>> = HashMap::new();
+    for (id, jpath, bytes) in dropped {
+        let Some((ppath, _)) = pijul_runes.get(id) else {
+            report.fail(format!(
+                "{id}: the copy at {jpath} is dropped and no copy is kept"
+            ));
+            continue;
+        };
+        if !versions.contains_key(ppath.as_str()) {
+            let texts = engine
+                .file_versions(Path::new(ppath), usize::MAX)?
+                .into_iter()
+                .filter_map(|(_, text)| text)
+                .map(|text| unarchive(text.as_bytes()).0)
+                .collect();
+            versions.insert(ppath.as_str(), texts);
+        }
+        if !versions[ppath.as_str()].iter().any(|v| v == bytes) {
+            report.fail(format!(
+                "{id}: the copy at {jpath} is dropped, and its text is in no change of {ppath}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A scratch directory beside the store.
@@ -550,4 +599,57 @@ fn check_clone(
     })();
     let _ = std::fs::remove_dir_all(&dest);
     result.map_err(|e| Error::new(format!("clone check: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_dropped, Report};
+    use crate::engine::{Author, ChangeMeta, Engine, StoreId};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    /// rn-uf6 review H1: a dropped copy passes only if its text is one the
+    /// kept rune recorded at some change.
+    #[test]
+    fn dropped_copy_text_must_be_recorded() {
+        let mut bytes = [0u8; 8];
+        crate::engine::os_random(&mut bytes).unwrap();
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let root = std::env::temp_dir().join(format!("runes-verify-dropped-{hex}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = Engine::init_with_id(&root, &StoreId::new([7; 32], 2026)).unwrap();
+        let lock = engine.lock_write().unwrap();
+        let path = "rn/031/abc--a.md";
+        crate::layout::prepare(&engine, &lock, std::path::Path::new(path)).unwrap();
+        let meta = ChangeMeta {
+            message: "edit".into(),
+            authors: vec![Author::new("Ann", "ann@example.com")],
+            batch: None,
+        };
+        for (i, text) in ["v1\n", "v2\n"].iter().enumerate() {
+            std::fs::write(root.join(path), text).unwrap();
+            engine
+                .record_dated(
+                    &lock,
+                    &[PathBuf::from(path)],
+                    &meta,
+                    1_772_359_200 + i as i64,
+                )
+                .unwrap();
+        }
+        drop(lock);
+        let kept: BTreeMap<String, (String, Vec<u8>)> =
+            [("rn-abc".into(), (path.into(), b"v2\n".to_vec()))].into();
+        let dropped = |text: &[u8]| vec![("rn-abc".into(), "rn/abc--b.md".into(), text.to_vec())];
+
+        let mut report = Report::default();
+        check_dropped(&engine, &dropped(b"v1\n"), &kept, &mut report).unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+
+        let mut report = Report::default();
+        check_dropped(&engine, &dropped(b"never recorded\n"), &kept, &mut report).unwrap();
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+        assert!(report.failures[0].contains("in no change"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -634,6 +634,41 @@ fn migrate_duplicate_id_stale_copy() {
     assert_eq!(history_len(&home, "rn/031/abc--new.md"), 3);
 }
 
+/// rn-uf6 review H1: a newer copy with text of its own, while only the
+/// older copy is edited afterwards, is not a stale copy: dropping it would
+/// lose its text. It is kept as a rune of its own (a new id).
+#[test]
+fn migrate_newer_copy_with_its_own_text_is_kept() {
+    let home = Home::new("newer-copy");
+    let mut jj = JjBuilder::init(&home.store()).unwrap();
+    jj.commit(
+        ANN,
+        T0,
+        "new",
+        &[("rn/abc--old.md", Some(&rune("task", "rn-abc", "Old", "x")))],
+    )
+    .unwrap();
+    let fresh = rune("task", "rn-abc", "New", "only here");
+    jj.commit(ANN, T0 + 1, "copy", &[("rn/abc--new.md", Some(&fresh))])
+        .unwrap();
+    jj.commit(
+        ANN,
+        T0 + 2,
+        "edit old",
+        &[("rn/abc--old.md", Some(&rune("task", "rn-abc", "Old", "y")))],
+    )
+    .unwrap();
+    jj.finish().unwrap();
+    let report = migrate(&home, Opts::default()).unwrap().verify.unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(report.dropped_copies, 0);
+    let all = files(&home);
+    let names: Vec<&str> = all.keys().map(String::as_str).collect();
+    assert_eq!(names, vec!["rn/031/abc--old.md", "rn/031/new01--new.md"]);
+    let kept = String::from_utf8(all["rn/031/new01--new.md"].clone()).unwrap();
+    assert!(kept.contains("only here"), "{kept}");
+}
+
 #[test]
 fn migrate_duplicate_id_distinct_runes() {
     let home = Home::new("distinct");
@@ -1040,12 +1075,24 @@ fn plan_classifies_duplicates() {
     let plan = plan::plan(&commits, &Mem, &mut alloc).unwrap();
     assert_eq!(plan.duplicates[0].class, DuplicateClass::StaleCopy);
     assert_eq!(plan.stale_paths(), vec!["rn/abc--a.md".to_string()]);
-    // Only the old copy edited later: the old copy is the rune.
+    // Only the old copy edited later, the new one a byte-for-byte copy:
+    // the old copy is the rune, the new one stale (its text is recorded).
+    let a0 = rune("task", "rn-abc", "A", "");
     let commits = vec![
+        commit(0, vec![add("rn/abc--a.md", &a0)]),
+        commit(1, vec![add("rn/abc--b.md", &a0)]),
         commit(
-            0,
-            vec![add("rn/abc--a.md", &rune("task", "rn-abc", "A", ""))],
+            2,
+            vec![add("rn/abc--a.md", &rune("task", "rn-abc", "A", "more"))],
         ),
+    ];
+    let plan = plan::plan(&commits, &Mem, &mut alloc).unwrap();
+    assert_eq!(plan.duplicates[0].class, DuplicateClass::StaleCopy);
+    assert_eq!(plan.stale_paths(), vec!["rn/abc--b.md".to_string()]);
+    // Only the old copy edited later, the new one with text of its own:
+    // dropping it would lose that text, so two runes (review H1).
+    let commits = vec![
+        commit(0, vec![add("rn/abc--a.md", &a0)]),
         commit(
             1,
             vec![add("rn/abc--b.md", &rune("task", "rn-abc", "B", ""))],
@@ -1056,5 +1103,9 @@ fn plan_classifies_duplicates() {
         ),
     ];
     let plan = plan::plan(&commits, &Mem, &mut alloc).unwrap();
-    assert_eq!(plan.stale_paths(), vec!["rn/abc--b.md".to_string()]);
+    assert!(matches!(
+        plan.duplicates[0].class,
+        DuplicateClass::Distinct { .. }
+    ));
+    assert!(plan.stale_paths().is_empty());
 }
