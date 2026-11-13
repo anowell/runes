@@ -238,3 +238,25 @@ fn a_truncated_change_file_never_panics_any_command() {
     }
     store_still_works(&b, &ids[..1]);
 }
+
+/// After a pull repairs a change file, what the index read from the damaged
+/// file (its authors) is read again: `show` names the author without an
+/// index rebuild.
+#[test]
+fn a_repaired_change_shows_its_author_without_a_rebuild() {
+    let (_a, b, ids) = setup("dmg-author");
+    // The clone's index has caught up before the damage.
+    let before = b.json(&["show", &ids[0]])["createdBy"].clone();
+    assert!(before.to_string().contains("test@runes.dev"), "{before}");
+    let (_hash, file) = creation(&b, &ids[0]);
+    fs::remove_file(&file).unwrap();
+    // A fresh index reads the change while it is damaged.
+    let index = b.env.runes_home().join("cache").join("s.index.sqlite");
+    let _ = fs::remove_file(&index);
+    b.ok(&["list", "--project", "s:demo"]);
+    let damaged = b.json(&["show", &ids[0]])["createdBy"].clone();
+    let pulled = b.json(&["pull"]);
+    assert!(pulled["repaired"].as_u64().unwrap() >= 1, "{pulled}");
+    let after = b.json(&["show", &ids[0]])["createdBy"].clone();
+    assert_eq!(after, before, "while damaged: {damaged}");
+}

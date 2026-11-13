@@ -1765,17 +1765,29 @@ impl Engine {
     /// Note files left in conflict by an apply, so that every later read
     /// reports them ([`Engine::standing_conflicts`]), not only the exchange
     /// that made them.
+    /// Files listed before that no longer hold a conflict are dropped from
+    /// the list here, under the write lock.
     fn note_conflicts(&self, _lock: &WriteLock, paths: &[PathBuf]) -> Result<()> {
-        if paths.is_empty() {
-            return Ok(());
-        }
         let file = super::dot_dir(&self.root).join(CONFLICTS);
-        let mut all: BTreeSet<String> = fs::read_to_string(&file)
+        let listed: Vec<PathBuf> = fs::read_to_string(&file)
             .unwrap_or_default()
             .lines()
-            .map(str::to_string)
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if paths.is_empty() && listed.is_empty() {
+            return Ok(());
+        }
+        let mut all: BTreeSet<String> = self
+            .conflicted(Some(&listed))?
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
             .collect();
         all.extend(paths.iter().map(|p| p.to_string_lossy().into_owned()));
+        if all.is_empty() {
+            let _ = fs::remove_file(&file);
+            return Ok(());
+        }
         write_lines(&file, &all)
     }
 

@@ -2,7 +2,8 @@
 //! `serve --stdio` (rn-esd). Exit codes for pull, push and sync: 0 done and
 //! clean; 3 done, with conflicts left (here, or reported by the remote);
 //! 1 failure (the report says what did succeed), or, when the cause can be
-//! told: 4 the remote cannot be reached (ssh failed), 5 the far side has no
+//! told: 4 the remote cannot be reached (ssh failed, or no store at its
+//! path), 5 the far side has no
 //! `runes`, 6 the peer speaks another protocol version or holds another
 //! store, 7 the peer closed the connection, 8 the store has no remote.
 //! 2 is a usage error, as for every command (docs/schema.md, JSON output).
@@ -42,7 +43,7 @@ pub fn error_kind(msg: &str) -> (&'static str, i32) {
     let has = |s: &str| msg.contains(s);
     if has(NO_REMOTE) {
         ("no-remote", EXIT_NO_REMOTE)
-    } else if has("cannot reach the remote") {
+    } else if has("cannot reach the remote") || has("no runes store at") {
         ("unreachable", EXIT_UNREACHABLE)
     } else if has("the far side has no runes") {
         ("no-remote-runes", EXIT_NO_REMOTE_RUNES)
@@ -253,6 +254,13 @@ fn do_pull(store: &Store, url: &str, remote: &str, report: &mut Report) -> Resul
     } = exchange::pull(&engine, peer.as_mut(), remote)?;
     report.pulled += fetched;
     report.repaired += repaired;
+    // The index read the damaged files as they were (no authors, no time);
+    // a repair is rare, so the index is rebuilt rather than patched.
+    if repaired > 0 {
+        if let Err(e) = runes_core::cache::rebuild_cache(store) {
+            eprintln!("note: the index was not rebuilt after the repair ({e}); `runes store doctor {}` rebuilds it", store.name);
+        }
+    }
     report.conflicts.extend(labels(&outcome.conflicts));
     report.drafts.extend(labels(&outcome.applied.drafts_kept));
     let merge = &outcome.applied.merge;
