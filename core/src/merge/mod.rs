@@ -643,7 +643,7 @@ pub fn rebuild(engine: &Engine, change: ChangeHash) -> Result<ChangeHash> {
                 "{change} was made by merge protocol v{version}; this build rebuilds v{PROTOCOL_VERSION}"
             )));
         }
-        rebuild_resolution(engine, &c, &kind)?
+        rebuild_resolution(engine, &c, &kind, None)?
     } else {
         return Err(Error::new(format!(
             "{change} is not a change Runes builds ({msg:?})"
@@ -672,7 +672,53 @@ pub fn verify(engine: &Engine, change: ChangeHash) -> Result<()> {
     }
 }
 
-fn rebuild_resolution(engine: &Engine, c: &pc::change::Change, kind: &str) -> Result<Hash> {
+/// Test support (rn-c3w case 6): rebuild resolution `change` applying its
+/// inputs, with everything they depend on, in this store's log order
+/// rather than the declared order. Equal to `change` while [`rebuild`]
+/// differs means the inputs alone draw the file differently by apply
+/// order: pijul-core, not the resolver.
+#[doc(hidden)]
+pub fn rebuild_in_log_order(engine: &Engine, change: ChangeHash) -> Result<ChangeHash> {
+    let c = e!(
+        "read change",
+        engine.raw_changes().get_change(&raw::pijul_hash(change))
+    )?;
+    let (kind, _) = build::parse_message(&c.header.message)
+        .ok_or_else(|| Error::new(format!("{change} is not a resolution")))?;
+    let mut need: std::collections::BTreeSet<Hash> = Default::default();
+    let mut stack: Vec<Hash> = c
+        .dependencies
+        .iter()
+        .chain(&c.extra_known)
+        .copied()
+        .collect();
+    while let Some(h) = stack.pop() {
+        if need.insert(h) {
+            let d = e!("read change", engine.raw_changes().get_change(&h))?;
+            stack.extend(d.dependencies.iter().copied());
+        }
+    }
+    let order: Vec<Hash> = testing::log(engine)?
+        .into_iter()
+        .map(raw::pijul_hash)
+        .filter(|h| need.contains(h))
+        .collect();
+    Ok(raw::change_hash(rebuild_resolution(
+        engine,
+        &c,
+        &kind,
+        Some(&order),
+    )?))
+}
+
+/// `order`: apply exactly these, one by one, instead of the declared
+/// inputs recursively.
+fn rebuild_resolution(
+    engine: &Engine,
+    c: &pc::change::Change,
+    kind: &str,
+    order: Option<&[Hash]>,
+) -> Result<Hash> {
     let mut inode = None;
     for hunk in &c.changes {
         for a in hunk.iter() {
@@ -690,12 +736,25 @@ fn rebuild_resolution(engine: &Engine, c: &pc::change::Change, kind: &str) -> Re
         txn.write()
             .open_or_create_channel(&pc::small_string::SmallString::from_str("runes-rebuild"))
     )?;
-    for d in c.dependencies.iter().chain(&c.extra_known) {
-        e!(
-            "apply an input",
-            txn.write()
-                .apply_change_rec(engine.raw_changes(), &mut *scratch.write(), d)
-        )?;
+    match order {
+        Some(order) => {
+            for d in order {
+                e!(
+                    "apply an input",
+                    txn.write()
+                        .apply_change(engine.raw_changes(), &mut *scratch.write(), d)
+                )?;
+            }
+        }
+        None => {
+            for d in c.dependencies.iter().chain(&c.extra_known) {
+                e!(
+                    "apply an input",
+                    txn.write()
+                        .apply_change_rec(engine.raw_changes(), &mut *scratch.write(), d)
+                )?;
+            }
+        }
     }
     let view = View::new(engine.raw_changes(), &txn, &scratch);
     let owner = inode

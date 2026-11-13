@@ -1252,6 +1252,32 @@ impl Trial {
             }
             let fresh_report = summarize(&rep, &self.unsure());
             if fresh_report != reports[0] {
+                // A fresh replica whose bytes differ reports differently:
+                // that is the divergence (as between replicas, above).
+                let (differ, detail) = compare(
+                    &[&self.rs[0], &fresh],
+                    &self.renamed,
+                    &self.unsure(),
+                    &mut self.symptoms,
+                )?;
+                let files: BTreeSet<String> = fresh_report
+                    .iter()
+                    .chain(&reports[0])
+                    .map(|c| c.0.clone())
+                    .collect();
+                if !differ.is_empty() && files.is_subset(&differ) {
+                    for s in self.symptoms.values_mut() {
+                        s.remove(&Symptom::VisibleDeletionConflictByOrder);
+                    }
+                    return Ok(Some(self.failure(
+                        FailureKind::FreshDiffers,
+                        differ,
+                        format!(
+                            "{detail}a fresh replica reports {fresh_report:#?}\nr0 reports {:#?}",
+                            reports[0]
+                        ),
+                    )));
+                }
                 let files = fresh_report
                     .iter()
                     .chain(&reports[0])
@@ -1315,10 +1341,24 @@ impl Trial {
             if info.message.starts_with("runes: ") {
                 self.stat("rebuilt");
                 if let Err(e) = merge::verify(&self.rs[0].engine, h) {
+                    let files: BTreeSet<String> = info.paths.iter().map(|p| file_key(p)).collect();
+                    // rn-c3w case 6: the same inputs, applied in this
+                    // replica's log order, rebuild the resolution: the
+                    // inputs alone draw the file differently by apply order.
+                    let by_order =
+                        merge::rebuild_in_log_order(&self.rs[0].engine, h).ok() == Some(h);
+                    if by_order {
+                        for f in &files {
+                            self.symptoms
+                                .entry(f.clone())
+                                .or_default()
+                                .insert(Symptom::ResolutionInputsDrawnByApplyOrder);
+                        }
+                    }
                     return Ok(Some(self.failure(
                         FailureKind::RebuildMismatch,
-                        BTreeSet::new(),
-                        format!("{}: {e}", info.message),
+                        files,
+                        format!("{}: {e} (rebuilds in log order: {by_order})", info.message),
                     )));
                 }
             }
@@ -1528,6 +1568,40 @@ fn trial_replays_identically() {
                     first_difference(&ha, &hb)
                 );
             }
+        }
+    }
+}
+
+/// The soak's unknowns (rn-ghj review), replayed: 0xc1a55028 ("a refused
+/// amend changed the store", a re-rendered name conflict) now passes;
+/// 0x50a20074 (NotSettled: a fresh replica reported a deletion conflict
+/// the replicas did not have) is rn-c3w bug 2, judged on the bytes before
+/// the reports; 0xc1a55165 (RebuildMismatch) is rn-c3w case 6.
+#[test]
+fn soak_unknowns_replay_as_classified() {
+    for (seed, want) in [
+        (0xc1a5_5028u64, None),
+        (0x50a2_0074, Some("rn-c3w/2")),
+        (0xc1a5_5165, Some("rn-c3w/6")),
+    ] {
+        let mut stats = BTreeMap::new();
+        let k = 3 + (seed % 2) as usize;
+        let got = match trial(seed, k, 40, false, &mut stats) {
+            Ok(None) => None,
+            Ok(Some((f, _))) => Some(classify(&f).map_or_else(
+                || format!("unknown {:?} {:?}: {}", f.kind, f.files, f.detail),
+                |b| b.id.to_string(),
+            )),
+            Err((e, _)) => Some(format!("error {e}")),
+        };
+        // 0xc1a55028 renames concurrently: a known failure is acceptable
+        // there, never an unknown one.
+        if want.is_none() {
+            if let Some(g) = &got {
+                assert!(g.starts_with("rn-c3w/"), "0x{seed:x}: {g}");
+            }
+        } else {
+            assert_eq!(got.as_deref(), want, "0x{seed:x}");
         }
     }
 }

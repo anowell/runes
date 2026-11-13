@@ -27,6 +27,14 @@ pub enum FailureKind {
     RebuildMismatch,
     /// The engine or a resolver errored.
     Error,
+    /// A line a person wrote in an unrecorded draft is gone from the file
+    /// (CLI sync fuzz).
+    DraftLost,
+    /// The index after catch-up lists or shows runes differently from a
+    /// cold rebuild of it (CLI sync fuzz).
+    IndexDiffersFromRebuild,
+    /// A command failed that must succeed (CLI sync fuzz).
+    CommandFailed,
 }
 
 /// An rn-c3w symptom seen on a file.
@@ -45,6 +53,11 @@ pub enum Symptom {
     /// Case 4: same changes, the file drawn differently by apply order with
     /// a deletion conflict, and the conflict visible on every replica.
     VisibleDeletionConflictByOrder,
+    /// Case 6: a Runes resolution does not rebuild from its declared
+    /// inputs in the declared order, but does from the same inputs in the
+    /// replica's log order: the inputs draw the file differently by apply
+    /// order.
+    ResolutionInputsDrawnByApplyOrder,
 }
 
 #[derive(Clone, Debug)]
@@ -120,11 +133,19 @@ pub const KNOWN_BUGS: &[KnownBug] = &[
         kinds: &[FailureKind::Divergence, FailureKind::FreshDiffers],
         after_prose_resolution: false,
     },
+    KnownBug {
+        id: "rn-c3w/6",
+        summary: "a resolution rebuilds from its inputs only in the replica's apply order",
+        symptom: Symptom::ResolutionInputsDrawnByApplyOrder,
+        kinds: &[FailureKind::RebuildMismatch],
+        after_prose_resolution: true,
+    },
 ];
 
 /// The known bug a failure is, if (a) a person recorded a prose resolution,
 /// (b) every file involved is one they resolved, and (c) one of those files
-/// shows the bug's symptom. Never for errors or rebuild mismatches.
+/// shows the bug's symptom. Never for errors; a rebuild mismatch only as
+/// case 6 (rebuilt in the replica's log order).
 ///
 /// Case 4 needs no prose resolution, but every file involved must show its
 /// symptom (a deletion conflict drawn by apply order, visible on every
