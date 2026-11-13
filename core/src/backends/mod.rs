@@ -22,6 +22,10 @@ use pijul::{
     pijul_sdk_sync, pijul_sdk_uncommitted_rune_paths,
 };
 
+/// The engine stores are written with. Benchmark fixtures are cached per
+/// engine version, so bump it with the dependency.
+pub const ENGINE_VERSION: &str = "libpijul-1.0.0-beta.11";
+
 /// A structured log entry from the backend.
 #[derive(Clone, Debug)]
 pub struct LogEntry {

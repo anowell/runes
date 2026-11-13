@@ -42,6 +42,17 @@ pub fn parse_full_id(id: &str) -> Result<ParsedId> {
     })
 }
 
+/// File name of a rune: `<short>--<slug>.md`.
+pub fn rune_file_name(short: &str, title: &str) -> String {
+    format!("{short}--{}.md", slugify(title))
+}
+
+/// Where a new top-level rune lives, relative to the store root. The one
+/// placement rule shared by the CLI and the benchmark fixtures.
+pub fn rune_relpath(project: &str, short: &str, title: &str) -> PathBuf {
+    Path::new(project).join(rune_file_name(short, title))
+}
+
 pub fn slugify(title: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;

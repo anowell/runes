@@ -10,7 +10,7 @@ use runes_core::identity::{Identity, Mailmap, UserDisplay, MAILMAP_FILE};
 use runes_core::model::{
     discover_project_docs, ensure_title, has_frontmatter, new_milestone_doc, new_rune_doc,
     next_short_id, parse_doc, parse_doc_text, parse_full_id, render_doc, replace_title,
-    resolve_issue_path, slugify, RuneDoc,
+    resolve_issue_path, rune_file_name, rune_relpath, slugify, RuneDoc,
 };
 use runes_core::paths::{runes_home, user_home};
 use runes_core::schema::{find_kind_template_path, load_kind_template, load_schema};
@@ -1279,7 +1279,7 @@ fn build_commit_message(verb: &str, id: &str, snippets: &[String]) -> String {
 fn reconcile_filename(path: &Path, full_id: &str) -> Result<PathBuf> {
     let doc = parse_doc(path)?;
     let parsed = parse_full_id(full_id)?;
-    let expected_name = format!("{}--{}.md", parsed.short, slugify(&doc.title));
+    let expected_name = rune_file_name(&parsed.short, &doc.title);
     let current_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if current_name == "_milestone.md" || current_name == expected_name {
         return Ok(path.to_path_buf());
@@ -1652,15 +1652,13 @@ fn create_rune(
     if id_exists(&project_root, &full_id)? {
         return Err(Error::new(format!("ID '{full_id}' already exists")));
     }
-    let slug = slugify(title);
-    let parent_dir = if let Some(parent_id) = parent {
-        find_container_dir(&project_root, parent_id)?
+    let path = if let Some(parent_id) = parent {
+        let parent_dir = find_container_dir(&project_root, parent_id)?;
+        ensure_dir(&parent_dir)?;
+        parent_dir.join(rune_file_name(&short, title))
     } else {
-        project_root.clone()
+        store.path.join(rune_relpath(project, &short, title))
     };
-    ensure_dir(&parent_dir)?;
-    let file_name = format!("{short}--{slug}.md");
-    let path = parent_dir.join(&file_name);
     let mut doc = new_rune_doc(&full_id, kind, title, body_template, milestone);
     doc.status = status.to_string();
     doc.labels = labels.to_vec();
