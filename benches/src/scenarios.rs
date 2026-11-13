@@ -11,17 +11,23 @@ use std::time::{Duration, Instant};
 
 /// Every scenario `targets.kdl` may name, in run order.
 pub const NAMES: &[&str] = &[
+    "startup",
+    "engine.open",
     "list.page",
+    "list.fresh",
     "list.all",
     "show.one",
     "search.one-match",
     "search.page-all-match",
     "log.one",
     "diff.one",
+    "diff.revision",
+    "show.revision",
     "new.one",
     "comment.one",
     "commit.one",
     "commit.100",
+    "restore.one",
     "bulk.1000",
     "cache.cold-rebuild",
     "cache.catch-up-1000",
@@ -80,6 +86,15 @@ fn plan(name: &str, spec: &Spec) -> Plan {
     let (a, b, c) = (7, 8, 9);
     match name {
         // `list` has no pagination yet (rn-xzr); its default view stands in.
+        "startup" => Plan::Run {
+            args: args(&["--version"]),
+            prep: Prep::None,
+        },
+        "engine.open" => Plan::Unsupported("no engine layer yet (rn-cjn)"),
+        "list.fresh" => Plan::Unsupported("no --fresh listing yet (rn-xzr)"),
+        "diff.revision" | "show.revision" | "restore.one" => {
+            Plan::Unsupported("revision reads through the engine (rn-cjn)")
+        }
         "list.page" => Plan::Run {
             args: args(&["list"]),
             prep: Prep::None,
@@ -247,10 +262,12 @@ impl Bench {
     /// it left unrecorded and age every rune's mtime.
     pub fn reset(&self) -> Result<(), String> {
         self.runes(&["commit", "--store", STORE_NAME])?;
-        age_runes(&self.store).map_err(|e| e.to_string())
+        age_runes(&self.store).map(|_| ())
     }
 
-    pub fn run(&self, name: &str) -> Outcome {
+    /// Time `name`. A `gated` scenario always takes [`MEASURED_RUNS`] runs;
+    /// others stop at [`SCENARIO_BUDGET`].
+    pub fn run(&self, name: &str, gated: bool) -> Outcome {
         let (args, prep) = match plan(name, &self.spec) {
             Plan::Unsupported(why) => return Outcome::Unsupported(why.to_string()),
             Plan::Run { args, prep } => (args, prep),
@@ -261,7 +278,7 @@ impl Bench {
             self.timed(&args)
         };
         let failed = |e: RunError| match e {
-            RunError::Failed(why) => Outcome::Unsupported(why),
+            RunError::Failed(why) => Outcome::Errored(why),
             RunError::TimedOut => Outcome::TimedOut {
                 after_ms: RUN_TIMEOUT.as_millis() as f64,
             },
@@ -282,7 +299,7 @@ impl Bench {
                 Ok(ms) => samples.push(ms),
                 Err(e) => return failed(e),
             }
-            if started.elapsed() > SCENARIO_BUDGET {
+            if !gated && started.elapsed() > SCENARIO_BUDGET {
                 break;
             }
         }
@@ -324,20 +341,32 @@ pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Set every rune's mtime an hour back: the steady state of runes nobody
 /// touched lately (as `list-scale.sh` did). Without it, files written in the
-/// same second as their commit look modified to today's cache.
-pub fn age_runes(store: &Path) -> std::io::Result<()> {
+/// same second as their commit look modified to today's cache. Walks the
+/// whole project, so bucketed layouts are aged too; aging nothing is an error.
+pub fn age_runes(store: &Path) -> Result<usize, String> {
     let past = std::time::SystemTime::now() - Duration::from_secs(3600);
-    let project = store.join(PROJECT);
-    for entry in fs::read_dir(project)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            fs::File::options()
-                .write(true)
-                .open(entry.path())?
-                .set_modified(past)?;
+    let mut aged = 0;
+    let mut dirs = vec![store.join(PROJECT)];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file() && entry.path().extension().is_some_and(|e| e == "md") {
+                fs::File::options()
+                    .write(true)
+                    .open(entry.path())
+                    .and_then(|f| f.set_modified(past))
+                    .map_err(|e| e.to_string())?;
+                aged += 1;
+            }
         }
     }
-    Ok(())
+    if aged == 0 {
+        return Err(format!("no runes to age under {}", store.display()));
+    }
+    Ok(aged)
 }
 
 #[cfg(test)]
@@ -350,6 +379,19 @@ mod tests {
         assert_eq!(percentile(&samples, 50.0), 15.0);
         assert_eq!(percentile(&samples, 95.0), 29.0);
         assert_eq!(percentile(&[4.0], 95.0), 4.0);
+    }
+
+    #[test]
+    fn age_runes_walks_buckets_and_refuses_an_empty_store() {
+        let root = std::env::temp_dir().join(format!("runes-age-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bucket = root.join(PROJECT).join("20261112");
+        fs::create_dir_all(&bucket).unwrap();
+        assert!(age_runes(&root).is_err());
+        fs::write(bucket.join("r1--a.md"), "x").unwrap();
+        fs::write(root.join(PROJECT).join("r2--b.md"), "x").unwrap();
+        assert_eq!(age_runes(&root), Ok(2));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

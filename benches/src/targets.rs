@@ -66,8 +66,10 @@ pub enum Outcome {
         p95_ms: f64,
         runs: usize,
     },
-    /// Today's binary cannot run it (missing command, error exit).
+    /// Planned skip: today's code has no command for it (names the package).
     Unsupported(String),
+    /// The scenario ran and failed (error exit, bad setup). Never a skip.
+    Errored(String),
     /// A run exceeded the per-run timeout and was killed.
     TimedOut { after_ms: f64 },
 }
@@ -78,6 +80,8 @@ pub struct Evaluation {
     pub lines: Vec<String>,
     pub gated_failures: usize,
     pub ungated_misses: usize,
+    /// Scenarios that errored, gated or not.
+    pub errors: usize,
 }
 
 impl Evaluation {
@@ -86,13 +90,48 @@ impl Evaluation {
     }
 }
 
-/// Compare outcomes with every target at `tier`.
+/// Fewest measured runs a gated target's p95 may rest on.
+pub const MIN_GATED_RUNS: usize = 30;
+
+/// Whether `scenario` has a gated target at `tier` (the runner then takes the
+/// full number of runs whatever the time budget).
+pub fn is_gated(targets: &[Target], scenario: &str, tier: &str) -> bool {
+    targets
+        .iter()
+        .any(|t| t.gate && t.tier == tier && t.scenario == scenario)
+}
+
+/// Compare outcomes with every target at `tier`. A tier with no targets fails:
+/// a run that checks nothing must not look like a pass.
 pub fn evaluate(
     targets: &[Target],
     outcomes: &BTreeMap<String, Outcome>,
     tier: &str,
 ) -> Evaluation {
     let mut eval = Evaluation::default();
+    if !targets.iter().any(|t| t.tier == tier) {
+        eval.gated_failures += 1;
+        eval.lines.push(format!(
+            "FAIL tier {tier} has no targets: nothing was checked"
+        ));
+    }
+    for target in targets.iter().filter(|t| t.tier != tier && t.gate) {
+        eval.lines.push(format!(
+            "NOT EVALUATED {} at tier {} (gated, owner {}): run that tier",
+            target.scenario, target.tier, target.owner
+        ));
+    }
+    for (name, outcome) in outcomes {
+        if let Outcome::Errored(why) = outcome {
+            if !targets
+                .iter()
+                .any(|t| t.tier == tier && &t.scenario == name)
+            {
+                eval.errors += 1;
+                eval.lines.push(format!("ERROR {name}: {why} (no target)"));
+            }
+        }
+    }
     for target in targets.iter().filter(|t| t.tier == tier) {
         let gate = if target.gate { "gated" } else { "ungated" };
         let line = match (outcomes.get(&target.scenario), target.p95_ms) {
@@ -120,6 +159,30 @@ pub fn evaluate(
                         target.scenario, target.owner
                     )
                 }
+            }
+            (Some(Outcome::Errored(why)), _) => {
+                eval.errors += 1;
+                if target.gate {
+                    eval.gated_failures += 1;
+                    format!(
+                        "FAIL {} errored: {why} (gated, owner {})",
+                        target.scenario, target.owner
+                    )
+                } else {
+                    format!(
+                        "ERROR {} errored: {why} (owner {})",
+                        target.scenario, target.owner
+                    )
+                }
+            }
+            (Some(Outcome::Measured { runs, .. }), Some(_))
+                if target.gate && *runs < MIN_GATED_RUNS =>
+            {
+                eval.gated_failures += 1;
+                format!(
+                    "FAIL {} only {runs} runs, a gated p95 needs {MIN_GATED_RUNS} (owner {})",
+                    target.scenario, target.owner
+                )
             }
             (Some(Outcome::TimedOut { after_ms }), _) => {
                 if target.gate {
@@ -242,6 +305,43 @@ target "pull.100" tier="standard" gate=#false owner="rn-esd"
     }
 
     #[test]
+    fn bench_runner_fails_on_errors_and_thin_samples() {
+        let targets = parse(TARGETS).unwrap();
+        // A gated scenario that errors fails; an ungated one is counted.
+        let outcomes = BTreeMap::from([
+            ("list.page".to_string(), Outcome::Errored("exit 1".into())),
+            ("show.one".to_string(), Outcome::Errored("exit 1".into())),
+        ]);
+        let eval = evaluate(&targets, &outcomes, "standard");
+        assert_eq!(eval.gated_failures, 1, "{:?}", eval.lines);
+        assert_eq!(eval.errors, 2);
+        assert!(eval.lines.iter().any(|l| l.starts_with("ERROR show.one")));
+
+        // A gated p95 from a handful of runs is not evidence.
+        let outcomes = BTreeMap::from([(
+            "list.page".to_string(),
+            Outcome::Measured {
+                p50_ms: 1.0,
+                p95_ms: 1.0,
+                runs: 4,
+            },
+        )]);
+        assert!(!evaluate(&targets, &outcomes, "standard").passed());
+    }
+
+    #[test]
+    fn bench_runner_fails_a_tier_without_targets() {
+        let targets = parse(TARGETS).unwrap();
+        let outcomes = BTreeMap::from([("list.page".to_string(), measured(1.0))]);
+        let eval = evaluate(&targets, &outcomes, "small");
+        assert!(!eval.passed(), "{:?}", eval.lines);
+        assert!(eval
+            .lines
+            .iter()
+            .any(|l| l.starts_with("NOT EVALUATED list.page")));
+    }
+
+    #[test]
     fn repo_targets_file_parses_and_names_every_scenario() {
         let text = include_str!("../targets.kdl");
         let targets = parse(text).unwrap();
@@ -256,5 +356,7 @@ target "pull.100" tier="standard" gate=#false owner="rn-esd"
                 "{target:?}"
             );
         }
+        // `just ci` runs the small tier; it must check something.
+        assert!(targets.iter().any(|t| t.tier == "small" && t.gate));
     }
 }

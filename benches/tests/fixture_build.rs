@@ -3,10 +3,20 @@
 use runes_bench::fixture::{self, Spec};
 use runes_core::backend::BackendAdapter;
 
+/// Removes the test's directory however the test ends.
+struct Cleanup(std::path::PathBuf);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn tiny_fixture_builds_through_core() {
     let root = std::env::temp_dir().join(format!("runes-bench-fixture-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
+    let _cleanup = Cleanup(root.clone());
     // The only test in this binary, so mutating the environment is safe.
     runes_bench::isolate_process(&root.join("home")).unwrap();
 
@@ -34,5 +44,4 @@ fn tiny_fixture_builds_through_core() {
     let again = fixture::ensure(fixture::Tier::Small, &spec, &root.join("fixtures")).unwrap();
     assert!(again.build_secs.is_none());
     assert_eq!(again.store, built.store);
-    let _ = std::fs::remove_dir_all(&root);
 }

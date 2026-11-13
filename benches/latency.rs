@@ -93,6 +93,11 @@ fn run() -> Result<bool, String> {
     let store = home.join(".runes").join("stores").join(STORE_NAME);
     scenarios::copy_tree(&built.store, &store).map_err(|e| format!("copy fixture: {e}"))?;
     scenarios::age_runes(&store).map_err(|e| format!("age fixture: {e}"))?;
+    let targets_path = runes_bench::workspace_root()
+        .join("benches")
+        .join("targets.kdl");
+    let text = std::fs::read_to_string(&targets_path).map_err(|e| e.to_string())?;
+    let all_targets = targets::parse(&text)?;
     let work = home.join("work");
     // A `.runes/` dir makes `work` its own repo root, so `init` writes its
     // local config here and never into an enclosing checkout.
@@ -119,7 +124,10 @@ fn run() -> Result<bool, String> {
         if !args.only.is_empty() && !args.only.iter().any(|o| o == name) {
             continue;
         }
-        let outcome = bench.run(name);
+        let outcome = bench.run(
+            name,
+            targets::is_gated(&all_targets, name, args.tier.name()),
+        );
         match &outcome {
             Outcome::Measured {
                 p50_ms,
@@ -129,6 +137,7 @@ fn run() -> Result<bool, String> {
                 eprintln!("{name:24} p50 {p50_ms:9.1}ms  p95 {p95_ms:9.1}ms  ({runs} runs)")
             }
             Outcome::Unsupported(why) => eprintln!("{name:24} unsupported: {why}"),
+            Outcome::Errored(why) => eprintln!("{name:24} ERROR: {why}"),
             Outcome::TimedOut { after_ms } => {
                 eprintln!("{name:24} timed out after {after_ms:.0}ms")
             }
@@ -139,14 +148,12 @@ fn run() -> Result<bool, String> {
         }
     }
 
-    let targets_path = runes_bench::workspace_root()
-        .join("benches")
-        .join("targets.kdl");
-    let text = std::fs::read_to_string(&targets_path).map_err(|e| e.to_string())?;
-    let all_targets = targets::parse(&text)?;
     let eval = targets::evaluate(&all_targets, &outcomes, args.tier.name());
     for line in &eval.lines {
         println!("{line}");
+    }
+    if eval.errors > 0 {
+        eprintln!("{} scenario(s) errored", eval.errors);
     }
 
     write_results(&target, &args, &built, &binary, &outcomes)?;
@@ -175,6 +182,7 @@ fn write_results(
                     "runs": runs,
                 }),
                 Outcome::Unsupported(why) => serde_json::json!({ "unsupported": why }),
+                Outcome::Errored(why) => serde_json::json!({ "error": why }),
                 Outcome::TimedOut { after_ms } => {
                     serde_json::json!({ "timed_out_after_ms": after_ms })
                 }
@@ -201,7 +209,13 @@ fn write_results(
     });
     let dir = target.join("bench-results");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join("latest.json");
+    // A `--scenario` run is partial: it must not replace the full results.
+    let file = if args.only.is_empty() {
+        "latest.json"
+    } else {
+        "partial.json"
+    };
+    let path = dir.join(file);
     let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     std::fs::write(&path, text + "\n").map_err(|e| e.to_string())?;
     eprintln!("wrote {}", path.display());
