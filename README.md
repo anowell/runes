@@ -345,8 +345,8 @@ path or ssh (the far side runs `runes serve --stdio`; no other server). Each
 change keeps its hash on every replica, and the same changes give the same
 files in any order, apart from known engine defects
 ([docs/framing.md](docs/framing.md#status-of-the-claims)). The ssh transport
-is tested only against a stand-in script, never a real ssh server (Not
-shown). Details, limits and what is measured:
+is tested against a real OpenSSH server on the same machine (Shown); other
+servers and real networks are Not shown. Details, limits and what is measured:
 [docs/exchange-protocol.md](docs/exchange-protocol.md).
 
 ```bash

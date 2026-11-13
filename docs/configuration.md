@@ -272,6 +272,17 @@ Defines a named store:
   the only one. The protocol is in
   [docs/exchange-protocol.md](exchange-protocol.md).
 
+  Over ssh, Runes runs `ssh -o BatchMode=yes [-p <port>] -- <host> runes
+  serve --stdio '<path>'`: the port comes from an `ssh://host:port/…` URL,
+  and everything else (identity, known hosts, user, jump hosts, timeouts)
+  from your ssh configuration. ssh never prompts: a key with a passphrase
+  must be in `ssh-agent`, and a host key must already be in known_hosts
+  (connect once with `ssh` to accept it). Two environment variables
+  override the defaults: `RUNES_SSH` replaces the `ssh` command line (split
+  on spaces; for example `RUNES_SSH="ssh -F /path/to/ssh_config"`; an
+  `-o` option given there comes before Runes' own and wins), and `RUNES_REMOTE_RUNES` the `runes` run on
+  the far side (when it is not on the far side's `PATH`).
+
 ### `new`
 
 Creation defaults applied during `runes new`:

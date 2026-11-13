@@ -15,15 +15,54 @@ shown**.
 - **Local path** (Decided): the client opens the other store in process and
   calls the same request handlers a server would; a push applies under that
   store's own write lock, never by writing its channel from outside.
-- **ssh** (Decided): `ssh -o BatchMode=yes -- <host> runes serve --stdio
-  '<path>'`, then the protocol on ssh's stdin and stdout. Host keys, agents and
-  credentials are ssh's; with `BatchMode=yes` ssh fails instead of prompting.
-  `RUNES_SSH` replaces the `ssh` command line and `RUNES_REMOTE_RUNES` the
-  `runes` run on the far side (tests use both). Shown, against a stand-in
-  script for `ssh` that runs the far side locally:
-  `cli/tests/remotes.rs::ssh_uses_batch_mode`, `cli/src/remote.rs` unit test
-  `ssh_uses_batch_mode_and_quotes_the_path`. **Not shown: no test or soak has
-  run against a real ssh server.**
+- **ssh** (Decided): `ssh -o BatchMode=yes [-p <port>] -- <host> runes
+  serve --stdio '<path>'`, then the protocol on ssh's stdin and stdout. Host
+  keys, agents and credentials are ssh's; with `BatchMode=yes` ssh fails
+  instead of prompting, and Runes never accepts a host key itself. The port
+  comes from `ssh://host:port/…`; every other ssh option (identity, known
+  hosts, jump hosts, timeouts) is ssh's own configuration, or goes in
+  `RUNES_SSH`, which replaces the `ssh` command line (split on spaces, so
+  `RUNES_SSH="ssh -F /path/to/config"` works; an `-o` option given there
+  comes before Runes' own and wins). `RUNES_REMOTE_RUNES` replaces the `runes` run on
+  the far side. The path is quoted for the far side's shell (a leading `~/`
+  left for it to expand), so a path is never read as shell code.
+  - Shown against a real server: `cli/tests/real_ssh.rs` starts, per test,
+    an unprivileged `/usr/sbin/sshd -D -e` (OpenSSH_10.3p1, LibreSSL 3.3.6,
+    on macOS) on 127.0.0.1 and a random port, with its own host key, an
+    `authorized_keys` of its own, `UsePAM no`, `StrictModes no`, and
+    `SetEnv` giving the far side a temp `HOME` and `RUNES_HOME`; clients use
+    `RUNES_SSH="ssh -F <temp config>"` (a fresh ed25519 key, a pre-seeded
+    `UserKnownHostsFile`, `StrictHostKeyChecking yes`, no agent). Shown
+    there: `store publish` and `store clone`, push, pull and sync with
+    concurrent edits converging to byte-identical trees
+    (`publish_clone_and_sync_converge`); a key whose `authorized_keys` entry
+    is `command="runes serve --stdio <path>",restrict`, which serves the
+    pinned store whatever path the client names
+    (`forced_command_serves_the_pinned_store`); 2,000 changes each way
+    (`two_thousand_changes_push_and_pull`); a push killed while its first
+    batch is in flight and again between batches, then retried: nothing
+    lost, nothing left over, the far session ends by itself
+    (`interrupted_push_then_retry`); no server on the port, exit 4 at once
+    (`unreachable_server_exits_4`); a listener that never speaks, exit 4
+    after the idle timeout (`silent_listener_is_unreachable_not_a_hang`); a
+    changed or unknown host key, exit 4 `host-key`, nothing sent, known_hosts
+    untouched (`host_key_mismatch_fails_closed`); an unauthorized key, exit 4
+    `auth` (`wrong_key_is_an_auth_failure`); with stdin closed, neither an
+    unknown host key nor a key locked by a passphrase prompts, and a forced
+    `SSH_ASKPASS` is never run (`batch_mode_never_prompts`); store names
+    with spaces, `;`, `$()`, backquotes, quotes, `|` or `&&` refused by
+    `store clone` and `store publish` before ssh runs, reaching the far side
+    as literal paths otherwise, and a store whose path holds them served
+    intact (`shell_characters_in_store_names_are_never_code`); two clients
+    pushing at once, both landing (`two_clients_push_at_once`). A test
+    skips, saying why, where `sshd`, `ssh` or `ssh-keygen` is missing or
+    `sshd` cannot start (`RUNES_REQUIRE_SSHD=1` makes that a failure).
+    Also: `cli/tests/remotes.rs` with a stand-in script for `ssh`, and the
+    unit test `ssh_uses_batch_mode_and_quotes_the_path`.
+  - Not shown: other ssh servers (Dropbear, Windows OpenSSH, a hub's), other
+    client platforms, `sshd` run by root with PAM, real networks (latency,
+    loss, a connection dropped by the network rather than a killed client),
+    ssh multiplexing (`ControlMaster`), and agents or hardware keys.
 - `runes serve --stdio [--init] <path>` (hidden) serves one session. Shown:
   `serve_stdio_roundtrip` (plain pipes, no ssh). The path comes from the
   client, so `serve` serves only a store its Runes home knows (one under
@@ -313,8 +352,13 @@ on every report, and dropped from that file at the next apply once resolved
 (`the_conflict_list_forgets_resolved_files`). Exit
 codes, with the error `code`: 0 done and clean; 3 done with conflicts left
 (no error); 1 `error`, any other failure; 4 `unreachable`, the remote cannot
-be reached (ssh failed, exit 255, or connection refused; or no store at a
-local path, `a_missing_local_remote_is_unreachable`); 5
+be reached (ssh failed, exit 255, or connection refused; no answer within the
+idle timeout; or no store at a local path,
+`a_missing_local_remote_is_unreachable`), also exit 4 with code `host-key`
+(ssh refused the far side's host key: the message says to check its
+fingerprint and fix known_hosts) or `auth` (the far side refused this
+machine's credentials: the message says to check that `ssh` logs in
+without a prompt and the key is authorized); 5
 `no-remote-runes`, the far side has no `runes` (exit 126/127); 6 `protocol`,
 a protocol error (version, different stores, garbage); 7 `closed`, the peer
 closed the connection (with its exit status and the tail of its stderr); 8
@@ -323,7 +367,9 @@ command (it was "no remote" before the exchange met rn-eg2's conventions).
 The report says what succeeded (a failed push after a good pull reports the
 pull). Shown: `sync_no_remote_exits_8`, `sync_with_conflict_exits_3_and_lists_ids`,
 `sync_push_failure_after_pull_reports_partial`, `json_report_on_every_failure`,
-`ssh_failures_are_told_apart`, `cli/tests/json_ux.rs::json_sync`.
+`ssh_failures_are_told_apart`, `cli/tests/json_ux.rs::json_sync`, and over a
+real sshd `cli/tests/real_ssh.rs` (above). `store clone` and `store
+publish` exit 1 on any failure, with the same messages.
 
 Change messages and paths from any peer have their control characters
 escaped before `log`, `show` or `blame` print them (lines stay lines; Shown:
@@ -433,7 +479,7 @@ beyond noise. A clone of a larger store (the bench mirror after one run:
 8 609 changes, 13 278 files; `RUNES_PROFILE`, single runs) went from 8.5 s
 to 5.8-6.6 s; what is left is per change or per file (writing change files
 and rune files, reading them back for the post-apply check, pijul-core's
-apply). Not shown: standard tier, over ssh.
+apply). Not shown: standard tier.
 
 What stays O(directory) is inside pijul-core (Shown by `RUNES_PROFILE`): an
 output prefix lists every entry of each directory on its path and reads
@@ -447,5 +493,10 @@ Received change files get a plain `fsync` before they are renamed into
 place (a full `sync_all`, `F_FULLFSYNC` on macOS, took `pull.100` to 991 ms).
 A file a crash still loses or shortens is repaired by the next pull (see
 Damaged change files). Standard tier (100k runes): Not shown (rn-4wp's
-goal for `pull.100` there is 300 ms; small tier is already above it). Over
-ssh: Not shown.
+goal for `pull.100` there is 300 ms; small tier is already above it).
+
+Over ssh to a local sshd (`two_thousand_changes_push_and_pull`, debug build,
+printed, not gated; 2026-11-13, one run): a push of 2,002 one-rune changes
+took 3.0 s and a pull of them 2.5 s, against a store of a few runes; a
+retried push of 502 changes 0.9 s. Not a benchmark: no gate, no tier, no
+network latency.
