@@ -74,6 +74,89 @@ fn output(
     Ok(())
 }
 
+/// Copy the change files of `hashes` (and of what they depend on) from
+/// `from` to `to`, as an exchange saves received changes.
+pub fn copy_changes(to: &Engine, from: &Engine, hashes: &[ChangeHash]) -> Result<()> {
+    let (txn, channel) = to.raw_txn()?;
+    let mut stack: Vec<Hash> = hashes.iter().map(|h| raw::pijul_hash(*h)).collect();
+    while let Some(x) = stack.pop() {
+        if !to.raw_changes().filename(&x).exists() {
+            copy_change(to, from, x)?;
+            let view = View::new(to.raw_changes(), &txn, &channel);
+            stack.extend(view.change(&x)?.dependencies.clone());
+        }
+    }
+    Ok(())
+}
+
+/// The changes `from` holds and `to` lacks, in `from`'s order.
+pub fn missing(to: &Engine, from: &Engine) -> Result<Vec<ChangeHash>> {
+    let have: std::collections::HashSet<ChangeHash> = log(to)?.into_iter().collect();
+    Ok(log(from)?
+        .into_iter()
+        .filter(|h| !have.contains(h))
+        .collect())
+}
+
+/// Apply `hashes` (copied first) to `to`'s channel only, as an exchange
+/// does before its post-apply hook: the working copy is not written.
+pub fn apply_channel_only(
+    to: &Engine,
+    _lock: &WriteLock,
+    from: &Engine,
+    hashes: &[ChangeHash],
+) -> Result<Vec<ChangeHash>> {
+    copy_changes(to, from, hashes)?;
+    let (txn, channel) = to.raw_txn()?;
+    let mut applied = Vec::new();
+    for h in hashes {
+        let x = raw::pijul_hash(*h);
+        if e!("has", txn.read().has_change(&channel, &x))?.is_some() {
+            continue;
+        }
+        e!(
+            "apply",
+            txn.write()
+                .apply_change_rec(to.raw_changes(), &mut *channel.write(), &x)
+        )?;
+        applied.push(*h);
+    }
+    e!("commit", txn.commit())?;
+    Ok(applied)
+}
+
+/// Record `f(recorded text of path)` as a change that amends `h` (beta.26
+/// `replaces`), as `pijul record --amend` would; saved, not applied.
+pub fn amend(
+    engine: &Engine,
+    h: ChangeHash,
+    f: impl Fn(&str) -> String,
+    path: &str,
+) -> Result<ChangeHash> {
+    let text = f(&engine
+        .recorded_text(Path::new(path))?
+        .ok_or_else(|| Error::new("not tracked"))?);
+    let (txn, channel) = engine.raw_txn()?;
+    let meta = ChangeMeta::new("amend", crate::engine::Author::new("amender", "a@x"));
+    let out = engine
+        .raw_record_text_amending(
+            &txn,
+            &channel,
+            path,
+            text.as_bytes(),
+            &meta,
+            &[raw::pijul_hash(h)],
+        )?
+        .ok_or_else(|| Error::new("the amend changes nothing"))?;
+    Ok(raw::change_hash(out))
+}
+
+/// Make this thread's applies of incoming changes fail at `step` (see
+/// `merge::incoming`), or not with `None`.
+pub fn fail_at(step: Option<&str>) {
+    super::incoming::FAIL_AT.with(|f| *f.borrow_mut() = step.map(str::to_string));
+}
+
 /// Apply `hashes` from `from`'s change files to `to`, in this order (each
 /// after what it depends on), write the working copy, and return the
 /// tracked paths whose recorded text changed.

@@ -21,6 +21,7 @@ mod comments;
 mod fields;
 mod graph;
 mod history;
+mod incoming;
 mod save;
 #[doc(hidden)]
 pub mod testing;
@@ -39,6 +40,7 @@ use pijul_core as pc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+pub use incoming::{after_apply, apply_incoming, repair, Incoming};
 pub use save::{save, Base, Edit, Saved};
 
 /// The merge protocol this build implements. A rule change is a version
@@ -128,37 +130,16 @@ impl Report {
 pub fn resolve(engine: &Engine, _lock: &WriteLock, paths: &[PathBuf]) -> Result<Report> {
     let mut report = Report::default();
     let paths: BTreeSet<PathBuf> = paths.iter().cloned().collect();
-    let mut writes: Vec<(PathBuf, String, String)> = Vec::new();
-    let mut to_report: Vec<(PathBuf, Position<pc::ChangeId>, BTreeMap<Area, String>)> = Vec::new();
+    let mut files = Vec::new();
     {
-        let (txn, channel) = engine.raw_txn()?;
-        let view = View::new(engine.raw_changes(), &txn, &channel);
-        let mut changed = false;
+        let (txn, _) = engine.raw_txn()?;
         for path in &paths {
-            let Some(v0) = Engine::raw_file_vertex(&txn, &raw::raw_internal(path)?)? else {
-                continue;
-            };
-            if !raw::raw_is_alive(&txn, &channel, v0)? {
-                continue;
-            }
-            let before = view.text(v0)?;
-            let (built, stuck) = resolve_file(&view, path, v0, &mut report)?;
-            to_report.push((path.clone(), v0, stuck));
-            if !built.is_empty() {
-                changed = true;
-                writes.push((path.clone(), before, view.text(v0)?));
+            if let Some(v0) = Engine::raw_file_vertex(&txn, &raw::raw_internal(path)?)? {
+                files.push((path.clone(), v0));
             }
         }
-        if changed {
-            e!("commit", txn.commit())?;
-        }
     }
-    for (path, v0, stuck) in to_report {
-        let id = crate::layout::path_id(&path);
-        report
-            .conflicts
-            .extend(report_conflicts(engine, &path, id.as_deref(), v0, &stuck)?);
-    }
+    let writes = resolve_vertices(engine, &files, &mut report)?;
     for (path, before, after) in writes {
         let full = engine.root().join(&path);
         match std::fs::read(&full) {
@@ -180,6 +161,46 @@ pub fn resolve(engine: &Engine, _lock: &WriteLock, paths: &[PathBuf]) -> Result<
         }
     }
     Ok(report)
+}
+
+/// [`resolve`] for files named by their inode vertex (`path` names each in
+/// the report): builds, saves and applies the resolutions on the channel
+/// and reports what is left, without writing the working copy. Returns the
+/// files whose recorded text changed, with their text before and after.
+pub(crate) fn resolve_vertices(
+    engine: &Engine,
+    files: &[(PathBuf, Position<pc::ChangeId>)],
+    report: &mut Report,
+) -> Result<Vec<(PathBuf, String, String)>> {
+    let mut writes: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut to_report: Vec<(PathBuf, Position<pc::ChangeId>, BTreeMap<Area, String>)> = Vec::new();
+    {
+        let (txn, channel) = engine.raw_txn()?;
+        let view = View::new(engine.raw_changes(), &txn, &channel);
+        let mut changed = false;
+        for (path, v0) in files {
+            if !raw::raw_is_alive(&txn, &channel, *v0)? {
+                continue;
+            }
+            let before = view.text(*v0)?;
+            let (built, stuck) = resolve_file(&view, path, *v0, report)?;
+            to_report.push((path.clone(), *v0, stuck));
+            if !built.is_empty() {
+                changed = true;
+                writes.push((path.clone(), before, view.text(*v0)?));
+            }
+        }
+        if changed {
+            e!("commit", txn.commit())?;
+        }
+    }
+    for (path, v0, stuck) in to_report {
+        let id = crate::layout::path_id(&path);
+        report
+            .conflicts
+            .extend(report_conflicts(engine, &path, id.as_deref(), v0, &stuck)?);
+    }
+    Ok(writes)
 }
 
 /// Save `built` to the change files and apply it to the view's channel.

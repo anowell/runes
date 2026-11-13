@@ -47,7 +47,7 @@ pub struct Base {
     /// Its recorded text then.
     pub text: String,
     /// The changes touching it then, oldest first.
-    changes: Vec<Hash>,
+    pub(super) changes: Vec<Hash>,
 }
 
 impl Base {
@@ -185,7 +185,7 @@ pub fn save(engine: &Engine, lock: &WriteLock, edit: &Edit) -> Result<Saved> {
 
 /// Meta of a draft's temporary change: never on the channel, but its
 /// timestamp (now) puts the draft last in the ladder.
-fn draft_meta() -> ChangeMeta {
+pub(super) fn draft_meta() -> ChangeMeta {
     ChangeMeta::new("runes: draft (temporary)", Author::new(raw::AUTHOR, ""))
 }
 
@@ -196,7 +196,7 @@ fn draft_meta() -> ChangeMeta {
 /// so the cost grows with what changed meanwhile; if one cannot be undone
 /// on the fork, the base's changes are replayed instead (cost: the file's
 /// history).
-fn record_from(
+pub(super) fn record_from(
     engine: &Engine,
     base: &Base,
     path: &Path,
@@ -232,7 +232,7 @@ fn record_from(
 }
 
 /// A fork of `main` with `newer` (newest first) unrecorded.
-fn fork_back(
+pub(super) fn fork_back(
     engine: &Engine,
     txn: &RawTxn,
     main: &RawChannel,
@@ -271,17 +271,17 @@ fn scratch_channel(txn: &RawTxn, name: &str) -> Result<RawChannel> {
     e!("scratch channel", txn.write().open_or_create_channel(&name))
 }
 
-struct Preview {
-    recorded: String,
-    file: String,
-    fold_conflicts: Vec<Conflict>,
+pub(super) struct Preview {
+    pub recorded: String,
+    pub file: String,
+    pub fold_conflicts: Vec<Conflict>,
     /// Changes that exist only on the fork.
-    temporary: Vec<Hash>,
+    pub temporary: Vec<Hash>,
 }
 
 /// On a fork of the channel (never committed): apply `ours` and resolve,
 /// then apply the draft and resolve; the file's text after each.
-fn preview(
+pub(super) fn preview(
     engine: &Engine,
     path: &Path,
     name: &str,

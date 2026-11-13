@@ -713,7 +713,12 @@ impl Engine {
         pause_point("locked");
         let file = Arc::new(file);
         *held = Arc::downgrade(&file);
-        Ok(WriteLock { _file: file })
+        drop(held);
+        let lock = WriteLock { _file: file };
+        // An apply of changes from elsewhere cut short (rn-ghj) is finished
+        // before anything else writes.
+        crate::merge::repair(self, &lock)?;
+        Ok(lock)
     }
 
     fn txn(&self) -> Result<(Txn, Channel)> {

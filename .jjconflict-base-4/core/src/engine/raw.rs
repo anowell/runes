@@ -120,6 +120,17 @@ impl Engine {
             .collect())
     }
 
+    /// [`Engine::raw_history`] with each change's position in the log.
+    pub(crate) fn raw_history_at(&self, path: &Path) -> Result<Vec<(u64, Hash)>> {
+        self.history_ids(path)
+    }
+
+    /// The pristine directory (`.pijul`), where Runes keeps its own
+    /// bookkeeping files next to the pristine.
+    pub(crate) fn raw_dot_dir(&self) -> PathBuf {
+        dot_dir(&self.root)
+    }
+
     /// Record `text` as the content of the tracked file `path` against
     /// `channel`, from memory (the working copy is not read), and save the
     /// change file. Not applied anywhere. `None` when nothing differs.
@@ -130,6 +141,20 @@ impl Engine {
         path: &str,
         text: &[u8],
         meta: &ChangeMeta,
+    ) -> Result<Option<Hash>> {
+        self.raw_record_text_amending(txn, channel, path, text, meta, &[])
+    }
+
+    /// [`Engine::raw_record_text`], the change declaring that it amends
+    /// `amends` (beta.26 `replaces`; Runes never makes one, tests do).
+    pub(crate) fn raw_record_text_amending(
+        &self,
+        txn: &Txn,
+        channel: &Channel,
+        path: &str,
+        text: &[u8],
+        meta: &ChangeMeta,
+        amends: &[Hash],
     ) -> Result<Option<Hash>> {
         let mem = pc::working_copy::memory::Memory::new();
         let mut prefix = String::new();
@@ -183,6 +208,9 @@ impl Engine {
         let mut change =
             Change::make_change(&*txn.read(), channel, actions, contents, header, Vec::new())
                 .map_err(|err| Error::new(format!("make change: {err}")))?;
+        if !amends.is_empty() {
+            change.hashed.set_change_metadata(amends);
+        }
         let hash = self
             .changes
             .save_change(&mut change, |_, _| {
