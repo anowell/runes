@@ -541,6 +541,75 @@ fn key_claims_need_the_key_and_cannot_be_squatted() {
     assert_eq!(elsewhere.len(), 1, "{elsewhere:?}");
 }
 
+/// Review rn-zoy finding 6: control characters never enter an author entry
+/// or the config, and author text from peers is escaped on display.
+#[test]
+fn control_characters_are_refused_and_escaped() {
+    let home = Home::new("ctrl-chars");
+    let refused = |envs: &[(&str, &str)], args: &[&str], what: &str| {
+        let out = home.cmd(envs, args).output().unwrap();
+        assert!(!out.status.success(), "{what} was accepted");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("control character") || err.contains("RUNES_SESSION"),
+            "{what}: {err}"
+        );
+    };
+    let new = ["new", "--project", "test:proj", "T", "--commit"];
+    home.ok(
+        &[],
+        &["config", "set", "user.email", "ana@example.com", "--global"],
+    );
+    refused(
+        &user("Evil\x1b[2J X\nAuthor: Bob <evil@x>"),
+        &new,
+        "an escape in the person",
+    );
+    refused(
+        &[("CLAUDECODE", "1"), ("RUNES_SESSION", "s\x1b[31mRED")],
+        &new,
+        "an escape in the session",
+    );
+    let long = "x".repeat(200_000);
+    refused(
+        &[("CLAUDECODE", "1"), ("RUNES_SESSION", long.as_str())],
+        &new,
+        "an overlong session",
+    );
+    refused(
+        &[],
+        &["config", "set", "--global", "user.name", "Ana\x1b[1mBold"],
+        "an escape in config",
+    );
+    // The config still parses afterwards.
+    home.ok(&[], &["config", "list"]);
+
+    // A peer's change with escapes and a newline in its author entry.
+    home.new_rune(&user(ANA), "First");
+    fs::write(home.store.join("peer.txt"), "x\n").unwrap();
+    let engine = Engine::open(&home.store).unwrap();
+    let lock = engine.lock_write().unwrap();
+    let mut agent = Author::new("bot\x1b[2J\nAuthor: Bob", "");
+    agent.extra.insert(ROLE.into(), ROLE_AGENT.into());
+    engine
+        .record(
+            &lock,
+            &[PathBuf::from("peer.txt")],
+            &ChangeMeta {
+                authors: vec![Author::new("Eve\x1b[31m", "eve@x"), agent],
+                ..ChangeMeta::new("peer change", Author::default())
+            },
+        )
+        .unwrap()
+        .unwrap();
+    drop(lock);
+    drop(engine);
+    let log = home.ok(&[], &["log", "--all", "--no-pager"]);
+    assert!(!log.contains('\x1b'), "{log:?}");
+    assert!(!log.lines().any(|l| l.starts_with("Author: Bob")), "{log}");
+    assert!(log.contains("peer change"), "{log}");
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {

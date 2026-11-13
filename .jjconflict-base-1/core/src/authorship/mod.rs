@@ -47,6 +47,45 @@ pub fn agent_entry(agent: &str, session: &str, person: &Identity) -> Author {
     entry
 }
 
+/// The longest name, email, agent or session an author entry may carry.
+pub const FIELD_MAX: usize = 256;
+
+/// Refuse text that would go into an author entry (inside the change hash,
+/// forever) with a control character or more than [`FIELD_MAX`] bytes.
+pub fn check_field(what: &str, value: &str) -> crate::Result<()> {
+    if let Some(c) = value.chars().find(|c| c.is_control()) {
+        return Err(crate::Error::new(format!(
+            "{what} contains a control character ({}): {}",
+            c.escape_unicode(),
+            escape(value)
+        )));
+    }
+    if value.len() > FIELD_MAX {
+        return Err(crate::Error::new(format!(
+            "{what} is longer than {FIELD_MAX} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// `text` safe to print on a terminal: control characters (C0, DEL, C1)
+/// written as `\u{..}` escapes, so text from a peer cannot move the cursor,
+/// recolour the screen or start a forged line.
+pub fn escape(text: &str) -> String {
+    if !text.chars().any(char::is_control) {
+        return text.to_string();
+    }
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
 fn is_agent(author: &Author) -> bool {
     author.extra.get(ROLE).map(String::as_str) == Some(ROLE_AGENT)
 }

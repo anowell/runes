@@ -571,6 +571,12 @@ fn parse_config_key(key: &str) -> Result<ConfigKey<'_>> {
 }
 
 pub fn config_set(path: &Path, key: &str, value: &str) -> Result<()> {
+    if let Some(c) = value.chars().find(|c| c.is_control()) {
+        return Err(Error::new(format!(
+            "config values cannot contain a control character ({})",
+            c.escape_unicode()
+        )));
+    }
     let mut doc = load_or_empty_doc(path)?;
     match parse_config_key(key)? {
         ConfigKey::Node { name, arg, prop } => {

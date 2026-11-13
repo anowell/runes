@@ -48,6 +48,11 @@ pub fn change_authors(
     lock: &WriteLock,
     author: &CommitAuthor,
 ) -> Result<(Vec<engine::Author>, Option<Group>)> {
+    authorship::check_field("the author's name", &author.name)?;
+    authorship::check_field("the author's email", &author.email)?;
+    if let Some(agent) = &author.agent {
+        authorship::check_field("the agent name", agent)?;
+    }
     let home = runes_home()?;
     let person = author.person();
     let key = PersonKeys::new(&home).ensure(&person)?;
@@ -196,8 +201,11 @@ impl Claims {
 }
 
 /// `Name via agent`, or just the name.
+/// Author text may come from a peer, so control characters are escaped.
 pub fn render(display: &UserDisplay, name: &str, email: &str, agent: Option<&str>) -> String {
-    let person = display.render_parts(name, email);
+    let person = authorship::escape(&display.render_parts(name, email));
+    let agent = agent.map(authorship::escape);
+    let agent = agent.as_deref();
     match agent {
         Some(agent) if person.is_empty() => agent.to_string(),
         Some(agent) => format!("{person} via {agent}"),

@@ -31,6 +31,15 @@ pub fn session_id(runes_home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Re
     if let Some(id) = env(SESSION_VAR) {
         let id = id.trim();
         if !id.is_empty() {
+            let ok = id.len() <= 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+            if !ok {
+                return Err(crate::Error::new(format!(
+                    "{SESSION_VAR} must be 1 to 64 characters from [A-Za-z0-9._-]"
+                )));
+            }
             return Ok(id.to_string());
         }
     }
@@ -164,6 +173,15 @@ mod tests {
         let home = std::env::temp_dir().join("runes-session-unused");
         let env = |k: &str| (k == SESSION_VAR).then(|| " s-42 ".to_string());
         assert_eq!(session_id(&home, &env).unwrap(), "s-42");
+    }
+
+    #[test]
+    fn explicit_session_is_checked() {
+        let home = std::env::temp_dir().join("runes-session-unused");
+        for bad in ["s\u{1b}[31m", "a b", &"x".repeat(65)] {
+            let env = |k: &str| (k == SESSION_VAR).then(|| bad.to_string());
+            assert!(session_id(&home, &env).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
