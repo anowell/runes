@@ -329,38 +329,59 @@ pub fn rm_dep(text: &str, d: &str) -> String {
     in_fm(text, |t| rm_dep_all(t, d))
 }
 
-/// `text` with each top-level conflict's sides sorted: Pijul renders
-/// sides in local apply order, which differs between replicas.
+/// `text` with every conflict's sides sorted, at every nesting level, and
+/// the conflict numbers dropped from the marker lines: Pijul renders sides
+/// in local apply order and numbers conflicts as it meets them, which
+/// differs between replicas.
 pub fn canonical(text: &str) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut i = 0;
+    let mut out = canonical_seq(&lines, &mut i);
+    // Unbalanced closing markers: keep the rest as it is.
+    out.extend(lines[i..].iter().copied());
+    out
+}
+
+/// The marker line without its conflict number: `[<change> <message>]`.
+fn side_label(l: &str) -> String {
+    l.find(" [")
+        .map_or(String::new(), |j| l[j + 1..].to_string())
+}
+
+fn canonical_seq(lines: &[&str], i: &mut usize) -> String {
     let mut out = String::new();
-    let mut sides: Vec<String> = Vec::new();
-    let mut depth = 0;
-    for l in text.split_inclusive('\n') {
-        if l.starts_with(">>>>>>>") {
-            depth += 1;
-            if depth == 1 {
-                sides = vec![String::new()];
-                continue;
-            }
-        } else if l.starts_with("<<<<<<<") {
-            depth -= 1;
-            if depth == 0 {
-                sides.sort();
-                out.push_str(&format!(
-                    "<conflict>\n{}</conflict>\n",
-                    sides.join("<next>\n")
-                ));
-                continue;
-            }
-        } else if l.starts_with("=======") && depth == 1 {
-            sides.push(String::new());
+    while *i < lines.len() {
+        let l = lines[*i];
+        if l.starts_with("=======") || l.starts_with("<<<<<<<") {
+            break;
+        }
+        *i += 1;
+        if !l.starts_with(">>>>>>>") {
+            out.push_str(l);
             continue;
         }
-        if depth > 0 {
-            sides.last_mut().expect("a side").push_str(l);
-        } else {
-            out.push_str(l);
+        let mut sides = Vec::new();
+        let mut label = side_label(l);
+        loop {
+            let side = canonical_seq(lines, i);
+            sides.push(format!("{label}{side}"));
+            match lines.get(*i) {
+                Some(l) if l.starts_with("=======") => {
+                    label = side_label(l);
+                    *i += 1;
+                }
+                Some(_) => {
+                    *i += 1;
+                    break;
+                }
+                None => break,
+            }
         }
+        sides.sort();
+        out.push_str(&format!(
+            "<conflict>\n{}</conflict>\n",
+            sides.join("<next>\n")
+        ));
     }
     out
 }

@@ -99,6 +99,13 @@ target "comment.one" tier="standard" gate=#false owner="rn-ghj"
 target "fold.one" tier="standard" p95-ms=20 gate=#false owner="rn-ghj"
 target "bulk.1000" tier="standard" p95-ms=1000 gate=#false owner="rn-ghj"
 target "merge.comment-resolve" tier="standard" p95-ms=20 gate=#false owner="rn-zzo"
+// rn-zzo: `merge::resolve` in process on one rune with 300 changes, after two
+// concurrent comments / field edits (benches/src/merge.rs); store-size
+// independent, so gated at the small tier. Measured (two runs, load ~4.5):
+// comment 16.9/18.3ms, gated at the rn-4wp target; field 20.8/20.9ms, gated
+// at the worse + 50%.
+target "merge.comment-resolve" tier="small" p95-ms=20 gate=#true owner="rn-zzo"
+target "merge.field-resolve" tier="small" p95-ms=31 gate=#true owner="rn-zzo"
 target "sync.noop" tier="standard" p95-ms=50 gate=#false owner="rn-esd"
 target "pull.100" tier="standard" gate=#false owner="rn-esd"
 target "push.100" tier="standard" gate=#false owner="rn-esd"

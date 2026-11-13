@@ -1,0 +1,12 @@
+// Known-failure baseline rates for the replica fuzz gate (replica_fuzz.rs).
+// A run fails when a bug's known-failure count exceeds
+// max(1, 2 × rate × trials).
+//
+// rn-zzo soak, 2026-11-13: seed 0xc0ffee00, 2,400 trials (1,200 at 3
+// replicas, 1,200 at 4), 40 steps, pijul-core 1.0.0-beta.26, debug build:
+// rn-c3w/2 in 35 trials, rn-c3w/1 and rn-c3w/3 in none (13 recorded
+// resolutions did not re-output as written, none of them failing a trial).
+// Rates of 0 keep a cap of 1 per run. Re-measure on any pijul-core change.
+known "rn-c3w/1" rate=0.0
+known "rn-c3w/2" rate=0.0146
+known "rn-c3w/3" rate=0.0

@@ -241,8 +241,12 @@ impl Frame {
         else {
             return Ok(Err("no closing `}` line".into()));
         };
-        let Some(fence) = (close..items.len())
-            .find(|&i| line(i).is_some_and(|l| l.text == "---\n" && l.depth == 0))
+        // The fence may sit inside a conflict: a field line inserted next
+        // to lines a resolution replaced has no alive path to the `}` line,
+        // and Pijul renders it as a side running to the end of the file.
+        // Removing that line (it is a field line) clears the conflict.
+        let Some(fence) =
+            (close..items.len()).find(|&i| line(i).is_some_and(|l| l.text == "---\n"))
         else {
             return Ok(Err(
                 "the closing `---` fence is missing or in a conflict".into()

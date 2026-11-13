@@ -625,3 +625,151 @@ fn body_lines_shaped_like_fields_are_not_fields() {
     );
     assert_eq!(text.matches("bogus").count(), 2, "{text}");
 }
+
+/// The WP0.5 spike's experiment D (rn-c3w interaction): a frontmatter line
+/// deleted on one replica while others edit next to it. Every apply order
+/// resolves to the same text, and each resolution applied on top of any
+/// order, without resolving again, gives that text with no markers.
+#[test]
+fn frontmatter_delete_vs_edit_all_orders() {
+    type Edit = fn(&str) -> String;
+    let scenarios: Vec<(&str, [Edit; 3])> = vec![
+        (
+            "rm labels | edit assignee above | edit dep below",
+            [
+                |t| set_labels(t, &[]),
+                |t| set_field(t, "assignee", "b"),
+                |t| add_dep(&rm_dep(t, "rn-d1"), "rn-d2"),
+            ],
+        ),
+        (
+            "rm labels | rm dep below | edit status",
+            [
+                |t| set_labels(t, &[]),
+                |t| rm_dep(t, "rn-d1"),
+                |t| set_field(t, "status", "wip"),
+            ],
+        ),
+        (
+            "rm labels | edit labels | edit assignee",
+            [
+                |t| set_labels(t, &[]),
+                |t| set_labels(t, &["l1", "l2", "l3"]),
+                |t| set_field(t, "assignee", "c"),
+            ],
+        ),
+        (
+            "rm dep + add label | edit assignee | rm labels",
+            [
+                |t| set_labels(&rm_dep(t, "rn-d1"), &["l1", "l2", "l9"]),
+                |t| set_field(t, "assignee", "q"),
+                |t| set_labels(t, &[]),
+            ],
+        ),
+        (
+            "rm assignee | edit status | edit assignee",
+            [
+                |t| remove_field(t, "assignee"),
+                |t| set_field(t, "status", "closed"),
+                |t| set_field(t, "assignee", "z"),
+            ],
+        ),
+    ];
+    for (si, (name, edits)) in scenarios.into_iter().enumerate() {
+        let rs = replicas(&format!("del{si}"), 3);
+        let us: Vec<_> = edits
+            .iter()
+            .enumerate()
+            .map(|(i, f)| rs[i].edit(f, &format!("u{i}"), T0 + 10 * i as i64))
+            .collect();
+        let base = rs[0].log()[..4].to_vec();
+        let srcs = [&rs[0], &rs[1], &rs[2]];
+        let deliver = |tag: &str, n: usize, p: &[usize]| {
+            let r = Replica::new(&format!("del{si}-{tag}"), &format!("o{n}"));
+            r.apply(&rs[0], &base);
+            for &i in p {
+                r.apply(srcs[i], &[us[i]]);
+            }
+            r
+        };
+        let mut texts = std::collections::BTreeSet::new();
+        let mut resolutions = std::collections::BTreeSet::new();
+        for (n, p) in perms(3).into_iter().enumerate() {
+            let r = deliver("o", n, &p);
+            for res in r.resolve().resolutions {
+                resolutions.insert(res.change);
+            }
+            let t = r.recorded(PATH);
+            assert!(!has_markers(&t), "{name} {p:?}:\n{t}");
+            assert_eq!(r.checkout()[PATH], t.as_bytes(), "{name} {p:?}");
+            texts.insert(t);
+        }
+        assert_eq!(texts.len(), 1, "{name}: {texts:#?}");
+        assert!(resolutions.len() <= 1, "{name}: {resolutions:?}");
+        let resolver = deliver("src", 9, &[0, 1, 2]);
+        resolver.resolve();
+        for h in &resolutions {
+            for (n, p) in perms(3).into_iter().enumerate() {
+                let r = deliver("x", n, &p);
+                r.apply(&resolver, &[*h]);
+                let t = r.recorded(PATH);
+                assert!(texts.contains(&t), "{name} {p:?} + resolution:\n{t}");
+                assert_eq!(r.checkout()[PATH], t.as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn field_edit_concurrent_with_a_resolution() {
+    // r0 and r1 edit fields concurrently; r0 resolves. r2, not knowing
+    // the resolution, edits status. Every replica converges.
+    for (s0, a1, s2) in [
+        ("wip", "c", "closed:done"),
+        ("closed", "b", "wip"),
+        ("wip", "x", "closed"),
+    ] {
+        let rs = replicas("fconcres", 3);
+        rs[0].edit(|t| set_field(t, "status", s0), "u0", T0 + 10);
+        rs[1].edit(|t| set_field(t, "assignee", a1), "u1", T0 + 20);
+        rs[2].edit(|t| set_labels(t, &["l1", "l2", "l3"]), "u2", T0 + 25);
+        rs[0].pull(&rs[1], false);
+        rs[0].pull(&rs[2], false);
+        rs[0].resolve();
+        rs[2].edit(|t| set_field(t, "status", s2), "u2", T0 + 30);
+        rs[1].pull(&rs[2], false);
+        rs[1].resolve();
+        converge(&rs, 6);
+        let text = assert_converged(&rs);
+        assert!(text.contains(&format!("  status \"{s2}\"\n")), "{text}");
+    }
+}
+
+#[test]
+fn field_edit_after_the_resolved_change_on_another_replica() {
+    // Fuzz seed 0x5eed00c2. r0 changes assignee; r2 adds a dep, then sets
+    // status; r0 pulls both and resolves (r2's later pair wins). r1 pulls
+    // r2's two changes, sets status again (earlier clock, causally later),
+    // and r0 pulls that.
+    let rs = replicas("fafter", 3);
+    rs[0].edit(|t| set_field(t, "assignee", "x"), "u0", T0 + 420);
+    rs[2].edit(|t| add_dep(t, "rn-d3"), "u2", T0 + 1380);
+    rs[0].pull(&rs[2], false);
+    rs[0].resolve();
+    rs[2].edit(|t| set_field(t, "status", "wip:review"), "u2", T0 + 1500);
+    rs[0].edit(
+        |t| t.replace("Paragraph three.", "r0 rewrote\nthis on two lines."),
+        "u0",
+        T0 + 660,
+    );
+    rs[0].pull(&rs[2], false);
+    rs[0].resolve();
+    rs[1].pull(&rs[2], false);
+    rs[1].resolve();
+    rs[1].edit(|t| set_field(t, "status", "todo"), "u1", T0 - 2700);
+    rs[0].pull(&rs[1], false);
+    rs[0].resolve();
+    converge(&rs, 6);
+    let text = assert_converged(&rs);
+    assert!(text.contains("  status \"todo\"\n"), "{text}");
+}

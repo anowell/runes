@@ -433,7 +433,9 @@ fn describe(view: &View, hist: &History, span: &[Item]) -> Result<String> {
     let mut base: Vec<(String, u64, String)> = Vec::new();
     for side in &sides {
         let mut changes: Vec<Hash> = Vec::new();
-        for l in side {
+        // Lines with text only: Pijul may render an empty vertex on one
+        // replica and not another.
+        for l in side.iter().filter(|l| !l.text.is_empty()) {
             if let Some(h) = view.ext(l.v.change)? {
                 if !changes.contains(&h) {
                     changes.push(h);

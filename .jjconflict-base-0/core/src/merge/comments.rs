@@ -194,14 +194,15 @@ pub(crate) fn build(
         ts = ts.max(Some(t));
     }
     let ts = ts.expect("a join has endpoints");
-    let built = build::resolution(
-        KIND,
-        ts,
-        deps.into_iter().collect(),
-        Vec::new(),
-        hunks,
-        contents,
-    )?;
+    // As for fields: extra_known is every change touching the file that is
+    // not a dependency, so a rebuild sees the history this order came from.
+    let extra: Vec<Hash> = hist
+        .nodes
+        .iter()
+        .map(|n| n.hash)
+        .filter(|h| !deps.contains(h))
+        .collect();
+    let built = build::resolution(KIND, ts, deps.into_iter().collect(), extra, hunks, contents)?;
     Ok(Outcome::built(built, None))
 }
 
