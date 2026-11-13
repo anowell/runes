@@ -15,7 +15,7 @@
 use super::sshsig::{self, put_string, PublicKey, Reader, SecretKey, KEY_TYPE};
 use crate::identity::Identity;
 use crate::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -156,6 +156,21 @@ impl PersonKeys {
 
     pub fn public_path(&self, person: &Identity) -> PathBuf {
         self.dir.join(format!("{}.pub", Self::slug(person)))
+    }
+
+    /// The public halves of every key on this machine, base64 as author
+    /// entries carry them.
+    pub fn own_public_keys(&self) -> BTreeSet<String> {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return BTreeSet::new();
+        };
+        entries
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".pub"))
+            .filter_map(|e| fs::read_to_string(e.path()).ok())
+            .filter_map(|line| PublicKey::from_openssh(&line))
+            .map(|k| k.to_base64())
+            .collect()
     }
 
     /// The person's public key, if this machine has one. Reads the `.pub`
@@ -321,10 +336,16 @@ pub struct KeyClaim {
     pub machine: String,
 }
 
+/// The longest person or machine text a claim may carry.
+const CLAIM_FIELD_MAX: usize = 256;
+
 impl KeyClaim {
-    /// The claim file for `key`, relative to the store root.
-    pub fn path(key: &PublicKey) -> PathBuf {
-        Path::new(CLAIMS_DIR).join(format!("{}.kdl", key.to_base32()))
+    /// The claim file for `key` and `person`, relative to the store root:
+    /// `<key, base32>-<person tag>.kdl`. Claims by different people for one
+    /// key are different files, so a claim someone else recorded for my key
+    /// never stops mine from being recorded.
+    pub fn path(key: &PublicKey, person: &str) -> PathBuf {
+        Path::new(CLAIMS_DIR).join(format!("{}-{}.kdl", key.to_base32(), person_tag(person)))
     }
 
     pub fn render(&self, key: &PublicKey) -> String {
@@ -336,57 +357,142 @@ impl KeyClaim {
         )
     }
 
-    /// Parse a claim file. Returns the key it names and the claim.
+    /// Parse a claim file as KDL: one `key "<base64>"` node whose children
+    /// are exactly one `person "<text>"` and at most one `machine "<text>"`.
+    /// Anything else (duplicates, other nodes, control characters, overlong
+    /// text) is refused.
     pub fn parse(text: &str) -> Option<(PublicKey, Self)> {
-        let mut lines = text.lines().map(str::trim);
-        let head = lines.next()?;
-        let key = head.strip_prefix("key ")?.trim_end_matches('{').trim();
-        let key = PublicKey::from_base64(&parse_kdl_string(key)?)?;
-        let mut person = None;
-        let mut machine = None;
-        for line in lines {
-            if let Some(v) = line.strip_prefix("person ") {
-                person = parse_kdl_string(v.trim());
-            } else if let Some(v) = line.strip_prefix("machine ") {
-                machine = parse_kdl_string(v.trim());
+        let doc: kdl::KdlDocument = text.parse().ok()?;
+        let [node] = doc.nodes() else { return None };
+        let only_string = |n: &kdl::KdlNode| -> Option<String> {
+            let [entry] = n.entries() else { return None };
+            if entry.name().is_some() {
+                return None;
             }
+            let value = entry.value().as_string()?.to_string();
+            (value.len() <= CLAIM_FIELD_MAX && !value.chars().any(char::is_control))
+                .then_some(value)
+        };
+        if node.name().value() != "key" {
+            return None;
+        }
+        let key = PublicKey::from_base64(&only_string(node)?)?;
+        let (mut person, mut machine) = (None, None);
+        for child in node.children()?.nodes() {
+            let slot = match child.name().value() {
+                "person" => &mut person,
+                "machine" => &mut machine,
+                _ => return None,
+            };
+            if slot.is_some() || child.children().is_some() {
+                return None;
+            }
+            *slot = Some(only_string(child)?);
         }
         Some((
             key,
             Self {
-                person: person?,
+                person: person.filter(|p| !p.is_empty())?,
                 machine: machine.unwrap_or_default(),
             },
         ))
     }
 }
 
-/// Every key claim in the store at `root`, by the key's base64 form (as
-/// author entries carry it). Unreadable or malformed files are skipped, as
-/// identity display is never worth failing a command over.
-pub fn load_claims(root: &Path) -> BTreeMap<String, KeyClaim> {
-    let mut out = BTreeMap::new();
-    let Ok(entries) = fs::read_dir(root.join(CLAIMS_DIR)) else {
-        return out;
+/// A short, stable tag for a person in claim file names.
+fn person_tag(person: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(person.trim().to_lowercase().as_bytes());
+    data_encoding::BASE32_NOPAD
+        .encode(&digest[..10])
+        .to_lowercase()
+}
+
+/// The key claims of the store `engine` opens that are backed by the key
+/// they name (rn-zoy review finding 5), by the key's base64 form (as author
+/// entries carry it). A claim counts only when:
+///
+/// - its file is named for its key and person, and is tracked;
+/// - its text is read as recorded by the change that added the file (later
+///   edits are ignored);
+/// - that change's first author entry is a person entry with the claimed
+///   key (and, when it names an email, the claimed person);
+/// - that change is signed by the claimed key, or it was recorded in this
+///   store and the key is one of `own` (keys whose secret half is on this
+///   machine: their claims are signed at push).
+///
+/// A key with backed claims naming different people maps to nobody.
+/// Proof of possession does not prove the email: a key's owner can claim any
+/// address. Only a server that authenticates the pusher can (Not shown).
+/// Unreadable or refused files are skipped, as identity display is never
+/// worth failing a command over.
+pub fn load_claims(
+    engine: &crate::engine::Engine,
+    own: &BTreeSet<String>,
+) -> BTreeMap<String, KeyClaim> {
+    let mut found: BTreeMap<String, Option<KeyClaim>> = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(engine.root().join(CLAIMS_DIR)) else {
+        return BTreeMap::new();
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|e| e != "kdl") {
-            continue;
-        }
-        let Some((key, claim)) = fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| KeyClaim::parse(&t))
-        else {
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    for name in names {
+        let Some((key, claim)) = backed_claim(engine, &name, own) else {
             continue;
         };
-        // A file must sit under its own key's name, so one claim cannot
-        // shadow another.
-        if path.file_stem().map(|s| s.to_string_lossy().to_string()) == Some(key.to_base32()) {
-            out.insert(key.to_base64(), claim);
-        }
+        found
+            .entry(key)
+            .and_modify(|seen| {
+                if seen.as_ref().is_some_and(|c| c.person != claim.person) {
+                    *seen = None;
+                }
+            })
+            .or_insert(Some(claim));
     }
-    out
+    found
+        .into_iter()
+        .filter_map(|(k, c)| c.map(|c| (k, c)))
+        .collect()
+}
+
+fn backed_claim(
+    engine: &crate::engine::Engine,
+    name: &str,
+    own: &BTreeSet<String>,
+) -> Option<(String, KeyClaim)> {
+    use crate::engine::Verdict;
+    let rel = Path::new(CLAIMS_DIR).join(name);
+    let history = engine.history(&rel, usize::MAX).ok()?;
+    let added = history.last()?;
+    let text = engine.file_at(&rel, added.hash, true).ok()??;
+    let (key, claim) = KeyClaim::parse(&text)?;
+    if KeyClaim::path(&key, &claim.person) != rel {
+        return None;
+    }
+    let b64 = key.to_base64();
+    let first = added.authors.first()?;
+    if first.key != b64 || first.extra.contains_key(super::ROLE) {
+        return None;
+    }
+    if !first.email.is_empty() && !first.email.trim().eq_ignore_ascii_case(claim.person.trim()) {
+        return None;
+    }
+    let here = || {
+        engine
+            .recorded_here()
+            .is_ok_and(|h| h.contains(&added.hash))
+    };
+    let backed = (own.contains(&b64) && here()) || {
+        let known = [(b64.clone(), claim.person.clone())].into();
+        matches!(
+            engine.verify(added.hash, &known),
+            Ok(Verdict::Signed { .. })
+        )
+    };
+    backed.then_some((b64, claim))
 }
 
 /// This machine's name, for key claims: the host name without `.local`.
@@ -420,23 +526,6 @@ fn kdl_string(value: &str) -> String {
     }
     out.push('"');
     out
-}
-
-fn parse_kdl_string(text: &str) -> Option<String> {
-    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
-    let mut out = String::new();
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next()? {
-                'n' => out.push('\n'),
-                other => out.push(other),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -544,21 +633,37 @@ mod tests {
     }
 
     #[test]
-    fn claims_roundtrip_and_ignore_misnamed_files() {
-        let root = temp_dir("claims");
+    fn claim_files_parse_as_kdl_strictly() {
         let a = SecretKey::from_seed(&[1; 32]).public();
-        let b = SecretKey::from_seed(&[2; 32]).public();
         let claim = KeyClaim {
             person: "ana@example.com".into(),
             machine: "lap\"top".into(),
         };
-        fs::create_dir_all(root.join(CLAIMS_DIR)).unwrap();
-        fs::write(root.join(KeyClaim::path(&a)), claim.render(&a)).unwrap();
-        // b's claim saved under a's name would shadow a: ignored.
-        fs::write(root.join(CLAIMS_DIR).join("WRONG.kdl"), claim.render(&b)).unwrap();
-        let claims = load_claims(&root);
-        assert_eq!(claims.len(), 1);
-        assert_eq!(claims.get(&a.to_base64()), Some(&claim));
-        let _ = fs::remove_dir_all(root);
+        assert_eq!(KeyClaim::parse(&claim.render(&a)), Some((a, claim)));
+        let b64 = a.to_base64();
+        // One-line KDL is KDL.
+        assert!(KeyClaim::parse(&format!("key \"{b64}\" {{ person \"a@x\" }}")).is_some());
+        for bad in [
+            format!("key \"{b64}\" {{\n person \"a@x\"\n person \"b@x\"\n}}"),
+            format!("key \"{b64}\" {{\n person \"a\\u{{1b}}[2J@x\"\n}}"),
+            format!("key \"{b64}\" {{\n person \"a\\nb@x\"\n}}"),
+            format!("key \"{b64}\" {{\n person \"a@x\"\n other 1\n}}"),
+            format!("key \"{b64}\" {{\n person \"\"\n}}"),
+            format!("key \"{b64}\" {{\n person \"{}\"\n}}", "x".repeat(300)),
+            format!("key \"{b64}\" {{\n person \"a@x\"\n}}\nkey \"{b64}\""),
+            "key \"AAAA\" { person \"a@x\" }".to_string(),
+            "not kdl {".to_string(),
+        ] {
+            assert_eq!(KeyClaim::parse(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn claim_paths_name_key_and_person() {
+        let a = SecretKey::from_seed(&[1; 32]).public();
+        let ana = KeyClaim::path(&a, "ana@example.com");
+        assert_eq!(ana, KeyClaim::path(&a, " Ana@Example.com"));
+        assert_ne!(ana, KeyClaim::path(&a, "mallory@example.com"));
+        assert!(ana.starts_with(CLAIMS_DIR));
     }
 }

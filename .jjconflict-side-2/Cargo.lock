@@ -1314,6 +1314,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom",
  "jiff",
+ "kdl",
  "libc",
  "pijul-core",
  "rusqlite",

@@ -238,8 +238,10 @@ impl Engine {
         verify_change_file(&self.change_file(hash), hash, known)
     }
 
-    /// Sign each of `hashes` whose first author's key is `key`'s and that
-    /// does not already carry a valid signature by `key`. A signature that
+    /// Sign each of `hashes` that was recorded in this store (a change that
+    /// arrived from a peer is never signed, whatever key it names), whose
+    /// first author's key is `key`'s, and that does not already carry a
+    /// valid signature by `key`. A signature that
     /// is missing, unreadable, or by another key is replaced, so a peer that
     /// relays my change with a planted signature cannot keep it unsigned.
     /// Changes by someone else and Runes' bookkeeping changes (no key; they
@@ -254,7 +256,11 @@ impl Engine {
         let mine = key.public();
         let mine_b64 = mine.to_base64();
         let mut signed = Vec::new();
+        let here = self.recorded_here()?;
         for &hash in hashes {
+            if !here.contains(&hash) {
+                continue;
+            }
             let change = e!("read change", self.changes.get_change(&hash.0))?;
             if matches!(change.hashed.changes.as_slice(), [Hunk::AddRoot { .. }]) {
                 continue;
@@ -582,6 +588,24 @@ mod tests {
             .sign_unsigned(&lock, &[d], &victim)
             .unwrap()
             .is_empty());
+    }
+
+    /// A change that names my key but was not recorded here (a peer made
+    /// it) is never signed by me.
+    #[test]
+    fn sign_unsigned_skips_changes_from_elsewhere() {
+        let s = store("elsewhere");
+        let peer = store("elsewhere-peer");
+        let key = SecretKey::from_seed(&[1; 32]);
+        let forged = record(&peer, "a.md", person(&key));
+        let lock = s.engine.lock_write().unwrap();
+        s.engine.apply_from(&lock, &peer.engine).unwrap();
+        assert!(s
+            .engine
+            .sign_unsigned(&lock, &[forged], &key)
+            .unwrap()
+            .is_empty());
+        assert_eq!(s.engine.signature(forged).unwrap(), None);
     }
 
     #[test]

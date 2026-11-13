@@ -68,7 +68,7 @@ fn claim_group(
     key: &PublicKey,
     authors: &[engine::Author],
 ) -> Result<Option<Group>> {
-    let rel = KeyClaim::path(key);
+    let rel = KeyClaim::path(key, &person.canonical());
     let full = store.path.join(&rel);
     if full.exists() && engine.is_tracked(&rel)? {
         return Ok(None);
@@ -153,8 +153,17 @@ impl Claims {
         }
     }
 
+    /// Claims backed by their key; this machine's own keys count as backed
+    /// before they are signed at push.
     fn map(&self) -> &BTreeMap<String, KeyClaim> {
-        self.map.get_or_init(|| load_claims(&self.root))
+        self.map.get_or_init(|| {
+            let own = runes_home()
+                .map(|h| PersonKeys::new(&h).own_public_keys())
+                .unwrap_or_default();
+            engine::shared(&self.root)
+                .map(|e| load_claims(&e, &own))
+                .unwrap_or_default()
+        })
     }
 
     pub fn person(&self, key: &str) -> Option<String> {

@@ -147,7 +147,7 @@ pub fn signature_problems(
     if hashes.is_empty() {
         return Ok(Vec::new());
     }
-    let known: KnownKeys = load_claims(engine.root())
+    let known: KnownKeys = load_claims(engine, &Default::default())
         .into_iter()
         .map(|(k, c)| (k, c.person))
         .collect();

@@ -178,12 +178,34 @@ change: `$RUNES_HOME/keys/<email>` (an unencrypted OpenSSH private key, mode
 0600, usable with `ssh`) and `<email>.pub`. Recording reads only the `.pub`;
 the author entry is `{key, email, name}`, inside the change hash, so the
 email in it cannot later be removed from history. Before your first change
-from a machine, the store records `.runes/keys/<key>.kdl` naming you and the
-machine; that is how `log` maps a key to a person, one file per machine.
-It is a claim, not a proof. Changes are recorded unsigned; signing (an
-SSHSIG over the change hash, namespace `pijul`, as Pijul writes it) happens
-at push. Runes' own bookkeeping changes have the author `{name = "runes"}`
-and are never signed.
+from a machine, the store records `.runes/keys/<key>-<person tag>.kdl` naming
+you and the machine; that is how `log` maps a key to a person, one file per
+machine and person.
+
+What `log` and `show` print as the author is a claim, not a proof, unless the
+line says `(signed)`. Changes are recorded unsigned; signing (an SSHSIG over
+the change hash, namespace `pijul`, as Pijul writes it) happens at push, and
+only for changes recorded in that store, never for one that arrived from a
+peer. `(signed)` means: signed by the key of the first author entry, which
+is a person entry, the key has a backed claim in the store, and any email the
+entry names is that claim's person. `(invalid signature)` marks a signature
+that fails any of that; unsigned changes carry no marker. `--json` output
+carries the same state as `verification`. Shown by
+`cli/tests/identity.rs::log_and_show_mark_signature_state`.
+
+A key claim is backed only when the change that added its file is by that
+key (first author entry) and signed by it, or was recorded in this store with
+one of this machine's keys. A claim for someone else's key is ignored; so is
+a later edit of a claim file. Backing proves possession of the key, not of
+the email: a key's owner can claim any address, and only a server that
+authenticates the pusher can check that (Not shown). Shown by
+`cli/tests/identity.rs::key_claims_need_the_key_and_cannot_be_squatted`.
+
+Runes' own bookkeeping changes (store root, project, bucket and `.runes`
+directories) have the author `{name = "runes"}`, are never signed, and are
+recognised by rebuilding them from what they say and comparing hashes; any
+other change authored `runes` is shown in `log` and is invalid
+(`core/tests/signatures.rs::forged_bookkeeping_is_shown_and_invalid`).
 `runes init` writes the same fallback chain into the global config on a
 non-interactive first run.
 

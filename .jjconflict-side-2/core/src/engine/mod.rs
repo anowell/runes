@@ -56,6 +56,8 @@ const ROOT_MESSAGE: &str = "runes: store root";
 /// bucket directories) start with this; with author `runes` alone they are
 /// left out of the log.
 const BOOKKEEPING_PREFIX: &str = "runes: ";
+/// The local list of changes recorded in this store, under `.pijul`.
+const RECORDED_HERE: &str = "runes-recorded";
 
 fn channel_name() -> pc::small_string::SmallString {
     pc::small_string::SmallString::from_str(CHANNEL)
@@ -802,6 +804,9 @@ impl Engine {
         for (paths, meta) in groups {
             out.push(self.record_group(&txn, &channel, &wc, paths, meta)?);
         }
+        // Before the commit: a hash noted for a change that never lands is
+        // harmless, a change that lands unnoted would never be signed.
+        self.note_recorded_here(out.iter().flatten())?;
         crash_point("before-commit");
         e!("commit", txn.commit())?;
         Ok(out)
@@ -1312,6 +1317,31 @@ impl Engine {
         }
         e!("commit", txn.commit())?;
         Ok(ChangeHash(hash))
+    }
+
+    /// Note changes recorded in this store, so that only they are signed
+    /// at push: a change that arrived from a peer naming my key must never
+    /// get my signature. The list is local (under `.pijul`, never sent).
+    fn note_recorded_here<'a>(&self, hashes: impl Iterator<Item = &'a ChangeHash>) -> Result<()> {
+        let lines: String = hashes.map(|h| format!("{h}\n")).collect();
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dot_dir(&self.root).join(RECORDED_HERE))?;
+        std::io::Write::write_all(&mut f, lines.as_bytes())?;
+        Ok(())
+    }
+
+    /// Changes recorded in this store (see [`Engine::note_recorded_here`]).
+    pub fn recorded_here(&self) -> Result<BTreeSet<ChangeHash>> {
+        match fs::read_to_string(dot_dir(&self.root).join(RECORDED_HERE)) {
+            Ok(text) => Ok(text.lines().filter_map(ChangeHash::parse).collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Where the change file of `hash` lives in this store.

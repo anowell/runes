@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 mod support;
-use runes_core::authorship::keys::{load_claims, KeyClaim, CLAIMS_DIR};
+use runes_core::authorship::keys::{load_claims, KeyClaim, PersonKeys, CLAIMS_DIR};
 use runes_core::authorship::sshsig::PublicKey;
 use runes_core::authorship::{ON_BEHALF_OF, ROLE, ROLE_AGENT, SESSION};
 use runes_core::engine::{Author, ChangeInfo, ChangeMeta, Engine};
@@ -86,6 +86,28 @@ impl Home {
 
     fn head(&self) -> ChangeInfo {
         self.log().into_iter().next().unwrap()
+    }
+
+    /// The store's backed claims, as this machine sees them.
+    fn claims(&self) -> std::collections::BTreeMap<String, KeyClaim> {
+        let own = PersonKeys::new(&self.env.runes_home()).own_public_keys();
+        load_claims(&Engine::open(&self.store).unwrap(), &own)
+    }
+
+    /// Sign every change by `email`'s key on this machine, as push does.
+    fn sign_all(&self, email: &str) {
+        let engine = Engine::open(&self.store).unwrap();
+        let key = PersonKeys::new(&self.env.runes_home())
+            .secret(&runes_core::identity::Identity::parse(email))
+            .unwrap();
+        let hashes: Vec<_> = engine
+            .log(1000, false)
+            .unwrap()
+            .iter()
+            .map(|c| c.hash)
+            .collect();
+        let lock = engine.lock_write().unwrap();
+        engine.sign_unsigned(&lock, &hashes, &key).unwrap();
     }
 }
 
@@ -225,7 +247,7 @@ fn key_created_once_per_person_per_machine() {
         ]
     );
     // One claim per key in the store, recorded once.
-    let claims = load_claims(&home.store);
+    let claims = home.claims();
     assert_eq!(claims.len(), 2);
     assert_eq!(claims[&key.to_base64()].person, "ana@example.com");
     let claim_changes = home
@@ -299,18 +321,23 @@ fn second_machine_key_file_recorded_and_concurrent_key_files_merge_clean() {
         .log()
         .into_iter()
         .find(|c| {
-            c.paths
-                .contains(&KeyClaim::path(&kb).to_string_lossy().to_string())
+            c.paths.contains(
+                &KeyClaim::path(&kb, "ana@example.com")
+                    .to_string_lossy()
+                    .to_string(),
+            )
         })
         .expect("B recorded its key claim as a change of its own");
     assert_eq!(claim_b.authors[0].key, kb.to_base64());
+    // B's changes reach A signed, as push leaves them.
+    b.sign_all("ana@example.com");
 
     let ea = Engine::open(&a.store).unwrap();
     let eb = Engine::open(&b.store).unwrap();
     let lock = ea.lock_write().unwrap();
     ea.apply_from(&lock, &eb).unwrap();
     drop(lock);
-    let claims = load_claims(&a.store);
+    let claims = a.claims();
     assert_eq!(claims.len(), 2, "{claims:?}");
     for key in [ka, kb] {
         assert_eq!(claims[&key.to_base64()].person, "ana@example.com");
@@ -454,6 +481,64 @@ fn log_and_show_mark_signature_state() {
             .unwrap();
     assert_eq!(shown["created_by"]["verification"]["state"], "invalid");
     assert_eq!(shown["created_by"]["email"], "ana@example.com");
+}
+
+/// Review rn-zoy finding 5: a claim counts only when the key it names
+/// recorded it (signed, or a key of this machine), and a claim someone else
+/// recorded for my key does not stop mine.
+#[test]
+fn key_claims_need_the_key_and_cannot_be_squatted() {
+    use runes_core::authorship::sshsig::SecretKey;
+    let home = Home::new("claim-squat");
+    // Mallory's machine is not this one: her key's secret is not here.
+    let mallory = SecretKey::from_seed(&[3; 32]).public();
+    home.new_rune(&user(ANA), "Ana first");
+    let ana = home.public_key("ana@example.com");
+    // Mallory works in her own replica; her changes arrive by exchange.
+    let peer_dir = home.env.runes_home().join("mallory-replica");
+    copy_dir(&home.store, &peer_dir);
+    let peer = Engine::open(&peer_dir).unwrap();
+    let squat = |key: &PublicKey, person: &str, file: &str| {
+        let rel = KeyClaim::path(key, person);
+        let claim = KeyClaim {
+            person: person.into(),
+            machine: "m".into(),
+        };
+        fs::write(peer_dir.join(&rel), claim.render(key)).unwrap();
+        let lock = peer.lock_write().unwrap();
+        let author = Author {
+            key: key.to_base64(),
+            ..Author::default()
+        };
+        peer.record(&lock, &[rel], &ChangeMeta::new(file, author))
+            .unwrap()
+            .unwrap();
+    };
+    // Unsigned claims by a key that is not this machine's: ignored.
+    squat(&mallory, "ana@example.com", "mallory claims to be ana");
+    // A claim naming Mallory for Ana's key: a different file, and not
+    // backed (unsigned, and its person is not the key's own claim).
+    squat(&ana, "mallory@example.com", "mallory squats ana's key");
+    let engine = Engine::open(&home.store).unwrap();
+    {
+        let lock = engine.lock_write().unwrap();
+        engine.apply_from(&lock, &peer).unwrap();
+    }
+    let claims = home.claims();
+    assert!(!claims.contains_key(&mallory.to_base64()), "{claims:?}");
+    // Ana's own claim was recorded here; the squat arrived unsigned.
+    assert_eq!(claims[&ana.to_base64()].person, "ana@example.com");
+    assert_eq!(claims.len(), 1, "{claims:?}");
+    // From another machine (no own keys), only signed claims count: none yet.
+    assert!(load_claims(&engine, &Default::default()).is_empty());
+    drop(engine);
+    // Signing Ana's changes (push) backs her claim for everyone; Mallory's
+    // squat on Ana's key stays unsigned, so others see Ana.
+    home.sign_all("ana@example.com");
+    let engine = Engine::open(&home.store).unwrap();
+    let elsewhere = load_claims(&engine, &Default::default());
+    assert_eq!(elsewhere[&ana.to_base64()].person, "ana@example.com");
+    assert_eq!(elsewhere.len(), 1, "{elsewhere:?}");
 }
 
 fn copy_dir(from: &Path, to: &Path) {
