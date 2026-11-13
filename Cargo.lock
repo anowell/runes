@@ -3586,6 +3586,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "runes-bench"
+version = "0.0.0"
+dependencies = [
+ "kdl",
+ "runes-core",
+ "serde_json",
+]
+
+[[package]]
 name = "runes-core"
 version = "0.1.0"
 dependencies = [

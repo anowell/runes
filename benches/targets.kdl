@@ -1,0 +1,30 @@
+// Latency targets from rn-4wp: p95 wall time of the release binary as a fresh
+// process, warm OS cache, 30 runs, at the tier's store size.
+//
+// Every target lands ungated (gate=#false); the owning package flips its own
+// targets to gate=#true when it lands, after which a miss fails
+// `cargo bench -p runes-bench`. A target without p95-ms is measured first and
+// then set at measured + 50%.
+//
+// Tiers: small = 5k runes; standard = 100k runes + 20k edits;
+// smoke-1m = 1M runes + 1k edits (opt-in).
+
+target "list.page" tier="standard" p95-ms=20 gate=#false owner="rn-xzr"
+target "show.one" tier="standard" p95-ms=20 gate=#false owner="rn-xzr"
+target "log.one" tier="standard" p95-ms=20 gate=#false owner="rn-xzr"
+target "search.one-match" tier="standard" p95-ms=25 gate=#false owner="rn-xzr"
+target "search.page-all-match" tier="standard" gate=#false owner="rn-xzr"
+target "list.all" tier="standard" p95-ms=500 gate=#false owner="rn-xzr"
+target "cache.cold-rebuild" tier="standard" p95-ms=6000 gate=#false owner="rn-xzr"
+target "cache.catch-up-1000" tier="standard" p95-ms=250 gate=#false owner="rn-xzr"
+target "new.one" tier="standard" p95-ms=50 gate=#false owner="rn-6at"
+target "commit.one" tier="standard" p95-ms=50 gate=#false owner="rn-6at"
+target "commit.100" tier="standard" gate=#false owner="rn-6at"
+target "diff.one" tier="standard" p95-ms=20 gate=#false owner="rn-6at"
+target "commit.one" tier="smoke-1m" p95-ms=80 gate=#false owner="rn-6at"
+target "comment.one" tier="standard" gate=#false owner="rn-ghj"
+target "fold.one" tier="standard" p95-ms=20 gate=#false owner="rn-ghj"
+target "bulk.1000" tier="standard" p95-ms=1000 gate=#false owner="rn-ghj"
+target "merge.comment-resolve" tier="standard" p95-ms=20 gate=#false owner="rn-zzo"
+target "sync.noop" tier="standard" p95-ms=50 gate=#false owner="rn-esd"
+target "pull.100" tier="standard" gate=#false owner="rn-esd"

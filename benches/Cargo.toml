@@ -1,0 +1,20 @@
+[package]
+name = "runes-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Latency benchmarks for the runes binary against generated stores"
+
+# Unit tests run under `cargo test`; `cargo bench` runs only the latency runner.
+[lib]
+bench = false
+
+[dependencies]
+runes-core = { path = "../core" }
+kdl = "6.5"
+serde_json = "1.0"
+
+[[bench]]
+name = "latency"
+path = "latency.rs"
+harness = false

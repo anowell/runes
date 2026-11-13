@@ -24,6 +24,12 @@ record just that rune.
 
 - Build and test with `cargo build` / `cargo test`. `just fix` runs
   `cargo clippy --fix` then `cargo fmt`.
+- `just ci` runs fmt, clippy, tests and the `small` benchmark tier
+  (`cargo bench -p runes-bench -- --tier small`; targets in
+  `benches/targets.kdl`).
+- Tests never touch the real `~/.runes`: integration tests spawn every
+  process through `cli/tests/support::TestEnv` (temp `HOME` and `RUNES_HOME`,
+  `RUNES_TEST_GUARD=1`, which makes the binary exit 70 on the real home).
 - `cli/src/main.rs` holds the commands; `core/` holds the model, schema, cache,
   and the `jj` and `pijul` backends.
 - Vocabulary: a *status* is a *state* (`todo`, `wip`, `closed`) plus an optional
