@@ -1109,3 +1109,81 @@ fn peer_messages_are_escaped() {
         .iter()
         .all(|p| !p.chars().any(char::is_control)));
 }
+
+/// rn-esd review finding 8: two replicas that both write `.mailmap` first
+/// share the change that creates it (fixed bytes), so their entries are
+/// two edits of one file: an order conflict, shown with markers on both and
+/// reported as standing, never a name conflict that hides one side.
+#[test]
+fn first_mailmap_writes_conflict_visibly() {
+    use runes_core::engine::store_paths::{bookkeeping_entry, CLAIMS_DIR_TIMESTAMP};
+    use runes_core::engine::{KnownKeys, Verdict};
+    let (a, b) = pair("mailmap");
+    let mailmap = PathBuf::from(".mailmap");
+    let (msg, secs) = bookkeeping_entry(".mailmap", 2026).unwrap();
+    assert_eq!(secs, CLAIMS_DIR_TIMESTAMP);
+    let mut created = Vec::new();
+    for (s, line) in [(&a, "Ana A <a@x.org>\n"), (&b, "Bo B <b@x.org>\n")] {
+        let lock = s.engine.lock_write().unwrap();
+        created.push(s.engine.ensure_file(&lock, &mailmap, &msg, secs).unwrap());
+        assert_eq!(s.read(&mailmap), "");
+        assert!(
+            s.engine.changed_paths().unwrap().is_empty(),
+            "nothing to record"
+        );
+        fs::write(s.root.join(&mailmap), line).unwrap();
+        let h = s
+            .engine
+            .record(&lock, std::slice::from_ref(&mailmap), &meta("name"))
+            .unwrap()
+            .unwrap();
+        // The name is an edit of the shared empty file, not a new file.
+        let change =
+            pc::change::Change::deserialize(s.engine.change_file(h).to_str().unwrap(), None)
+                .unwrap();
+        assert!(
+            change
+                .hashed
+                .changes
+                .iter()
+                .all(|h| matches!(h, pc::change::Hunk::Edit { .. })),
+            "{:?}",
+            change.hashed.changes
+        );
+    }
+    assert_eq!(created[0], created[1], "the same creating change");
+    assert_eq!(
+        a.engine.verify(created[0], &KnownKeys::new()).unwrap(),
+        Verdict::Bookkeeping
+    );
+    pull(&b, &a);
+    pull(&a, &b);
+    let mut sa = a.engine.change_set().unwrap();
+    let mut sb = b.engine.change_set().unwrap();
+    sa.sort();
+    sb.sort();
+    assert_eq!(sa, sb);
+    for s in [&a, &b] {
+        let text = s.read(&mailmap);
+        assert!(
+            text.contains("Ana A") && text.contains("Bo B") && text.contains(">>>>>>>"),
+            "{text}"
+        );
+        assert_eq!(
+            s.engine.standing_conflicts().unwrap(),
+            vec![mailmap.clone()]
+        );
+    }
+    // The bytes match once each side's marker order is set aside: Pijul
+    // writes the sides in each replica's local order (see
+    // docs/exchange-protocol.md, Conflicts).
+    let sorted = |t: String| {
+        let mut l: Vec<String> = t
+            .lines()
+            .map(|l| l.split(' ').next().unwrap().to_string())
+            .collect();
+        l.sort();
+        l
+    };
+    assert_eq!(sorted(a.read(&mailmap)), sorted(b.read(&mailmap)));
+}

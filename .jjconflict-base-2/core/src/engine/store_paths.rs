@@ -136,18 +136,20 @@ pub fn allowed(path: &str, epoch_year: i16) -> bool {
 }
 
 /// The message and timestamp of the change Runes makes to create the
-/// directory `path` in a store of epoch `epoch_year` (rn-esd review
-/// finding 11), or `None` for a directory Runes never creates by itself:
+/// directory or file `path` in a store of epoch `epoch_year` (rn-esd
+/// review finding 11), or `None` for one Runes never creates by itself:
 ///
+/// - `.mailmap` (empty): `runes: file .mailmap`, [`CLAIMS_DIR_TIMESTAMP`]
 /// - `.runes`, `.runes/keys`: `runes: directory <path>`,
 ///   [`CLAIMS_DIR_TIMESTAMP`]
 /// - a project: `runes: project <name>`, 1 January of the epoch year,
 ///   00:00 UTC
 /// - a bucket: `runes: bucket <project>/<name>`, the bucket's date,
 ///   00:00 UTC
-pub fn bookkeeping_dir(path: &str, epoch_year: i16) -> Option<(String, i64)> {
+pub fn bookkeeping_entry(path: &str, epoch_year: i16) -> Option<(String, i64)> {
     let parts: Vec<&str> = path.split('/').collect();
     match parts.as_slice() {
+        [".mailmap"] => Some((format!("runes: file {path}"), CLAIMS_DIR_TIMESTAMP)),
         [".runes"] | [".runes", "keys"] => {
             Some((format!("runes: directory {path}"), CLAIMS_DIR_TIMESTAMP))
         }
@@ -165,7 +167,7 @@ pub fn bookkeeping_dir(path: &str, epoch_year: i16) -> Option<(String, i64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed, bookkeeping_dir};
+    use super::{allowed, bookkeeping_entry};
 
     const KEY: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRST";
 
@@ -281,14 +283,14 @@ mod tests {
     #[test]
     fn directories_runes_makes() {
         assert_eq!(
-            bookkeeping_dir("rn", 2026),
+            bookkeeping_entry("rn", 2026),
             Some(("runes: project rn".into(), 1_767_225_600))
         );
         assert_eq!(
-            bookkeeping_dir(".runes/keys", 2030).unwrap().1,
+            bookkeeping_entry(".runes/keys", 2030).unwrap().1,
             super::CLAIMS_DIR_TIMESTAMP
         );
-        let (msg, secs) = bookkeeping_dir("rn/0bc", 2026).unwrap();
+        let (msg, secs) = bookkeeping_entry("rn/0bc", 2026).unwrap();
         assert_eq!(msg, "runes: bucket rn/0bc");
         assert_eq!(secs % 86_400, 0);
         for none in [
@@ -299,7 +301,7 @@ mod tests {
             "rn/zzzz",
             ".runes/x",
         ] {
-            assert_eq!(bookkeeping_dir(none, 2026), None, "{none}");
+            assert_eq!(bookkeeping_entry(none, 2026), None, "{none}");
         }
     }
 }

@@ -311,7 +311,7 @@ fn runes_bookkeeping_author_is_constant() {
         )
         .unwrap();
     let (message, secs) =
-        runes_core::engine::store_paths::bookkeeping_dir("proj/0bc", 2026).unwrap();
+        runes_core::engine::store_paths::bookkeeping_entry("proj/0bc", 2026).unwrap();
     engine
         .ensure_dir(&lock, std::path::Path::new("proj/0bc"), &message, secs)
         .unwrap();
@@ -394,18 +394,18 @@ fn forged_bookkeeping_is_shown_and_invalid() {
 /// log and flagged by `verify`.
 #[test]
 fn bookkeeping_is_only_the_directories_runes_makes() {
-    use runes_core::engine::store_paths::bookkeeping_dir;
+    use runes_core::engine::store_paths::bookkeeping_entry;
     use runes_core::engine::{Engine, StoreId};
     let root = std::env::temp_dir().join(format!("runes-forged-dir-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let engine = Engine::init_with_id(&root, &StoreId::new([7; 32], 2026)).unwrap();
     let lock = engine.lock_write().unwrap();
-    let (msg, secs) = bookkeeping_dir("proj", 2026).unwrap();
+    let (msg, secs) = bookkeeping_entry("proj", 2026).unwrap();
     let genuine = engine
         .ensure_dir(&lock, std::path::Path::new("proj"), &msg, secs)
         .unwrap();
-    let (bmsg, bsecs) = bookkeeping_dir("proj/0bc", 2026).unwrap();
+    let (bmsg, bsecs) = bookkeeping_entry("proj/0bc", 2026).unwrap();
     let forged = [
         ("evil", "runes: directory evil".to_string(), secs),
         ("proj/0bd", "runes: bucket proj/0bd".to_string(), bsecs),

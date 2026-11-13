@@ -11,6 +11,7 @@
 //!   it commits. A process killed in between leaves at most an orphan change
 //!   file and the edit still on disk, which the next record picks up.
 
+use crate::identity::MAILMAP_FILE;
 use crate::{Error, Result};
 use pc::change::{
     Atom, Author as PcAuthor, Change, ChangeHeader, Hashed, Hunk, NewVertex, Offsets,
@@ -413,22 +414,30 @@ const DIR_INODE_POS: u64 = 1;
 /// directory whose inode is `parent`: the shape pijul-core's record gives a
 /// folder, with permissions 0o100 (only that bit enters the hash, so the
 /// umask does not matter). Ported from the WP0.5 spike (`dir_change`).
-fn dir_change(
+/// With `file` (its encoding), an empty file instead: the shape record
+/// gives an empty text file (an empty contents block before the name,
+/// permission bit 0o100 clear).
+fn entry_change(
     parent: Position<Option<Hash>>,
     name: &str,
     path: &str,
     header: ChangeHeader,
+    file: Option<pc::Encoding>,
 ) -> Change {
     let cp = |x: u64| ChangePosition(x.into());
     let mut contents = vec![0u8];
     let inode_pos = cp(contents.len() as u64);
     debug_assert_eq!(contents.len() as u64, DIR_INODE_POS);
     contents.push(0);
+    let is_dir = file.is_none();
+    if !is_dir {
+        contents.push(0);
+    }
     let name_start = cp(contents.len() as u64);
     FileMetadata {
-        metadata: InodeMetadata::new(0o100, true),
+        metadata: InodeMetadata::new(if is_dir { 0o100 } else { 0 }, is_dir),
         basename: name,
-        encoding: None,
+        encoding: file.clone(),
     }
     .write(&mut contents);
     let name_end = cp(contents.len() as u64);
@@ -455,7 +464,7 @@ fn dir_change(
         }),
         contents: None,
         path: path.to_string(),
-        encoding: None,
+        encoding: file,
     };
     let deps = parent
         .change
@@ -479,7 +488,7 @@ fn claims_bookkeeping(info: &ChangeInfo) -> bool {
 /// timestamp, path, dependency, and for a root its store id) and the hashes
 /// compared, so a content change authored `runes` never passes. A directory
 /// change must also be one Runes makes in a store of epoch `epoch_year`:
-/// its path, message and timestamp those [`store_paths::bookkeeping_dir`]
+/// its path, message and timestamp those [`store_paths::bookkeeping_entry`]
 /// gives (rn-esd review finding 11), so no peer can pass off a directory of
 /// its choosing, or a canonical one at another time, as bookkeeping.
 pub(crate) fn is_genuine_bookkeeping(change: &Change, hash: &Hash, epoch_year: i16) -> bool {
@@ -503,11 +512,12 @@ pub(crate) fn is_genuine_bookkeeping(change: &Change, hash: &Hash, epoch_year: i
             [Hunk::FileAdd {
                 path,
                 add_name: Atom::NewVertex(name),
+                encoding,
                 ..
             }],
             [dep],
         ) => {
-            let canonical = store_paths::bookkeeping_dir(path, epoch_year);
+            let canonical = store_paths::bookkeeping_entry(path, epoch_year);
             if canonical != Some((header.message.clone(), header.timestamp.as_second())) {
                 return false;
             }
@@ -518,11 +528,17 @@ pub(crate) fn is_genuine_bookkeeping(change: &Change, hash: &Hash, epoch_year: i
                 [p] if p.change == Some(*dep) => *p,
                 _ => return false,
             };
-            dir_change(
+            // `.mailmap` is the one file; every other entry a directory.
+            let file = (path == MAILMAP_FILE).then(|| encoding.clone()).flatten();
+            if (path == MAILMAP_FILE) != file.is_some() {
+                return false;
+            }
+            entry_change(
                 parent,
                 basename,
                 path,
                 fixed_header(&header.message, header.timestamp.as_second()),
+                file,
             )
         }
         _ => return false,
@@ -1287,13 +1303,47 @@ impl Engine {
     /// the write lock serializes applying it.
     pub fn ensure_dir(
         &self,
-        _lock: &WriteLock,
+        lock: &WriteLock,
         path: &Path,
         message: &str,
         secs: i64,
     ) -> Result<ChangeHash> {
+        self.ensure_entry(lock, path, message, secs, None)
+    }
+
+    /// [`Engine::ensure_dir`] for a text file: the change creating `path`
+    /// empty (UTF-8), the same on every replica, so two replicas that
+    /// both write the file first edit one file (an order conflict, shown
+    /// with markers) instead of each adding their own (a name conflict,
+    /// one side hidden; rn-esd review finding 8). A file already on disk
+    /// keeps its text, recorded later as an edit of the empty file.
+    pub fn ensure_file(
+        &self,
+        lock: &WriteLock,
+        path: &Path,
+        message: &str,
+        secs: i64,
+    ) -> Result<ChangeHash> {
+        let utf8: pc::Encoding =
+            serde_json::from_str("\"UTF-8\"").map_err(|e| Error::new(format!("encoding: {e}")))?;
+        self.ensure_entry(lock, path, message, secs, Some(utf8))
+    }
+
+    fn ensure_entry(
+        &self,
+        _lock: &WriteLock,
+        path: &Path,
+        message: &str,
+        secs: i64,
+        file: Option<pc::Encoding>,
+    ) -> Result<ChangeHash> {
         let name = internal(path)?;
-        fs::create_dir_all(self.root.join(path))?;
+        let full = self.root.join(path);
+        if file.is_none() {
+            fs::create_dir_all(&full)?;
+        } else if !full.exists() {
+            fs::write(&full, "")?;
+        }
         let (txn, channel) = self.txn()?;
         if let Some(pos) = Self::file_vertex(&txn, &name)? {
             let hash: Hash = e!("external", txn.read().get_external(&pos.change))?.into();
@@ -1321,7 +1371,8 @@ impl Engine {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let mut change = dir_change(parent, &basename, &name, fixed_header(message, secs));
+        let is_dir = file.is_none();
+        let mut change = entry_change(parent, &basename, &name, fixed_header(message, secs), file);
         let hash = e!(
             "save change",
             self.changes.save_change(&mut change, |_, _| Ok::<
@@ -1336,7 +1387,8 @@ impl Engine {
                 let mut t = txn.write();
                 match pc::fs::find_inode(&*t, &name) {
                     Ok(inode) => inode,
-                    Err(_) => e!("add dir", t.add_dir(&name, 0))?,
+                    Err(_) if is_dir => e!("add dir", t.add_dir(&name, 0))?,
+                    Err(_) => e!("add file", t.add_file(&name, 0))?,
                 }
             };
             let mut updates = HashMap::new();

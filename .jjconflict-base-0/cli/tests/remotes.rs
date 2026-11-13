@@ -183,9 +183,8 @@ impl Machine {
 
 /// A hub machine with store `s` and one shared rune, and `n` other
 /// machines that clone it: even ones over a local path, odd ones over ssh.
-/// People are named by email alone: a display name writes the store's
-/// `.mailmap`, and two replicas creating it at once conflict (reported
-/// separately; outside rn-esd).
+/// People are named by email alone, so no `.mailmap` is written (see
+/// `first_display_names_conflict_visibly_and_stay_reported`).
 fn network(name: &str, n: usize) -> (Machine, Vec<Machine>, String) {
     let hub = Machine::new(&format!("{name}-hub"), "hub@example.com");
     hub.init();
@@ -723,4 +722,37 @@ fn serve_is_scoped_to_known_stores() {
     drop(wire);
     assert!(child.wait().unwrap().success());
     assert!(fresh.join(".pijul").is_dir());
+}
+
+/// rn-esd review finding 8 through the CLI: two people whose first commits
+/// both write `.mailmap` get one conflicted file with both names and
+/// markers on every replica, reported by every later sync until resolved,
+/// and the same change set everywhere.
+#[test]
+fn first_display_names_conflict_visibly_and_stay_reported() {
+    let (hub, mut others, _) = network("names", 2);
+    others[0].user = "Ana A <u0@example.com>".into();
+    others[1].user = "Bo B <u1@example.com>".into();
+    others[0].new_rune("From Ana");
+    others[1].new_rune("From Bo");
+    assert_eq!(others[0].sync_json(&["sync"]).0, 0);
+    let (code, json) = others[1].sync_json(&["sync"]);
+    assert_eq!(code, 3, "{json}");
+    assert!(json["conflicts"].to_string().contains(".mailmap"), "{json}");
+    let (code, json) = others[0].sync_json(&["sync"]);
+    assert_eq!(code, 3, "{json}");
+    for _ in 0..2 {
+        // Reported again: a standing conflict is never forgotten.
+        let (code, json) = others[1].sync_json(&["sync"]);
+        assert_eq!(code, 3, "{json}");
+        assert!(json["conflicts"].to_string().contains(".mailmap"), "{json}");
+    }
+    for m in [&hub, &others[0], &others[1]] {
+        assert_eq!(m.changes(), hub.changes());
+        let text = fs::read_to_string(m.store().join(".mailmap")).unwrap();
+        assert!(
+            text.contains("Ana A") && text.contains("Bo B") && text.contains(">>>>>>>"),
+            "{text}"
+        );
+    }
 }

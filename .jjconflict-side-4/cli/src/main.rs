@@ -1479,6 +1479,17 @@ fn commit_scope(
             (vec![p.clone()], meta)
         })
         .collect();
+    // `.mailmap` itself comes from a fixed-content change, identical on
+    // every replica, so first writes on two machines conflict visibly
+    // (rn-esd review finding 8).
+    if Mailmap::path(&store.path).exists() && !engine.is_tracked(&mailmap_path)? {
+        let epoch_year = engine.store_id()?.epoch_year;
+        if let Some((message, secs)) =
+            engine::store_paths::bookkeeping_entry(MAILMAP_FILE, epoch_year)
+        {
+            engine.ensure_file(&lock, &mailmap_path, &message, secs)?;
+        }
+    }
     let mailmap_changed =
         Mailmap::path(&store.path).exists() && engine.is_modified(&mailmap_path).unwrap_or(true);
     if mailmap_changed {
