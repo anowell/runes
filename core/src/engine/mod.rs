@@ -862,10 +862,12 @@ impl Engine {
         drop(held);
         let lock = WriteLock { _file: file };
         // An apply of changes from elsewhere cut short (rn-ghj) is finished
-        // before anything else writes. One that cannot be finished (an
-        // error that would recur on every try) does not stop every write
-        // on the store: it is reported, its marker stays, and the next
-        // write lock tries again (review H4).
+        // before anything else writes; files it wrote before its commit,
+        // if the commit never came, are put back first (e2e H2). One that
+        // cannot be finished (an error that would recur on every try) does
+        // not stop every write on the store: it is reported, its marker
+        // stays, and the next write lock tries again (review H4).
+        self.unwind_output()?;
         if let Err(e) = crate::merge::repair(self, &lock) {
             eprintln!(
                 "warning: changes received earlier are applied, but updating the working copy for them failed: {e}. \

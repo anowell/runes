@@ -1,5 +1,0 @@
-setup {
-    copy src="target"
-}
-
-destroy { }

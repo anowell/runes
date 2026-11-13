@@ -7,6 +7,7 @@ mod moves;
 mod output;
 mod remote;
 mod saving;
+mod screen;
 mod sync;
 mod table;
 mod user_config;
@@ -1676,22 +1677,34 @@ fn commit_store_changes(
     message: &str,
     author: &CommitAuthor,
 ) -> Result<()> {
-    commit_scope(store, paths, None, message, author).map(|_| ())
+    commit_scope(store, paths, None, message, author, false).map(|_| ())
+}
+
+/// What [`commit_scope`] did besides recording.
+#[derive(Default)]
+struct Committed {
+    /// Drafts given a new id because theirs was taken meanwhile, as (old
+    /// id, new id).
+    reassigned: Vec<(String, String)>,
+    /// Paths not recorded (only when screened, see [`screen`]).
+    skipped: Vec<screen::Skipped>,
 }
 
 /// Record `paths` (or what changed `under` a directory), one change per
-/// rune. Returns the drafts given a new id because theirs was taken
-/// meanwhile, as (old id, new id).
+/// rune. With `screened` (a person's `runes commit`), only valid rune files
+/// and store files are recorded, never a file deletion ([`screen`]).
 fn commit_scope(
     store: &Store,
     paths: &[PathBuf],
     under: Option<&Path>,
     message: &str,
     commit_author: &CommitAuthor,
-) -> Result<Vec<(String, String)>> {
+    screened: bool,
+) -> Result<Committed> {
     let engine = engine_for(store)?;
     let lock = engine.lock_write()?;
     record_identity(store, &commit_author.person())?;
+    let project_wide = paths.is_empty();
     let mut paths: Vec<PathBuf> = if paths.is_empty() {
         engine
             .changed_paths()?
@@ -1723,6 +1736,7 @@ fn commit_scope(
             .ok()
             .map(|doc| doc.id)
     };
+    let mut skipped = Vec::new();
     for mv in engine.infer_moves(&lock, &dirs, &id_of)? {
         if !paths.contains(&mv.to) {
             paths.push(mv.to);
@@ -1736,6 +1750,12 @@ fn commit_scope(
             reassigned.push((old, new));
             *path = rel;
         }
+    }
+    if screened {
+        let (keep, skip) = screen::screen(&engine, std::mem::take(&mut paths), project_wide)?;
+        paths = keep;
+        skipped = skip;
+        screen::note(&skipped);
     }
     let (change_authors, claim) = authors::change_authors(store, &engine, &lock, commit_author)?;
     let meta = || ChangeMeta {
@@ -1786,7 +1806,14 @@ fn commit_scope(
     let recorded = engine.record_each(&lock, &groups)?;
     drop(lock);
     let when = (recorded.iter().any(Option::is_some)).then(now_epoch_secs);
-    cache::refresh(store, &paths, when)?;
+    let mut refreshed = paths.clone();
+    refreshed.extend(
+        skipped
+            .iter()
+            .filter(|s| s.restored)
+            .map(|s| s.path.clone()),
+    );
+    cache::refresh(store, &refreshed, when)?;
     if !raced.is_empty() {
         let list: Vec<String> = raced.iter().map(|p| p.display().to_string()).collect();
         return Err(Error::new(format!(
@@ -1794,7 +1821,52 @@ fn commit_scope(
             list.join(", ")
         )));
     }
-    Ok(reassigned)
+    Ok(Committed {
+        reassigned,
+        skipped,
+    })
+}
+
+/// `runes commit <id>` for a recorded rune whose file was removed by hand:
+/// the deletion is not recorded, the file is written back ([`screen`]), and
+/// the error says so.
+fn removed_by_hand(
+    stores: &[Store],
+    user_config: &UserConfig,
+    cwd: &Path,
+    id_spec: &str,
+) -> Result<Option<Error>> {
+    let (store_hint, id_part) = split_store_prefix(id_spec);
+    let store = resolve_store_with_context(stores, user_config, cwd, store_hint.as_deref())?;
+    let id = if parse_full_id(id_part).is_ok() {
+        id_part.to_string()
+    } else {
+        match user_config.default_project.as_deref() {
+            Some(spec) => format!("{}-{id_part}", split_store_prefix(spec).1),
+            None => return Ok(None),
+        }
+    };
+    let engine = engine_for(&store)?;
+    let gone: Vec<PathBuf> = cache::paths_of(&store, &id)?
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| !store.path.join(p).exists() && engine.is_tracked(p).unwrap_or(false))
+        .collect();
+    if gone.is_empty() {
+        return Ok(None);
+    }
+    let lock = engine.lock_write()?;
+    let (_, skipped) = screen::screen(&engine, gone.clone(), false)?;
+    drop(lock);
+    cache::refresh(&store, &gone, None)?;
+    Ok(Some(Error::new(format!(
+        "Not recorded: {}",
+        skipped
+            .iter()
+            .map(|s| format!("{}: {}", s.path.display(), s.reason))
+            .collect::<Vec<_>>()
+            .join("; ")
+    ))))
 }
 
 /// A draft (a rune file never recorded) whose id a recorded rune took
@@ -3600,7 +3672,16 @@ fn run_show(args: ShowArgs) -> Result<()> {
     let display = user_display(&user_cfg, &store)?;
     let recorded = match at_revision {
         Some((_, annotated)) => Some(annotated),
-        None => engine_for(&store)?.annotate(rel_path, None)?,
+        // A change file the rune needs is damaged (noted for the next
+        // pull): the text is shown without line credits (e2e H4).
+        None => match engine_for(&store)?.annotate(rel_path, None) {
+            Ok(annotated) => annotated,
+            Err(e) if e.to_string().starts_with(engine::UNREADABLE) => {
+                eprintln!("note: {e}");
+                None
+            }
+            Err(e) => return Err(e),
+        },
     };
     print_annotated_rune_doc(
         &content,
@@ -5004,7 +5085,12 @@ fn run_commit(args: CommitArgs) -> Result<()> {
         let mut paths = Vec::new();
         let mut ids = Vec::new();
         for rune_id in &targets {
-            let (s, doc_path) = resolve_rune_id(&cfg, &user_cfg, &cwd, rune_id)?;
+            let (s, doc_path) = match resolve_rune_id(&cfg, &user_cfg, &cwd, rune_id) {
+                Ok(found) => found,
+                Err(err) => {
+                    return Err(removed_by_hand(&cfg, &user_cfg, &cwd, rune_id)?.unwrap_or(err))
+                }
+            };
             if store
                 .as_ref()
                 .is_some_and(|first: &Store| first.name != s.name)
@@ -5056,13 +5142,27 @@ fn run_commit(args: CommitArgs) -> Result<()> {
     let author = resolve_commit_author(&user_cfg, author.as_deref())?;
     // A single rune names its file; a project or store scope records what
     // changed under it.
-    let reassigned = match (targets.is_empty(), paths.first()) {
+    let Committed {
+        reassigned,
+        skipped,
+    } = match (targets.is_empty(), paths.first()) {
         (true, Some(dir)) => {
             let dir = dir.clone();
-            commit_scope(&store, &[], Some(&dir), &msg, &author)?
+            commit_scope(&store, &[], Some(&dir), &msg, &author, true)?
         }
-        _ => commit_scope(&store, &paths, None, &msg, &author)?,
+        _ => commit_scope(&store, &paths, None, &msg, &author, true)?,
     };
+    // A rune named on the command line that was not recorded is an error.
+    if !targets.is_empty() && !skipped.is_empty() {
+        return Err(Error::new(format!(
+            "Not recorded: {}",
+            skipped
+                .iter()
+                .map(|s| format!("{}: {}", s.path.display(), s.reason))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )));
+    }
     if output::json() {
         output::object(serde_json::json!({
             "store": store.name,
@@ -5072,6 +5172,7 @@ fn run_commit(args: CommitArgs) -> Result<()> {
                 .iter()
                 .map(|(from, to)| serde_json::json!({ "from": from, "to": to }))
                 .collect::<Vec<_>>(),
+            "skipped": skipped.iter().map(screen::Skipped::json).collect::<Vec<_>>(),
         }));
     } else {
         println!("Committed changes in {}", store.name);
@@ -6279,7 +6380,28 @@ fn store_doctor(store_name: String) -> Result<()> {
     // The migration rewrites runes: read, rewrite and record under the lock.
     let lock = engine_for(&store)?.lock_write()?;
     let migrated = migrate_store_statuses(&store)?;
+    // Files a commit would not record (e2e H3, L7, M2): removed recorded
+    // runes are written back; the rest is reported.
+    let problems = screen::check(&*engine_for(&store)?, true)?;
+    // Change files (e2e H4): a damaged signature is replaced by one marked
+    // damaged; a missing or damaged change is noted for the next pull.
+    let change_files = engine_for(&store)?.check_change_files()?;
     let json = output::json();
+    if !json {
+        for p in &problems {
+            println!("problem: {}: {}", p.path.display(), p.reason);
+        }
+        for (hash, health) in &change_files {
+            match health {
+                engine::ChangeHealth::Damaged(why) => println!(
+                    "problem: change {hash}: its file is damaged ({why}); run `runes pull` to fetch it again from a replica that has it"
+                ),
+                _ => println!(
+                    "problem: change {hash}: its signature was damaged on disk and is now marked invalid; `runes pull` brings a signed copy back"
+                ),
+            }
+        }
+    }
     if !migrated.is_empty() {
         let author = resolve_commit_author(&user_cfg, None)?;
         commit_store_changes(
@@ -6308,6 +6430,15 @@ fn store_doctor(store_name: String) -> Result<()> {
             "migrated": migrated.len(),
             "indexRebuilt": true,
             "draftsPruned": pruned,
+            "problems": problems.iter().map(screen::Skipped::json).collect::<Vec<_>>(),
+            "changeFiles": change_files.iter().map(|(hash, health)| match health {
+                engine::ChangeHealth::Damaged(why) => serde_json::json!({
+                    "hash": hash.to_string(), "state": "damaged", "reason": why,
+                }),
+                _ => serde_json::json!({
+                    "hash": hash.to_string(), "state": "signature-damaged",
+                }),
+            }).collect::<Vec<_>>(),
         }));
     } else if pruned > 0 {
         println!("Pruned {pruned} draft(s) older than {DRAFT_MAX_AGE_DAYS} days");
