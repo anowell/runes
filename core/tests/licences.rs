@@ -50,20 +50,23 @@ fn allowed(expr: &str) -> bool {
         .any(|alt| alt.split(" AND ").all(allowed_term))
 }
 
-#[test]
-fn licences() {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let output = Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--offline"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("run cargo metadata");
-    assert!(
-        output.status.success(),
-        "cargo metadata failed (run `cargo fetch` once): {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let meta: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+/// Pijul's other crates (and its SSH stack) stay out of the build.
+fn forbidden(name: &str) -> bool {
+    (name.starts_with("pijul-") && name != "pijul-core" && name != "pijul-macros")
+        || name == "libpijul"
+        || name.starts_with("thrussh")
+}
+
+/// Problems in `cargo metadata --all-features` output: a resolved
+/// third-party package under a licence not allowed, a forbidden crate in
+/// the resolve graph, or one a workspace member declares in any form
+/// (optional, behind a feature, any kind, any target), resolved or not.
+///
+/// Not visible here: C code that `-sys` crates bundle, which cargo
+/// metadata reports under the Rust crate's licence. The one in this build
+/// is `libgit2-sys` (pijul-core's `git2` feature): libgit2 is GPL-2.0 with
+/// a linking exception, which permits linking it into Runes.
+fn problems(meta: &serde_json::Value) -> (Vec<String>, usize) {
     let members: Vec<&str> = meta["workspace_members"]
         .as_array()
         .unwrap()
@@ -80,11 +83,22 @@ fn licences() {
     let mut checked = 0;
     for package in meta["packages"].as_array().unwrap() {
         let id = package["id"].as_str().unwrap();
-        if members.contains(&id) || !resolved.contains(&id) {
+        let name = package["name"].as_str().unwrap();
+        if members.contains(&id) {
+            for dep in package["dependencies"].as_array().into_iter().flatten() {
+                let dep_name = dep["name"].as_str().unwrap_or("");
+                if forbidden(dep_name) {
+                    bad.push(format!(
+                        "{name} declares {dep_name}: only pijul-core may be linked from Pijul"
+                    ));
+                }
+            }
+            continue;
+        }
+        if !resolved.contains(&id) {
             continue;
         }
         checked += 1;
-        let name = package["name"].as_str().unwrap();
         let licence = package["license"].as_str().unwrap_or("");
         if EXCEPTIONS
             .iter()
@@ -95,16 +109,59 @@ fn licences() {
         if !allowed(licence) {
             bad.push(format!("{name} {}: {licence:?}", package["version"]));
         }
-        // Pijul's other crates (and its SSH stack) stay out of the build.
-        if (name.starts_with("pijul-") && name != "pijul-core" && name != "pijul-macros")
-            || name == "libpijul"
-            || name.starts_with("thrussh")
-        {
+        if forbidden(name) {
             bad.push(format!("{name}: only pijul-core may be linked from Pijul"));
         }
     }
+    (bad, checked)
+}
+
+#[test]
+fn licences() {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    // Every feature of every member: an optional dependency behind a
+    // feature that is off by default is still checked.
+    let output = Command::new(cargo)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--offline",
+            "--all-features",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed (run `cargo fetch` once): {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let meta: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let (bad, checked) = problems(&meta);
     assert!(checked > 50, "only {checked} packages checked");
     assert!(bad.is_empty(), "licences not allowed:\n{}", bad.join("\n"));
+}
+
+/// A forbidden crate a member only declares (optional, behind a feature
+/// that is off) is caught even when it is not in the resolve graph.
+#[test]
+fn a_feature_gated_forbidden_dependency_is_caught() {
+    let meta = serde_json::json!({
+        "workspace_members": ["path+file:///w/core#runes-core@0.1.0"],
+        "resolve": {"nodes": [{"id": "path+file:///w/core#runes-core@0.1.0"}]},
+        "packages": [{
+            "id": "path+file:///w/core#runes-core@0.1.0",
+            "name": "runes-core",
+            "dependencies": [
+                {"name": "pijul-core", "optional": false, "kind": null},
+                {"name": "pijul-remote", "optional": true, "kind": null}
+            ]
+        }]
+    });
+    let (bad, _) = problems(&meta);
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert!(bad[0].contains("pijul-remote"), "{bad:?}");
 }
 
 #[test]

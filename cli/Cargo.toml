@@ -7,8 +7,6 @@ edition = "2021"
 
 [dependencies]
 runes-core = { path = "../core" }
-serde = { version = "1.0", features = ["derive"] }
-toml = "1.0"
 kdl = "6.5"
 atty = "0.2"
 clap = { version = "4.4", features = ["derive"] }
