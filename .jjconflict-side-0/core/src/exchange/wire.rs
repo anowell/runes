@@ -6,7 +6,7 @@
 //! raw frames after the JSON frame that names them. Anything else ends the
 //! session with an error.
 
-use super::{Peer, PutReport, Server, PROTOCOL_MAX, PROTOCOL_MIN};
+use super::{Peer, PutReport, Server, MAX_PUT_BYTES, PROTOCOL_MAX, PROTOCOL_MIN};
 use crate::engine::{ChangeHash, LogPage, LogPosition, StoreId, MAX_CHANGE_BYTES};
 use crate::{Error, Result};
 use serde_json::{json, Value};
@@ -349,10 +349,14 @@ fn handle(
         "put" => {
             let hashes = parse_hashes(req, "hashes")?;
             let mut changes = Vec::with_capacity(hashes.len());
+            // The total is bounded as the frames arrive, not after.
+            let mut total = 0usize;
             for h in hashes {
-                let bytes = read_frame(r, MAX_FRAME)?.ok_or_else(|| {
-                    Error::new("exchange: the peer closed the stream in the middle of a push")
-                })?;
+                let bytes =
+                    read_frame(r, MAX_FRAME.min(MAX_PUT_BYTES - total))?.ok_or_else(|| {
+                        Error::new("exchange: the peer closed the stream in the middle of a push")
+                    })?;
+                total += bytes.len();
                 changes.push((h, bytes));
             }
             let report = server.put(&changes)?;
@@ -494,10 +498,13 @@ impl<R: Read, W: Write> Peer for Wire<R, W> {
             ));
         }
         let mut out = Vec::with_capacity(count);
+        let mut total = 0usize;
         for _ in 0..count {
-            out.push(read_frame(&mut self.r, MAX_FRAME)?.ok_or_else(|| {
-                Error::new("exchange: the peer closed the connection mid-transfer")
-            })?);
+            let bytes = read_frame(&mut self.r, MAX_FRAME.min(MAX_PUT_BYTES - total))?.ok_or_else(
+                || Error::new("exchange: the peer closed the connection mid-transfer"),
+            )?;
+            total += bytes.len();
+            out.push(bytes);
         }
         Ok(out)
     }

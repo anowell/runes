@@ -1,0 +1,521 @@
+//! Runes' exchange (rn-esd): moving changes between replicas of one store.
+//!
+//! Protocol v1 (`docs/exchange-protocol.md`): a session opens with `hello`
+//! (protocol versions and the store id; stores with different ids refuse
+//! each other), then the client asks for the peer's `state`, pages of its
+//! `log`, which changes it `lacks`, and `get`s or `put`s change files. The
+//! receiving side checks every change file against its hash, saves it, and
+//! applies a batch whole, under its own write lock, then runs its
+//! [`PostApply`] hook (merge resolvers, rn-zzo; until they exist the default
+//! only reports conflicts).
+//!
+//! Transports: [`Server`] in process for a local path, [`wire`] over a byte
+//! stream for `runes serve --stdio` and ssh. Applying is idempotent, so an
+//! interrupted exchange is finished by running it again.
+
+pub mod wire;
+
+use crate::authorship::keys::load_claims;
+use crate::authorship::sshsig::SecretKey;
+use crate::engine::{
+    Applied, ChangeHash, Engine, KnownKeys, LogPage, LogPosition, StoreId, Verdict, WriteLock,
+};
+use crate::{Error, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const PROTOCOL_MIN: u64 = 1;
+pub const PROTOCOL_MAX: u64 = 1;
+
+/// Changes per `get`, and at most this many bytes per `put`.
+const GET_BATCH: usize = 200;
+const PUT_BATCH: usize = 1000;
+const PUT_BATCH_BYTES: usize = 64 << 20;
+/// The most a peer may push in one `put`.
+pub const MAX_PUT_BYTES: usize = 256 << 20;
+
+/// What a `put` did on the receiving side.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PutReport {
+    pub applied: Vec<ChangeHash>,
+    pub paths: Vec<PathBuf>,
+    /// Files left in conflict after the receiver's resolvers ran.
+    pub conflicts: Vec<PathBuf>,
+    /// Files whose unrecorded edit on the receiving side was left alone.
+    pub drafts_kept: Vec<PathBuf>,
+    /// Changes whose signature did not verify, and why.
+    pub signatures: Vec<(ChangeHash, String)>,
+    /// The receiver's state afterwards.
+    pub state: String,
+}
+
+/// The other side of a session, as the client sees it.
+pub trait Peer {
+    /// Negotiate the protocol version and check the store id (`None` when
+    /// cloning). Returns the peer's store id.
+    fn hello(&mut self, store: Option<&StoreId>) -> Result<StoreId>;
+    fn state(&mut self) -> Result<LogPosition>;
+    /// The log position just after the change at which the peer had
+    /// `state`, if it ever had it.
+    fn position(&mut self, state: &str) -> Result<Option<u64>>;
+    fn log(&mut self, from: u64, limit: usize) -> Result<LogPage>;
+    fn lacks(&mut self, hashes: &[ChangeHash]) -> Result<Vec<ChangeHash>>;
+    fn get(&mut self, hashes: &[ChangeHash]) -> Result<Vec<Vec<u8>>>;
+    fn put(&mut self, changes: &[(ChangeHash, Vec<u8>)]) -> Result<PutReport>;
+    fn bye(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// What a store does right after applying received changes, still under
+/// its write lock: the merge resolvers (rn-zzo) and fold (rn-ghj) plug in
+/// here. Returns the files still in conflict.
+pub trait PostApply {
+    fn after_apply(
+        &self,
+        engine: &Engine,
+        lock: &WriteLock,
+        applied: &Applied,
+    ) -> Result<Vec<PathBuf>>;
+}
+
+/// The default hook: resolves nothing, reports the conflicts the engine
+/// found in the files the batch touched.
+pub struct ReportConflicts;
+
+impl PostApply for ReportConflicts {
+    fn after_apply(&self, _: &Engine, _: &WriteLock, applied: &Applied) -> Result<Vec<PathBuf>> {
+        Ok(applied.conflicts.clone())
+    }
+}
+
+/// The outcome of applying a received batch.
+#[derive(Clone, Debug, Default)]
+pub struct ApplyOutcome {
+    pub applied: Applied,
+    pub conflicts: Vec<PathBuf>,
+    /// Applied changes whose signature does not verify (see
+    /// [`signature_problems`]).
+    pub signatures: Vec<(ChangeHash, String)>,
+}
+
+/// Check, save and apply received change files as one batch.
+pub fn receive_batch(
+    engine: &Engine,
+    hook: &dyn PostApply,
+    changes: &[(ChangeHash, Vec<u8>)],
+) -> Result<ApplyOutcome> {
+    for (hash, bytes) in changes {
+        engine.receive_change(*hash, bytes)?;
+    }
+    let hashes: Vec<ChangeHash> = changes.iter().map(|(h, _)| *h).collect();
+    apply_batch(engine, hook, &hashes)
+}
+
+/// Apply saved change files as one batch, under the store's write lock,
+/// then its hook (still under the lock), then check their signatures.
+pub fn apply_batch(
+    engine: &Engine,
+    hook: &dyn PostApply,
+    hashes: &[ChangeHash],
+) -> Result<ApplyOutcome> {
+    let lock = engine.lock_write()?;
+    let applied = engine.apply_received(&lock, hashes)?;
+    let conflicts = if applied.applied.is_empty() {
+        Vec::new()
+    } else {
+        hook.after_apply(engine, &lock, &applied)?
+    };
+    drop(lock);
+    let signatures = signature_problems(engine, &applied.applied)?;
+    Ok(ApplyOutcome {
+        applied,
+        conflicts,
+        signatures,
+    })
+}
+
+/// Policy on receive (v1): a change is accepted whatever its signature
+/// says; changes that are unsigned are accepted silently (recording needs no
+/// key, and Runes' own bookkeeping is never signed); a signature that does
+/// not verify, is not the first author's, or is by a key the store has no
+/// claim for is reported. A hub may refuse such changes instead.
+pub fn signature_problems(
+    engine: &Engine,
+    hashes: &[ChangeHash],
+) -> Result<Vec<(ChangeHash, String)>> {
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let known: KnownKeys = load_claims(engine, &Default::default())
+        .into_iter()
+        .map(|(k, c)| (k, c.person))
+        .collect();
+    let mut out = Vec::new();
+    for h in hashes {
+        if let Verdict::Invalid(why) = engine.verify(*h, &known)? {
+            out.push((*h, why.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+/// The serving side of a session, for one store.
+pub struct Server {
+    root: PathBuf,
+    engine: Option<Engine>,
+    /// Create the store on `hello` when there is none (`store publish`).
+    init: bool,
+    hook: Box<dyn PostApply>,
+    version: Option<u64>,
+}
+
+impl Server {
+    pub fn new(root: &Path, init: bool, hook: Box<dyn PostApply>) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            engine: None,
+            init,
+            hook,
+            version: None,
+        }
+    }
+
+    pub fn greeted(&self) -> bool {
+        self.version.is_some()
+    }
+
+    fn engine(&self) -> Result<&Engine> {
+        self.engine
+            .as_ref()
+            .ok_or_else(|| Error::new("exchange: the session must start with hello"))
+    }
+
+    /// Agree on a version in `lo..=hi` and check the store id.
+    pub fn hello(&mut self, lo: u64, hi: u64, id: Option<&StoreId>) -> Result<(u64, StoreId)> {
+        let version = hi.min(PROTOCOL_MAX);
+        if lo > hi || version < lo.max(PROTOCOL_MIN) {
+            return Err(Error::new(format!(
+                "exchange: protocol version mismatch: this runes speaks {PROTOCOL_MIN} to {PROTOCOL_MAX}, the peer {lo} to {hi}"
+            )));
+        }
+        let engine = match (crate::engine::is_store(&self.root), self.init, id) {
+            (true, _, _) => Engine::open(&self.root)?,
+            (false, true, Some(id)) => Engine::init_with_id(&self.root, id)?,
+            (false, true, None) => {
+                return Err(Error::new("exchange: creating a store needs its store id"))
+            }
+            (false, false, _) => {
+                return Err(Error::new(format!(
+                    "no runes store at {}",
+                    self.root.display()
+                )))
+            }
+        };
+        let mine = engine.store_id()?;
+        if let Some(id) = id {
+            if *id != mine {
+                return Err(Error::new(
+                    "exchange: these are different stores (their store ids differ); they never sync",
+                ));
+            }
+        }
+        self.engine = Some(engine);
+        self.version = Some(version);
+        Ok((version, mine))
+    }
+
+    pub fn state(&self) -> Result<LogPosition> {
+        self.engine()?.channel_position()
+    }
+
+    pub fn position(&self, state: &str) -> Result<Option<u64>> {
+        self.engine()?.state_position(state)
+    }
+
+    pub fn log(&self, from: u64, limit: usize) -> Result<LogPage> {
+        self.engine()?.log_page(from, limit)
+    }
+
+    pub fn lacks(&self, hashes: &[ChangeHash]) -> Result<Vec<ChangeHash>> {
+        self.engine()?.lacks(hashes)
+    }
+
+    pub fn get(&self, hashes: &[ChangeHash]) -> Result<Vec<Vec<u8>>> {
+        let engine = self.engine()?;
+        hashes.iter().map(|h| engine.change_bytes(*h)).collect()
+    }
+
+    pub fn put(&self, changes: &[(ChangeHash, Vec<u8>)]) -> Result<PutReport> {
+        let total: usize = changes.iter().map(|(_, b)| b.len()).sum();
+        if total > MAX_PUT_BYTES {
+            return Err(Error::new("exchange: the push is larger than allowed"));
+        }
+        let engine = self.engine()?;
+        let out = receive_batch(engine, self.hook.as_ref(), changes)?;
+        Ok(PutReport {
+            applied: out.applied.applied,
+            paths: out.applied.paths,
+            conflicts: out.conflicts,
+            drafts_kept: out.applied.drafts_kept,
+            signatures: out.signatures,
+            state: engine.channel_position()?.state,
+        })
+    }
+}
+
+impl Peer for Server {
+    fn hello(&mut self, store: Option<&StoreId>) -> Result<StoreId> {
+        Server::hello(self, PROTOCOL_MIN, PROTOCOL_MAX, store).map(|(_, id)| id)
+    }
+    fn state(&mut self) -> Result<LogPosition> {
+        Server::state(self)
+    }
+    fn position(&mut self, state: &str) -> Result<Option<u64>> {
+        Server::position(self, state)
+    }
+    fn log(&mut self, from: u64, limit: usize) -> Result<LogPage> {
+        Server::log(self, from, limit)
+    }
+    fn lacks(&mut self, hashes: &[ChangeHash]) -> Result<Vec<ChangeHash>> {
+        Server::lacks(self, hashes)
+    }
+    fn get(&mut self, hashes: &[ChangeHash]) -> Result<Vec<Vec<u8>>> {
+        Server::get(self, hashes)
+    }
+    fn put(&mut self, changes: &[(ChangeHash, Vec<u8>)]) -> Result<PutReport> {
+        Server::put(self, changes)
+    }
+}
+
+/// What the client remembers about a remote between sessions, so a
+/// session asks only for what is new: the remote's state when we last had
+/// all of it (`pulled`), and how much of our log it held when we last
+/// pushed (`pushed`, with the remote state then). Hints only: a hint the
+/// remote does not recognise is ignored and the full log is compared.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Hints {
+    pub pulled: Option<String>,
+    pub pushed: Option<(u64, String)>,
+}
+
+fn hints_path(root: &Path) -> PathBuf {
+    root.join(".pijul").join("runes-remotes.json")
+}
+
+impl Hints {
+    pub fn load(root: &Path, remote: &str) -> Self {
+        let Some(all) = fs::read(hints_path(root))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        else {
+            return Self::default();
+        };
+        let Some(v) = all.get(remote) else {
+            return Self::default();
+        };
+        Self {
+            pulled: v.get("pulled").and_then(|s| s.as_str()).map(str::to_string),
+            pushed: v
+                .get("pushed")
+                .and_then(|p| Some((p.get(0)?.as_u64()?, p.get(1)?.as_str()?.to_string()))),
+        }
+    }
+
+    /// Save atomically (write, then rename). Two processes saving at once
+    /// keep one of their hints; both were true when written.
+    pub fn save(&self, root: &Path, remote: &str) -> Result<()> {
+        let path = hints_path(root);
+        let mut all = fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({}));
+        all[remote] = serde_json::json!({
+            "pulled": self.pulled,
+            "pushed": self.pushed.as_ref().map(|(n, s)| serde_json::json!([n, s])),
+        });
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        fs::write(&tmp, all.to_string())?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+}
+
+/// What a pull did.
+#[derive(Clone, Debug, Default)]
+pub struct PullReport {
+    pub fetched: usize,
+    pub outcome: ApplyOutcome,
+}
+
+/// What a push did.
+#[derive(Clone, Debug, Default)]
+pub struct PushReport {
+    pub sent: Vec<ChangeHash>,
+    pub signed: Vec<ChangeHash>,
+    pub report: PutReport,
+}
+
+/// Fetch the changes the peer has and this store lacks, and apply them
+/// here as one batch (under this store's lock, with `hook`).
+pub fn pull(
+    engine: &Engine,
+    peer: &mut dyn Peer,
+    remote: &str,
+    hook: &dyn PostApply,
+) -> Result<PullReport> {
+    let root = engine.root().to_path_buf();
+    let mut hints = Hints::load(&root, remote);
+    peer.hello(Some(&engine.store_id()?))?;
+    let theirs = peer.state()?;
+    let ours = engine.channel_position()?;
+    if theirs.state == ours.state {
+        peer.bye()?;
+        return Ok(PullReport::default());
+    }
+    let mut from = 0;
+    if let Some(state) = &hints.pulled {
+        from = peer.position(state)?.unwrap_or(0);
+    }
+    let mut missing = Vec::new();
+    let mut end_state;
+    loop {
+        let page = peer.log(from, wire::PAGE)?;
+        if page.next < from || (page.hashes.is_empty() && !page.done) {
+            return Err(Error::new("exchange: the peer's log pages do not advance"));
+        }
+        missing.extend(engine.lacks(&page.hashes)?);
+        from = page.next;
+        end_state = page.state;
+        if page.done {
+            break;
+        }
+    }
+    for chunk in missing.chunks(GET_BATCH) {
+        let bytes = peer.get(chunk)?;
+        for (hash, bytes) in chunk.iter().zip(bytes) {
+            engine.receive_change(*hash, &bytes)?;
+        }
+    }
+    peer.bye()?;
+    let outcome = if missing.is_empty() {
+        ApplyOutcome::default()
+    } else {
+        apply_batch(engine, hook, &missing)?
+    };
+    hints.pulled = Some(end_state);
+    hints.save(&root, remote)?;
+    Ok(PullReport {
+        fetched: missing.len(),
+        outcome,
+    })
+}
+
+/// Send the peer the changes it lacks. Before sending, each unsigned change
+/// whose first author's key is `key`'s is signed (Runes' own bookkeeping
+/// changes carry no key and stay unsigned).
+pub fn push(
+    engine: &Engine,
+    peer: &mut dyn Peer,
+    remote: &str,
+    key: Option<&SecretKey>,
+) -> Result<PushReport> {
+    let root = engine.root().to_path_buf();
+    let mut hints = Hints::load(&root, remote);
+    peer.hello(Some(&engine.store_id()?))?;
+    let theirs = peer.state()?;
+    let ours = engine.channel_position()?;
+    if theirs.state == ours.state {
+        peer.bye()?;
+        return Ok(PushReport::default());
+    }
+    let mut from = 0;
+    if let Some((n, state)) = &hints.pushed {
+        if peer.position(state)?.is_some() {
+            from = (*n).min(ours.changes);
+        }
+    }
+    let mut missing = Vec::new();
+    let mut end = from;
+    loop {
+        let page = engine.log_page(from, wire::PAGE)?;
+        if !page.hashes.is_empty() {
+            missing.extend(peer.lacks(&page.hashes)?);
+        }
+        from = page.next;
+        end = end.max(page.next);
+        if page.done {
+            break;
+        }
+    }
+    let mut signed = Vec::new();
+    if let (Some(key), false) = (key, missing.is_empty()) {
+        let lock = engine.lock_write()?;
+        signed = engine.sign_unsigned(&lock, &missing, key)?;
+    }
+    let mut report = PutReport {
+        state: theirs.state.clone(),
+        ..PutReport::default()
+    };
+    let mut batch: Vec<(ChangeHash, Vec<u8>)> = Vec::new();
+    let mut batch_bytes = 0;
+    let flush = |batch: &mut Vec<(ChangeHash, Vec<u8>)>,
+                 report: &mut PutReport,
+                 peer: &mut dyn Peer|
+     -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let r = peer.put(batch)?;
+        report.applied.extend(r.applied);
+        report.paths.extend(r.paths);
+        report.conflicts.extend(r.conflicts);
+        report.drafts_kept.extend(r.drafts_kept);
+        report.signatures.extend(r.signatures);
+        report.state = r.state;
+        batch.clear();
+        Ok(())
+    };
+    for h in &missing {
+        let bytes = engine.change_bytes(*h)?;
+        if !batch.is_empty()
+            && (batch.len() >= PUT_BATCH || batch_bytes + bytes.len() > PUT_BATCH_BYTES)
+        {
+            flush(&mut batch, &mut report, peer)?;
+            batch_bytes = 0;
+        }
+        batch_bytes += bytes.len();
+        batch.push((*h, bytes));
+    }
+    flush(&mut batch, &mut report, peer)?;
+    peer.bye()?;
+    report.conflicts.sort();
+    report.conflicts.dedup();
+    hints.pushed = Some((end, report.state.clone()));
+    hints.save(&root, remote)?;
+    Ok(PushReport {
+        sent: missing,
+        signed,
+        report,
+    })
+}
+
+/// Make a new store at `root` that replicates the peer's: the same store id
+/// (so the same root change), then everything the peer has.
+pub fn clone(
+    root: &Path,
+    peer: &mut dyn Peer,
+    remote: &str,
+    hook: &dyn PostApply,
+) -> Result<PullReport> {
+    let id = peer.hello(None)?;
+    let engine = Engine::init_with_id(root, &id)?;
+    if engine.store_id()? != id {
+        return Err(Error::new(format!(
+            "{} already holds a different store",
+            root.display()
+        )));
+    }
+    pull(&engine, peer, remote, hook)
+}

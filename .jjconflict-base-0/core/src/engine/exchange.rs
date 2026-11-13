@@ -244,11 +244,10 @@ impl Engine {
             .ok_or_else(|| Error::new("change file has no directory"))?;
         fs::create_dir_all(dir)?;
         let tmp = dir.join(format!(".recv-{}-{}", std::process::id(), hash));
-        {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-        }
+        // No fsync, as for the change files `record` writes: on macOS it is a
+        // full device flush, about 8 ms a change (pull.100 bench), and a file
+        // lost to a crash before it is applied is fetched again next time.
+        fs::File::create(&tmp)?.write_all(bytes)?;
         fs::rename(&tmp, &dest)?;
         Ok(Received {
             hash,

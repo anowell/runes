@@ -57,3 +57,4 @@ record just that rune.
 - `docs/schema.md`: KDL frontmatter, ID rules, store layout, index
   freshness, references, JSON output.
 - `docs/configuration.md`: global and local config keys.
+- `docs/exchange-protocol.md`: remotes, pull/push/sync, the wire protocol.
