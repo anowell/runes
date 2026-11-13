@@ -1664,6 +1664,28 @@ fn lookup_path_in(store: &Store, id: &str) -> Result<Option<PathBuf>> {
     Ok(path.map(PathBuf::from))
 }
 
+/// Every path the index holds for rune `id`, after catching it up with the
+/// channel, so every recorded rune is in it (rn-ghj: a draft's id taken by
+/// a rune that arrived meanwhile). `None` when the store has no index yet:
+/// the caller lists the buckets instead.
+pub fn paths_of(store: &Store, id: &str) -> Result<Option<Vec<PathBuf>>> {
+    if !cache_path(store)?.exists() {
+        return Ok(None);
+    }
+    healing(store, || {
+        let index = get(store)?;
+        let mut stmt = index
+            .conn
+            .prepare_cached("SELECT path FROM runes WHERE id = ?1 ORDER BY path")?;
+        let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(PathBuf::from(row?));
+        }
+        Ok(Some(out))
+    })
+}
+
 /// Every (id, path) the index holds for a bare short id, across projects.
 /// Never rebuilds: no usable index is `None`.
 pub fn lookup_short(store: &Store, short: &str) -> Result<Option<Vec<(String, PathBuf)>>> {

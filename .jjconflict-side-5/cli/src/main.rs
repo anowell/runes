@@ -1592,19 +1592,16 @@ fn reassign_taken_draft(
     let Some(id) = layout::path_id(rel) else {
         return Ok(None);
     };
-    // Where the index saw the id, and the draft's own bucket: two cheap
-    // looks, not a listing of every bucket (`new.one` pays this). A taken id
-    // in another bucket the index has not caught up with is missed here and
-    // listed as a duplicate by the merge (rn-zzo).
+    // Every file holding the id: the index, caught up with the channel
+    // first, holds every recorded rune; without an index, the project's
+    // bucket listings (rn-6at). Plus the draft's own bucket, for a rune
+    // placed there and not indexed yet.
     let parent = rel.parent().unwrap_or(Path::new(""));
-    let prefix = format!(
-        "{}--",
-        layout::path_id(rel)
-            .and_then(|i| parse_full_id(&i).ok())
-            .map(|p| p.short)
-            .unwrap_or_default()
-    );
-    let mut candidates: Vec<PathBuf> = cache::lookup_path(store, &id)?.into_iter().collect();
+    let prefix = format!("{}--", parse_full_id(&id)?.short);
+    let mut candidates = match cache::paths_of(store, &id)? {
+        Some(paths) => paths,
+        None => layout::resolve(&store.path, &id)?,
+    };
     for entry in fs::read_dir(store.path.join(parent))?.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with(&prefix) {

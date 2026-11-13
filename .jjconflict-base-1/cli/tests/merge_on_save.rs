@@ -487,6 +487,65 @@ fn draft_id_taken_meanwhile_is_reassigned() {
     let _ = fs::remove_dir_all(&other);
 }
 
+/// The same, with the taking rune in another bucket and the index built
+/// before it arrived (decision 162's gap): the check catches the index up
+/// first, so the id is still seen as taken and no two runes share it.
+#[test]
+fn draft_id_taken_in_another_bucket_is_reassigned() {
+    let s = setup("mos-taken-elsewhere");
+    s.new_rune("Seed");
+    let draft = s.json(&["new", "--project", "test:proj", "My draft", "--no-commit"]);
+    let draft_id = draft["id"].as_str().unwrap().to_string();
+    let draft_path = PathBuf::from(draft["path"].as_str().unwrap());
+    let rel = draft_path.strip_prefix(&s.path).unwrap().to_path_buf();
+    // The index is current now, and will lag behind the pull below.
+    s.ok(&["list", "--project", "test:proj"]);
+    let other = s.env.home().join("replica-elsewhere");
+    copy_dir(&s.path, &other);
+    fs::remove_file(other.join(&rel)).unwrap();
+    let bucket = PathBuf::from("proj").join("011");
+    assert_ne!(rel.parent().unwrap(), bucket.as_path());
+    let theirs_rel = bucket.join(format!(
+        "{}--theirs.md",
+        draft_id.trim_start_matches("proj-")
+    ));
+    let them = Engine::open(&other).unwrap();
+    {
+        let lock = them.lock_write().unwrap();
+        runes_core::layout::prepare_dir(&them, &lock, &bucket).unwrap();
+        fs::write(
+            other.join(&theirs_rel),
+            format!("---\ntask \"{draft_id}\" {{\n  status \"todo\"\n}}\n---\n\n# Theirs\n"),
+        )
+        .unwrap();
+        them.record(
+            &lock,
+            std::slice::from_ref(&theirs_rel),
+            &ChangeMeta::new("theirs", Author::new("them", "them@x")),
+        )
+        .unwrap()
+        .unwrap();
+    }
+    {
+        let ours = s.engine();
+        let lock = ours.lock_write().unwrap();
+        runes_core::merge::testing::pull(&ours, &lock, &them, &mut |_| {}).unwrap();
+    }
+    assert!(s.path.join(&theirs_rel).exists());
+    let committed = s.json(&["commit", "--store", "test"]);
+    let reassigned = committed["reassigned"].as_array().unwrap();
+    assert_eq!(reassigned.len(), 1, "{committed}");
+    assert_eq!(reassigned[0]["from"], draft_id.as_str());
+    let tracked = s.engine().tracked_files().unwrap();
+    let holders: Vec<_> = tracked
+        .iter()
+        .filter(|p| runes_core::layout::path_matches(p, &draft_id))
+        .collect();
+    assert_eq!(holders, vec![&theirs_rel], "two runes hold {draft_id}");
+    s.assert_clean();
+    let _ = fs::remove_dir_all(&other);
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap().flatten() {
