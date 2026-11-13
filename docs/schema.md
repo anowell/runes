@@ -60,7 +60,7 @@ Index (not canonical, rebuildable; `core/src/index/`):
 
 ```text
 ~/.runes/cache/
-  <store>.sqlite        # sqlite, WAL; schema version (7) in PRAGMA user_version
+  <store>.sqlite        # sqlite, WAL; schema version (9) in PRAGMA user_version
   <store>.sqlite.lock   # serializes index writers
 ```
 

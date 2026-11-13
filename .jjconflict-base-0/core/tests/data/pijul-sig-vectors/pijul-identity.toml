@@ -1,7 +1,0 @@
-display_name = "Vector Person"
-username = "vecuser"
-email = "vec@example.invalid"
-last_modified = "2026-01-01T00:00:00Z"
-
-[public_key]
-key = "AAAAC3NzaC1lZDI1NTE5AAAAIObEUU+x1CJvXrtPXMqi4P0IQnvI9GK5AB61OB9BkJGX"

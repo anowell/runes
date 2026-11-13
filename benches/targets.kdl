@@ -29,11 +29,14 @@ target "restore.one" tier="small" p95-ms=53 gate=#true owner="rn-cjn"
 // runs (18.2ms) + 50%.
 target "move.rewrite-refs" tier="small" p95-ms=28 gate=#true owner="rn-eg2"
 // rn-xzr review (H3): the first read after a rebuild with every file newer
-// than its change, and a fresh read after every mtime moved (content kept).
-// Each run pays the one-time cost; the worse of two runs + 50% (after-rebuild
-// p95 830 and 1815ms, after-touch 863 and 189ms, load 6-9).
-target "list.all.after-rebuild" tier="small" p95-ms=2700 gate=#true owner="rn-xzr"
-target "list.fresh.after-touch" tier="small" p95-ms=1300 gate=#true owner="rn-xzr"
+// than its change (the rebuild is in the timed run), and a fresh read after
+// every mtime moved (content kept). after-rebuild is a cold rebuild plus a
+// full listing, so its budget is the sum of the rn-4wp caps for those two
+// (6s + 500ms at 100k), scaled to 5k runes: 325ms. after-touch has no
+// rn-4wp cap: the plan's rule, worst of three runs + 50% (p95 90-179ms,
+// load 8-16).
+target "list.all.after-rebuild" tier="small" p95-ms=325 gate=#true owner="rn-xzr"
+target "list.fresh.after-touch" tier="small" p95-ms=270 gate=#true owner="rn-xzr"
 // rn-esd, local-path remote, at the worse of two runs + 50% (2026-11-13:
 // sync.noop p95 9.1/9.4ms, pull.100 458/426ms, push.100 569/565ms).
 target "sync.noop" tier="small" p95-ms=14 gate=#true owner="rn-esd"
@@ -64,10 +67,10 @@ target "diff.one" tier="standard" p95-ms=21 gate=#true owner="rn-cjn"
 // 86ms; cold rebuild 6.66s). list.page and list.all stay at their caps.
 // search.page-all-match has no cap; it sits above the 30ms wish because
 // bm25 ranks all 100k matches before the page is cut.
-// cache.cold-rebuild is gated above its 6s cap: reading 100k files is the
-// floor (`cat` of the fixture alone takes 1.6-1.8s), the scan + insert take
-// ~4s of the ~5.5s, and a cold rebuild happens once per new or corrupt index
-// (background-class per rn-uc6), never on a normal read.
+// cache.cold-rebuild and cache.catch-up-1000 are gated at their rn-4wp caps
+// (6s, 250ms), re-measured after the rn-xzr performance pass (3 runs, load
+// 8-18): cold rebuild p95 4.2-5.0s; catch-up p95 311-399ms, a miss (the
+// run reads the fixture's own last 1000 edits, before any scenario records).
 target "list.page" tier="standard" p95-ms=20 gate=#true owner="rn-xzr"
 target "list.fresh" tier="standard" p95-ms=310 gate=#true owner="rn-xzr"
 target "list.all" tier="standard" p95-ms=500 gate=#true owner="rn-xzr"
@@ -75,13 +78,14 @@ target "show.one" tier="standard" p95-ms=12 gate=#true owner="rn-xzr"
 target "log.one" tier="standard" p95-ms=10 gate=#true owner="rn-xzr"
 target "search.one-match" tier="standard" p95-ms=12 gate=#true owner="rn-xzr"
 target "search.page-all-match" tier="standard" p95-ms=93 gate=#true owner="rn-xzr"
-target "cache.cold-rebuild" tier="standard" p95-ms=10000 gate=#true owner="rn-xzr"
-target "cache.catch-up-1000" tier="standard" p95-ms=130 gate=#true owner="rn-xzr"
-// rn-xzr review (H3): rebuild now reads every tracked file's recorded text
-// (no mtime guess), so the first `list --all` after it verifies nothing more;
-// measured p95 10.8s (4 runs, load ~8) and after-touch 4.3s (5 runs): + 50%.
-target "list.all.after-rebuild" tier="standard" p95-ms=16200 gate=#true owner="rn-xzr"
-target "list.fresh.after-touch" tier="standard" p95-ms=6400 gate=#true owner="rn-xzr"
+target "cache.cold-rebuild" tier="standard" p95-ms=6000 gate=#true owner="rn-xzr"
+target "cache.catch-up-1000" tier="standard" p95-ms=250 gate=#true owner="rn-xzr"
+// rn-xzr review (H3): after-rebuild is the sum of the cold-rebuild and
+// list.all caps (6s + 500ms); measured p95 4.3-4.9s (3 runs, load 8-18).
+// after-touch reads every file again (opening 100k files costs ~1.8s here,
+// however many threads), no cap: worst of three runs + 50% (p95 2.1-3.3s).
+target "list.all.after-rebuild" tier="standard" p95-ms=6500 gate=#true owner="rn-xzr"
+target "list.fresh.after-touch" tier="standard" p95-ms=5000 gate=#true owner="rn-xzr"
 // rn-6at rows (bucketed layout): resolve.nocache 35-47ms and diff.one 6-10ms
 // stay at their caps. new.one measured 25-30ms quiet but 52ms at load ~7, so
 // its gate is that worst + 50% (78ms, rounded to 80) rather than the 50ms

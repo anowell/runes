@@ -1189,14 +1189,15 @@ fn rebuild_does_not_trust_an_old_mtime() {
 }
 
 /// M2: old ids survive a cold rebuild (a deleted index, a schema bump).
-/// Both v5 and either form of v7 (authors, tombstones) rebuild into v8.
+/// v5, either form of v7 (authors, tombstones; unknown rows) and v8 all
+/// rebuild into v9.
 #[test]
 fn old_id_lookup_survives_a_rebuild() {
     let s = setup("idx-old-id-rebuild");
     let id = s.new_rune("Wanderer");
     s.ok(&["move", &id, "--project", "other"]);
     s.list(&[]);
-    for version in [5, 7] {
+    for version in [5, 7, 8] {
         s.db().pragma_update(None, "user_version", version).unwrap();
         let shown = s.run(&["show", &id]);
         assert!(shown.status.success(), "{}", text(&shown.stderr));

@@ -45,7 +45,7 @@ mod batch_store;
 pub mod diff;
 pub use diff::{DiffHunk, DiffLine, FileDiff};
 mod feed;
-pub use feed::{history_walks, FedChange, Feed};
+pub use feed::{history_walks, FedChange, Feed, RecordedReader, RecordedSnapshot};
 pub mod change_file;
 mod exchange;
 pub(crate) mod raw;
@@ -937,43 +937,6 @@ impl Engine {
             pc::output::output_file(&self.changes, txn, channel, pos, &mut out)
         )?;
         Ok(Some(out.text))
-    }
-
-    /// [`Engine::recorded_bytes`] of many paths, mapped through `f` (so the
-    /// texts need not all be held), in one read transaction shared by a few
-    /// threads. Results come in the order of `paths`.
-    pub fn recorded_map<R: Send>(
-        &self,
-        paths: &[String],
-        f: impl Fn(Option<Vec<u8>>) -> R + Sync,
-    ) -> Result<Vec<R>> {
-        let (txn, channel) = self.read_txn()?;
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(8);
-        let chunk = paths.len().div_ceil(threads).max(1);
-        let (txn, channel, f) = (&txn, &channel, &f);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = paths
-                .chunks(chunk)
-                .map(|part| {
-                    s.spawn(move || {
-                        part.iter()
-                            .map(|p| Ok(f(self.recorded_in(txn, channel, Path::new(p))?)))
-                            .collect::<Result<Vec<R>>>()
-                    })
-                })
-                .collect();
-            let mut out = Vec::with_capacity(paths.len());
-            for h in handles {
-                out.extend(
-                    h.join()
-                        .map_err(|_| Error::new("reading recorded files panicked"))??,
-                );
-            }
-            Ok(out)
-        })
     }
 
     /// The file's inode vertex, looked up through the tree table.

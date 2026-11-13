@@ -20,10 +20,10 @@
 //!   content: a file edited outside Runes can be missed by a filtered read,
 //!   or still match it, until something re-ingests it.
 //! - A row is `modified` when its content differs from what was last
-//!   recorded; that is known from the hash Runes saw at record time, read
-//!   from the channel for every file in a rebuild, or, for changes ingested
-//!   from the channel, checked against the recorded text the first time the
-//!   row is returned.
+//!   recorded. Every row knows the hash of its recorded content when it is
+//!   written: the hash Runes saw at record time, or the recorded text read
+//!   from the channel (for every file in a rebuild, and for the files of
+//!   changes ingested from the channel), so a read never reads it.
 //! - A sqlite "corrupt" error from any statement drops the file and runs the
 //!   call again on a rebuilt index ([`healing`]).
 //! - Writers (ingest) take a sidecar file lock, then `BEGIN IMMEDIATE`
@@ -50,15 +50,14 @@ use std::time::Duration;
 /// index of rn-xzr (checkpoint, drift columns, history, identities,
 /// conflict rows). v6: `rune_links` (relations and milestone targets, for
 /// backlinks and reference rewrites, rn-eg2). v7 had two forms, one per
-/// line of work; v8 joins them: `changes.authors` keeps every field of each
+/// line of work; v8 joined them: `changes.authors` keeps every field of each
 /// author entry (key, agent role, session; rn-zoy), and `archived = 2` marks
-/// a deleted rune's tombstone (rn-zzo).
-pub const SCHEMA_VERSION: i64 = 8;
+/// a deleted rune's tombstone (rn-zzo). v9: v8 with no row left with its
+/// recorded content unknown (`'?'`; rn-xzr); a rebuild drops the rows that
+/// were.
+pub const SCHEMA_VERSION: i64 = 9;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// `recorded` value of a row whose recorded content is not known yet.
-const UNKNOWN: &str = "?";
 
 /// `runes.archived`: 0 live, 1 archived, 2 a deleted rune's tombstone.
 const ARCHIVED_DELETED: i32 = 2;
@@ -417,11 +416,15 @@ impl Index {
             rebuild(&tx, &self.engine, &self.root)?;
             return Ok(tx.commit()?);
         }
+        let laps = Laps::new("catch-up");
         let feed = self.engine.changes_since(changes)?;
+        laps.lap(&format!("{} changes read", feed.changes.len()));
         INGESTS.with(|n| n.set(n.get() + 1));
         ingest_feed(&tx, &self.engine, &self.root, &feed.changes)?;
         set_checkpoint(&tx, &feed.position)?;
-        Ok(tx.commit()?)
+        tx.commit()?;
+        laps.lap("ingested");
+        Ok(())
     }
 
     fn write<R>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<R>) -> Result<R> {
@@ -440,6 +443,22 @@ thread_local! {
 /// How many channel ingests this process ran (test hook).
 pub fn ingests() -> usize {
     INGESTS.with(|n| n.get())
+}
+
+static RECORDED_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many files' recorded contents the index read in this process (test
+/// hook: a read after a rebuild reads none).
+pub fn recorded_reads() -> usize {
+    RECORDED_READS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn read_recorded(reader: &engine::RecordedReader<'_>, rel: &str) -> Result<String> {
+    RECORDED_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(reader
+        .bytes(Path::new(rel))?
+        .map(|b| scan::hash(&b))
+        .unwrap_or_default())
 }
 
 /// The store's index, opened once per process and caught up on each call.
@@ -644,13 +663,31 @@ fn rebuild(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
     result
 }
 
-fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
-    let clock = std::time::Instant::now();
-    let lap = |what: &str| {
-        if std::env::var_os("RUNES_INDEX_TIMING").is_some() {
-            eprintln!("index rebuild: {what} at {:?}", clock.elapsed());
+/// Phase times of one index operation on stderr, when `RUNES_INDEX_TIMING`
+/// is set (a profiling aid; nothing reads it).
+struct Laps {
+    what: &'static str,
+    clock: Option<std::time::Instant>,
+}
+
+impl Laps {
+    fn new(what: &'static str) -> Laps {
+        Laps {
+            what,
+            clock: std::env::var_os("RUNES_INDEX_TIMING").map(|_| std::time::Instant::now()),
         }
-    };
+    }
+
+    fn lap(&self, step: &str) {
+        if let Some(clock) = self.clock {
+            eprintln!("index {}: {step} at {:?}", self.what, clock.elapsed());
+        }
+    }
+}
+
+fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
+    let laps = Laps::new("rebuild");
+    let lap = |step: &str| laps.lap(step);
     // Old names are not derivable from the files: carry them over from
     // the index being replaced, when it is readable.
     let identities: Vec<(String, String)> = conn
@@ -677,8 +714,6 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
     // Reading files alongside the feed was slower (I/O contention, measured).
     let rels = scan::walk(root, None);
     lap("files listed");
-    let scanned = scan::scan_all(root, &rels);
-    lap("files scanned");
     insert_changes(conn, &feed.changes)?;
     lap("history inserted");
     // Created/updated per file key: the earliest and the latest change
@@ -695,35 +730,39 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
                 .or_insert((c.timestamp, c.timestamp));
         }
     }
-    // What was recorded for each tracked file, read now rather than
-    // guessed from mtimes (a restored or synced file can be older than
-    // its last change and still differ from it).
-    let tracked: Vec<String> = scanned
-        .iter()
-        .filter(|s| keys.contains_key(&s.rel))
-        .map(|s| s.rel.clone())
-        .collect();
-    let recorded: HashMap<&str, String> = tracked
-        .iter()
-        .map(String::as_str)
-        .zip(engine.recorded_map(&tracked, |bytes| {
-            bytes.map(|b| scan::hash(&b)).unwrap_or_default()
-        })?)
-        .collect();
-    lap("recorded read");
+    // Each file is read, parsed and hashed together with what was recorded
+    // for it (read now rather than guessed from mtimes: a restored or
+    // synced file can be older than its last change and still differ from
+    // it), so no row is left unknown for the first read to check. Rows are
+    // inserted here while the workers read on.
+    let snapshot = engine.recorded_snapshot()?;
     {
         let mut ins = Inserter::new(conn)?;
-        for s in &scanned {
-            let vertex = keys.get(&s.rel).map(String::as_str);
-            let (created, updated) = vertex
-                .and_then(|k| times.get(k))
-                .map(|(c, u)| (Some(*c), Some(*u)))
-                .unwrap_or((None, None));
-            let recorded = vertex.and(recorded.get(s.rel.as_str()).map(String::as_str));
-            ins.insert(s, vertex, created, updated, recorded)?;
-        }
+        scan::scan_stream(
+            root,
+            &rels,
+            || snapshot.reader(),
+            |reader, s| {
+                if !keys.contains_key(&s.rel) {
+                    return Ok(None);
+                }
+                read_recorded(reader, &s.rel).map(Some)
+            },
+            |batch| {
+                for (s, recorded) in batch {
+                    let vertex = keys.get(&s.rel).map(String::as_str);
+                    let (created, updated) = vertex
+                        .and_then(|k| times.get(k))
+                        .map(|(c, u)| (Some(*c), Some(*u)))
+                        .unwrap_or((None, None));
+                    ins.insert(&s, vertex, created, updated, recorded.as_deref())?;
+                }
+                Ok(())
+            },
+        )?;
     }
-    lap("rows inserted");
+    drop(snapshot);
+    lap("files read and rows inserted");
     conn.execute_batch(INDEXES)?;
     lap("indexes built");
     conn.execute_batch(
@@ -745,12 +784,12 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
     Ok(())
 }
 
-const TOUCHED_SQL: &str = "touched = CASE
-  WHEN vertex IS NULL OR (recorded IS NOT NULL AND recorded != '?' AND recorded != hash)
+const TOUCHED: &str = "CASE
+  WHEN vertex IS NULL OR (recorded IS NOT NULL AND recorded != hash)
     THEN max(coalesce(updated, 0), mtime_ns / 1000000000)
   ELSE coalesce(updated, mtime_ns / 1000000000) END";
 
-/// The sort time of a row, as [`TOUCHED_SQL`] computes it: the file's
+/// The sort time of a row, as [`TOUCHED`] computes it: the file's
 /// mtime when it holds unrecorded content, else its last change.
 fn touched(
     tracked: bool,
@@ -760,7 +799,7 @@ fn touched(
     mtime_ns: i64,
 ) -> i64 {
     let mtime = mtime_ns / 1_000_000_000;
-    let unrecorded = !tracked || recorded.is_some_and(|r| r != UNKNOWN && r != hash);
+    let unrecorded = !tracked || recorded.is_some_and(|r| r != hash);
     if unrecorded {
         updated.unwrap_or(0).max(mtime)
     } else {
@@ -769,23 +808,23 @@ fn touched(
 }
 
 struct Inserter<'c> {
-    row: rusqlite::Statement<'c>,
-    fts: rusqlite::Statement<'c>,
-    dep: rusqlite::Statement<'c>,
-    link: rusqlite::Statement<'c>,
+    row: rusqlite::CachedStatement<'c>,
+    fts: rusqlite::CachedStatement<'c>,
+    dep: rusqlite::CachedStatement<'c>,
+    link: rusqlite::CachedStatement<'c>,
 }
 
 impl<'c> Inserter<'c> {
     fn new(conn: &'c Connection) -> Result<Self> {
         Ok(Inserter {
-            row: conn.prepare(
+            row: conn.prepare_cached(
                 "INSERT INTO runes (path, id, short_id, project, kind, status, state, assignee, title, labels, archived, conflict, vertex, created, updated, size, mtime_ns, hash, recorded, touched)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                  RETURNING rowid"
             )?,
-            fts: conn.prepare("INSERT INTO rune_fts (rowid, title, body) VALUES (?1, ?2, ?3)")?,
-            dep: conn.prepare("INSERT OR IGNORE INTO rune_deps (rune, dep_id) VALUES (?1, ?2)")?,
-            link: conn.prepare(
+            fts: conn.prepare_cached("INSERT INTO rune_fts (rowid, title, body) VALUES (?1, ?2, ?3)")?,
+            dep: conn.prepare_cached("INSERT OR IGNORE INTO rune_deps (rune, dep_id) VALUES (?1, ?2)")?,
+            link: conn.prepare_cached(
                 "INSERT OR IGNORE INTO rune_links (rune, kind, target) VALUES (?1, ?2, ?3)",
             )?,
         })
@@ -854,13 +893,14 @@ impl<'c> Inserter<'c> {
 
 /// How a re-ingested row learns what was last recorded.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Recorded {
+enum Recorded<'a> {
     /// Runes just recorded the file as it is on disk.
     Now,
-    /// The channel wrote it: unknown until a read checks the recorded text.
-    FromChannel,
+    /// The hash of the recorded content, read from the channel by the
+    /// caller (changes ingested from the channel, many at once).
+    Read(&'a str),
     /// Unchanged: the row's earlier value (an edit made outside Runes, or a
-    /// draft save).
+    /// draft save); read from the channel when there is no earlier row.
     Keep,
 }
 
@@ -889,20 +929,24 @@ fn old_rows(conn: &Connection, sql: &str, arg: &str) -> Result<Vec<OldRow>> {
 const OLD_COLS: &str = "SELECT rowid, id, path, vertex, recorded FROM runes";
 
 fn delete_row(conn: &Connection, rowid: i64) -> Result<()> {
-    conn.execute("DELETE FROM rune_fts WHERE rowid = ?1", [rowid])?;
-    conn.execute("DELETE FROM rune_deps WHERE rune = ?1", [rowid])?;
-    conn.execute("DELETE FROM rune_links WHERE rune = ?1", [rowid])?;
-    conn.execute("DELETE FROM runes WHERE rowid = ?1", [rowid])?;
+    for sql in [
+        "DELETE FROM rune_fts WHERE rowid = ?1",
+        "DELETE FROM rune_deps WHERE rune = ?1",
+        "DELETE FROM rune_links WHERE rune = ?1",
+        "DELETE FROM runes WHERE rowid = ?1",
+    ] {
+        conn.prepare_cached(sql)?.execute([rowid])?;
+    }
     Ok(())
 }
 
 /// Created and updated times of a file key, from the history index.
 fn key_times(conn: &Connection, key: &str) -> Result<(Option<i64>, Option<i64>)> {
-    Ok(conn.query_row(
-        "SELECT min(c.timestamp), max(c.timestamp) FROM history h JOIN changes c ON c.seq = h.seq WHERE h.vertex = ?1",
-        [key],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?)
+    Ok(conn
+        .prepare_cached(
+            "SELECT min(c.timestamp), max(c.timestamp) FROM history h JOIN changes c ON c.seq = h.seq WHERE h.vertex = ?1",
+        )?
+        .query_row([key], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
 /// Bring the row(s) of store-relative `rel` in line with the file on disk:
@@ -914,9 +958,21 @@ fn ingest_path(
     rel: &str,
     rule: Recorded,
 ) -> Result<Vec<String>> {
+    ingest_scanned(conn, engine, root, rel, scan::scan(root, rel), rule)
+}
+
+/// [`ingest_path`] of a file already read (`None`: it is gone).
+fn ingest_scanned(
+    conn: &Connection,
+    engine: &Engine,
+    root: &Path,
+    rel: &str,
+    scanned: Option<Scanned>,
+    rule: Recorded,
+) -> Result<Vec<String>> {
     let mut touched = Vec::new();
     let at_path = old_rows(conn, &format!("{OLD_COLS} WHERE path = ?1"), rel)?;
-    let Some(s) = scan::scan(root, rel) else {
+    let Some(s) = scanned else {
         for old in at_path {
             delete_row(conn, old.rowid)?;
             touched.push(old.id);
@@ -953,13 +1009,12 @@ fn ingest_path(
         Some(k) => key_times(conn, k)?,
         None => (None, None),
     };
-    let recorded = match rule {
-        Recorded::Now => Some(s.hash.clone()),
-        Recorded::FromChannel => vertex.as_ref().map(|_| UNKNOWN.to_string()),
-        Recorded::Keep => match carried {
-            Some(p) => p.recorded.clone(),
-            None => vertex.as_ref().map(|_| UNKNOWN.to_string()),
-        },
+    let recorded = match (rule, carried, &vertex) {
+        (_, _, None) => None,
+        (Recorded::Now, _, _) => Some(s.hash.clone()),
+        (Recorded::Read(hash), _, _) => Some(hash.to_string()),
+        (Recorded::Keep, Some(p), _) => p.recorded.clone(),
+        (Recorded::Keep, None, Some(_)) => recorded_hashes(engine, &[rel])?.pop(),
     };
     for old in &previous {
         if old.id != s.entry.id && old.vertex.is_some() && old.vertex == vertex {
@@ -972,7 +1027,8 @@ fn ingest_path(
         touched.push(old.id.clone());
     }
     // An id that comes back is no longer an old name.
-    conn.execute("DELETE FROM identities WHERE old_id = ?1", [&s.entry.id])?;
+    conn.prepare_cached("DELETE FROM identities WHERE old_id = ?1")?
+        .execute([&s.entry.id])?;
     Inserter::new(conn)?.insert(&s, vertex.as_deref(), created, updated, recorded.as_deref())?;
     touched.push(s.entry.id.clone());
     Ok(touched)
@@ -999,7 +1055,9 @@ fn ingest_feed(
     root: &Path,
     changes: &[FedChange],
 ) -> Result<()> {
+    let laps = Laps::new("ingest");
     insert_changes(conn, changes)?;
+    laps.lap("history inserted");
     let keys: BTreeSet<&String> = changes.iter().flat_map(|c| c.files.iter()).collect();
     let mut paths: BTreeSet<String> = BTreeSet::new();
     for key in keys {
@@ -1015,13 +1073,45 @@ fn ingest_feed(
     }
     // Files that exist first: a moved file's new path must find its old
     // row (to record the old id) before the old path's row is dropped.
-    let (present, gone): (Vec<&String>, Vec<&String>) =
-        paths.iter().partition(|rel| root.join(rel).is_file());
+    let (present, gone): (Vec<&str>, Vec<&str>) = paths
+        .iter()
+        .map(String::as_str)
+        .partition(|rel| root.join(rel).is_file());
+    laps.lap(&format!("{} paths found", paths.len()));
+    // Each file and what the channel now holds for it, read at once on
+    // several threads, so that no row is left for a read to check.
+    let present: Vec<String> = present.into_iter().map(str::to_string).collect();
+    let snapshot = engine.recorded_snapshot()?;
+    let mut read: HashMap<String, (Scanned, String)> = HashMap::new();
+    scan::scan_stream(
+        root,
+        &present,
+        || snapshot.reader(),
+        |reader, s| read_recorded(reader, &s.rel),
+        |batch| {
+            read.extend(batch.into_iter().map(|(s, h)| (s.rel.clone(), (s, h))));
+            Ok(())
+        },
+    )?;
+    drop(snapshot);
+    laps.lap("files and recorded read");
     let mut ids = Vec::new();
-    for rel in present.into_iter().chain(gone) {
-        ids.extend(ingest_path(conn, engine, root, rel, Recorded::FromChannel)?);
+    for rel in &present {
+        ids.extend(match read.remove(rel) {
+            Some((s, hash)) => {
+                ingest_scanned(conn, engine, root, rel, Some(s), Recorded::Read(&hash))?
+            }
+            // Gone since: drop its row.
+            None => ingest_path(conn, engine, root, rel, Recorded::Keep)?,
+        });
     }
-    update_blocked(conn, &ids)
+    for rel in gone {
+        ids.extend(ingest_path(conn, engine, root, rel, Recorded::Keep)?);
+    }
+    laps.lap("rows written");
+    update_blocked(conn, &ids)?;
+    laps.lap("blocked updated");
+    Ok(())
 }
 
 fn rel_string(rel: &Path) -> String {
@@ -1090,30 +1180,58 @@ fn settle_path_in(store: &Store, rel: &Path) -> Result<Option<CacheRow>> {
     .map(|r| r.row))
 }
 
-/// Stat the rows a read is about to return; re-ingest the ones that
-/// drifted and check the recorded content of the ones not known yet.
-/// True when anything changed (the caller queries again).
-fn settle(index: &Index, rows: &[RawRow]) -> Result<bool> {
-    let mut drifted = Vec::new();
-    let mut verify = Vec::new();
-    for row in rows {
-        match scan::stat(&index.root.join(&row.row.path)) {
-            Some(st) if st.size == row.size && st.mtime_ns == row.mtime_ns => {
-                if row.recorded.as_deref() == Some(UNKNOWN) {
-                    verify.push(row);
-                }
-            }
-            _ => drifted.push(row),
-        }
+/// The hash of what was recorded for each of `rels` (empty for a file the
+/// channel does not hold), read in one snapshot on several threads.
+fn recorded_hashes(engine: &Engine, rels: &[&str]) -> Result<Vec<String>> {
+    let snapshot = engine.recorded_snapshot()?;
+    let read = |part: &[&str]| -> Result<Vec<String>> {
+        let reader = snapshot.reader();
+        part.iter().map(|rel| read_recorded(&reader, rel)).collect()
+    };
+    let threads = scan::read_threads(rels.len());
+    if threads == 1 {
+        return read(rels);
     }
-    if drifted.is_empty() && verify.is_empty() {
+    let chunk = rels.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = rels
+            .chunks(chunk)
+            .map(|p| s.spawn(move || read(p)))
+            .collect();
+        let mut out = Vec::with_capacity(rels.len());
+        for h in handles {
+            out.extend(
+                h.join()
+                    .map_err(|_| Error::new("reading recorded files panicked"))??,
+            );
+        }
+        Ok(out)
+    })
+}
+
+/// Stat the rows a read is about to return and re-ingest the ones that
+/// drifted. True when anything changed (the caller queries again).
+fn settle(index: &Index, rows: &[RawRow]) -> Result<bool> {
+    let drifted: Vec<&RawRow> = rows
+        .iter()
+        .filter(|row| {
+            !scan::stat(&index.root.join(&row.row.path))
+                .is_some_and(|st| st.size == row.size && st.mtime_ns == row.mtime_ns)
+        })
+        .collect();
+    if drifted.is_empty() {
         return Ok(false);
     }
+    let laps = Laps::new("settle");
+    // The files are read before the write transaction, on several threads.
+    let drifted_paths: Vec<&str> = drifted.iter().map(|r| r.row.path.as_str()).collect();
+    let on_disk = scan::stat_hash_all(&index.root, &drifted_paths);
+    laps.lap(&format!("{} drifted, read", drifted.len()));
     index.write(|tx| {
         let mut ids = Vec::new();
-        for row in &drifted {
+        for (row, disk) in drifted.iter().zip(&on_disk) {
             let path = &row.row.path;
-            if restat(tx, &index.root, path)? {
+            if restat(tx, path, disk.as_ref())? {
                 continue;
             }
             if index.root.join(path).is_file() {
@@ -1149,46 +1267,33 @@ fn settle(index: &Index, rows: &[RawRow]) -> Result<bool> {
                 Recorded::Keep,
             )?);
         }
-        for row in &verify {
-            let rel = Path::new(&row.row.path);
-            let recorded = index
-                .engine
-                .recorded_bytes(rel)?
-                .map(|bytes| scan::hash(&bytes));
-            tx.execute(
-                "UPDATE runes SET recorded = ?1 WHERE rowid = ?2 AND recorded = '?'",
-                params![recorded.unwrap_or_default(), row.rowid],
-            )?;
-            tx.execute(
-                &format!("UPDATE runes SET {TOUCHED_SQL} WHERE rowid = ?1"),
-                [row.rowid],
-            )?;
-        }
         update_blocked(tx, &ids)
     })?;
+    laps.lap("written");
     Ok(true)
 }
 
 /// A file whose stat changed but whose content did not (a touch, a copy, a
-/// restore): update its stat and sort time alone. True when that was all.
-fn restat(conn: &Connection, root: &Path, rel: &str) -> Result<bool> {
-    let full = root.join(rel);
-    // Stat before reading: a write racing the read leaves a stale stat,
-    // which the next read heals.
-    let Some(st) = scan::stat(&full) else {
-        return Ok(false);
-    };
-    let Ok(bytes) = std::fs::read(&full) else {
+/// restore): update its stat, and its sort time when that follows the
+/// mtime. `disk` is the file's stat and hash, read before the transaction
+/// (stat before read: a write racing the read leaves a stale stat, which
+/// the next read heals). True when that was all.
+fn restat(conn: &Connection, rel: &str, disk: Option<&(scan::Stat, String)>) -> Result<bool> {
+    let Some((st, hash)) = disk else {
         return Ok(false);
     };
     let updated = conn
         .prepare_cached("UPDATE runes SET size = ?1, mtime_ns = ?2 WHERE path = ?3 AND hash = ?4")?
-        .execute(params![st.size, st.mtime_ns, rel, scan::hash(&bytes)])?;
+        .execute(params![st.size, st.mtime_ns, rel, hash])?;
     if updated == 0 {
         return Ok(false);
     }
-    conn.prepare_cached(&format!("UPDATE runes SET {TOUCHED_SQL} WHERE path = ?1"))?
-        .execute([rel])?;
+    // Most rows sort by their last change, not their mtime: leave those
+    // (and the index on `touched`) alone.
+    conn.prepare_cached(&format!(
+        "UPDATE runes SET touched = {TOUCHED} WHERE path = ?1 AND touched IS NOT {TOUCHED}"
+    ))?
+    .execute([rel])?;
     Ok(true)
 }
 
@@ -1229,10 +1334,22 @@ fn fresh_scan(index: &Index, project: Option<&str>) -> Result<()> {
     if changed.is_empty() && gone.is_empty() {
         return Ok(());
     }
+    let laps = Laps::new("fresh scan");
+    let changed_paths: Vec<&str> = changed.iter().map(String::as_str).collect();
+    let on_disk = scan::stat_hash_all(&index.root, &changed_paths);
+    laps.lap(&format!(
+        "{} changed, {} gone, read",
+        changed.len(),
+        gone.len()
+    ));
     index.write(|tx| {
         let mut ids = Vec::new();
-        for rel in changed.iter().chain(gone.iter()) {
-            if restat(tx, &index.root, rel)? {
+        let disk = on_disk
+            .iter()
+            .map(Option::as_ref)
+            .chain(gone.iter().map(|_| None));
+        for (rel, disk) in changed.iter().chain(gone.iter()).zip(disk) {
+            if restat(tx, rel, disk)? {
                 continue;
             }
             ids.extend(ingest_path(
@@ -1244,7 +1361,9 @@ fn fresh_scan(index: &Index, project: Option<&str>) -> Result<()> {
             )?);
         }
         update_blocked(tx, &ids)
-    })
+    })?;
+    laps.lap("written");
+    Ok(())
 }
 
 /// Run a read or write of the index; when sqlite finds the file damaged
@@ -1409,15 +1528,13 @@ fn filter_sql(filter: &CacheFilter) -> FilterSql {
     }
 }
 
-const ROW_COLUMNS: &str = "runes.id, runes.project, runes.kind, runes.status, runes.assignee, runes.title, runes.path, runes.labels, runes.updated, runes.blocked, runes.archived, runes.created, runes.vertex IS NULL, (runes.recorded IS NOT NULL AND runes.recorded != '?' AND runes.recorded != runes.hash), runes.conflict, runes.rowid, runes.size, runes.mtime_ns, runes.recorded";
+const ROW_COLUMNS: &str = "runes.id, runes.project, runes.kind, runes.status, runes.assignee, runes.title, runes.path, runes.labels, runes.updated, runes.blocked, runes.archived, runes.created, runes.vertex IS NULL, (runes.recorded IS NOT NULL AND runes.recorded != runes.hash), runes.conflict, runes.size, runes.mtime_ns";
 
 /// A row with what drift checks need.
 struct RawRow {
     row: CacheRow,
-    rowid: i64,
     size: i64,
     mtime_ns: i64,
-    recorded: Option<String>,
 }
 
 fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
@@ -1446,10 +1563,8 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
             modified: row.get(13)?,
             conflict: row.get(14)?,
         },
-        rowid: row.get(15)?,
-        size: row.get(16)?,
-        mtime_ns: row.get(17)?,
-        recorded: row.get(18)?,
+        size: row.get(15)?,
+        mtime_ns: row.get(16)?,
     })
 }
 
@@ -1503,23 +1618,7 @@ fn settled_rows(
                 "the store kept changing during the read; run it again",
             ));
         }
-        let changed = if check_stat {
-            settle(index, &rows)?
-        } else {
-            let unknown: Vec<RawRow> = rows
-                .iter()
-                .filter(|r| r.recorded.as_deref() == Some(UNKNOWN))
-                .map(|r| RawRow {
-                    row: r.row.clone(),
-                    rowid: r.rowid,
-                    size: r.size,
-                    mtime_ns: r.mtime_ns,
-                    recorded: r.recorded.clone(),
-                })
-                .collect();
-            settle(index, &unknown)?
-        };
-        if !changed {
+        if !check_stat || !settle(index, &rows)? {
             break;
         }
         if round == SETTLE_ROUNDS {
