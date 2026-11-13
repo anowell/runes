@@ -5112,48 +5112,27 @@ fn run_comment(args: CommentArgs) -> Result<()> {
         None => parse_doc(&path)?,
     };
 
-    // Find or create the Comments section in the body
+    // Find or create the Comments section in the body: the `## Comments`
+    // heading the merge resolver also orders (e2e retest N2).
     let body = &doc.body;
-    let mut comments_heading_pos = None;
-    let mut comments_heading_level = None;
-    for (i, line) in body.lines().enumerate() {
-        // Match any heading level where the text lowercases to "comments"
-        if let Some(rest) = line.strip_prefix('#') {
-            let mut hashes = 1;
-            let mut rest = rest;
-            while let Some(r) = rest.strip_prefix('#') {
-                hashes += 1;
-                rest = r;
-            }
-            if rest.trim().to_lowercase() == "comments" {
-                // Use the highest heading level (lowest number) that matches
-                if comments_heading_level.is_none() || hashes < comments_heading_level.unwrap() {
-                    comments_heading_pos = Some(i);
-                    comments_heading_level = Some(hashes);
-                }
-            }
-        }
-    }
+    let comments_heading_pos = runes_core::merge::comments_heading(body.lines());
 
     let lines: Vec<&str> = body.lines().collect();
     let mut new_body = String::new();
 
     if let Some(pos) = comments_heading_pos {
-        // Find the end of the comments section content (next heading of same or higher level, or EOF)
-        let level = comments_heading_level.unwrap();
+        // The section ends at the next `#` or `##` heading outside a code
+        // fence, or at EOF.
         let mut section_end = lines.len();
+        let mut fenced = false;
         for (i, line) in lines.iter().enumerate().skip(pos + 1) {
-            if let Some(rest) = line.strip_prefix('#') {
-                let mut h = 1;
-                let mut r = rest;
-                while let Some(next) = r.strip_prefix('#') {
-                    h += 1;
-                    r = next;
-                }
-                if h <= level && !r.is_empty() && r.starts_with(' ') {
-                    section_end = i;
-                    break;
-                }
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                fenced = !fenced;
+            }
+            if !fenced && (line.starts_with("# ") || line.starts_with("## ")) {
+                section_end = i;
+                break;
             }
         }
 

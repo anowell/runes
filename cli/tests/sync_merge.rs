@@ -208,6 +208,11 @@ fn strip(mut v: Value) -> Value {
 /// A hub with store `s` holding one rune with a prose paragraph, and `n`
 /// replicas cloned from it over a local path.
 fn network(test: &str, n: usize) -> (Machine, Vec<Machine>, String) {
+    network_with(test, n, "Shared rune", "\nThe plan is unchanged.\n")
+}
+
+/// [`network`] with the rune's title and the text added to its body.
+fn network_with(test: &str, n: usize, title: &str, body: &str) -> (Machine, Vec<Machine>, String) {
     let hub = Machine::new(test, "hub");
     hub.ok(&[
         "store",
@@ -217,10 +222,10 @@ fn network(test: &str, n: usize) -> (Machine, Vec<Machine>, String) {
         hub.store().to_str().unwrap(),
         "--default",
     ]);
-    let id = hub.new_rune("Shared rune");
+    let id = hub.new_rune(title);
     let path = hub.file(&id);
     let text = fs::read_to_string(&path).unwrap();
-    fs::write(&path, format!("{text}\nThe plan is unchanged.\n")).unwrap();
+    fs::write(&path, format!("{text}{body}")).unwrap();
     hub.ok(&["commit", &format!("s:{id}"), "-m", "body"]);
     // The comment section exists before anyone comments concurrently (see
     // `first_comments_made_concurrently_conflict_on_the_heading`).
@@ -437,6 +442,61 @@ fn concurrent_comments_converge_and_keep_a_draft() {
     sync_until_quiet(&ms, &[2, 0, 1]);
     assert_converged(&hub, &ms);
     assert_second_sync_is_noop(&ms);
+}
+
+/// The lines of `text` outside fenced code blocks that are exactly
+/// `## Comments`.
+fn comment_headings(text: &str) -> Vec<usize> {
+    let mut fenced = false;
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced && line == "## Comments" {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// A rune whose title, body or code mentions "Comments" still gets its own
+/// `## Comments` section, and concurrent comments on it merge without a
+/// prose conflict (e2e retest N2).
+#[test]
+fn comments_section_is_the_level_two_heading_whatever_the_title() {
+    let cases = [
+        ("title", "Comments", "\nPlain body.\n"),
+        ("lower", "comments", "\nPlain body.\n"),
+        ("hashes", "## Comments", "\nPlain body.\n"),
+        ("level3", "Notes", "\n### Comments\n\nOld notes.\n"),
+        ("fenced", "Fenced", "\n```\n## Comments\n```\n"),
+    ];
+    for (tag, title, body) in cases {
+        let (hub, ms, id) = network_with(&format!("sm-cmt-{tag}"), 2, title, body);
+        let sid = format!("s:{id}");
+        let text = hub.read(&id);
+        let heads = comment_headings(&text);
+        assert_eq!(heads.len(), 1, "{tag}:\n{text}");
+        assert!(
+            text.lines().nth(heads[0] + 2) == Some("opened"),
+            "{tag}: the first comment is not under the section:\n{text}"
+        );
+        assert!(text.contains(body.trim_start()), "{tag}:\n{text}");
+        // Twice on one replica, then concurrently on both.
+        ms[0].ok(&["comment", &sid, "-m", "second"]);
+        ms[0].ok(&["comment", &sid, "-m", "from r0"]);
+        ms[1].ok(&["comment", &sid, "-m", "from r1"]);
+        for (i, code, v) in sync_until_quiet(&ms, &[0, 1]) {
+            assert_eq!(code, 0, "{tag}: r{i}: {v}");
+        }
+        let text = ms[1].read(&id);
+        assert_eq!(comment_headings(&text).len(), 1, "{tag}:\n{text}");
+        let section = &text[text.find("\n## Comments\n").unwrap()..];
+        for c in ["opened", "second", "from r0", "from r1"] {
+            assert_eq!(section.matches(c).count(), 1, "{tag}: {c}:\n{text}");
+        }
+        assert_eq!(ms[0].files(), ms[1].files(), "{tag}");
+    }
 }
 
 /// Two replicas rewrite the same paragraph: every replica reports the same

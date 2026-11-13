@@ -44,6 +44,7 @@ use pijul_core as pc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+pub use comments::comments_heading;
 pub(crate) use incoming::{abandon_apply, begin_apply, refuse_if_amended};
 pub use incoming::{after_apply, apply_incoming, repair, Incoming};
 pub use save::{save, Base, Edit, Saved, DRAFT_AUTHOR};

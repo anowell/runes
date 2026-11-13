@@ -26,11 +26,36 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 pub(crate) const KIND: &str = "comments";
 pub(crate) const HEADING: &str = "## Comments\n";
 
+/// Where the comment section starts in `lines`: the first line that is
+/// exactly `## Comments` (a level-2 heading; never the `#` title, another
+/// level, or another case) outside a fenced code block. `runes comment` and
+/// the resolver both find the section with this (e2e retest N2).
+pub fn comments_heading<'a>(lines: impl IntoIterator<Item = &'a str>) -> Option<usize> {
+    let mut fence: Option<&str> = None;
+    for (i, line) in lines.into_iter().enumerate() {
+        let trimmed = line.trim_start();
+        let marker = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m));
+        match (fence, marker) {
+            (None, Some(m)) => fence = Some(m),
+            (Some(open), Some(m)) if open == m => fence = None,
+            (None, None) if line.trim_end() == HEADING.trim_end() => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Where the comment section starts: the heading line, at depth 0.
 pub(crate) fn heading(items: &[Item]) -> Option<usize> {
-    items
+    let top: Vec<(usize, &str)> = items
         .iter()
-        .position(|it| matches!(it, Item::Line(l) if l.text == HEADING && l.depth == 0))
+        .enumerate()
+        .filter_map(|(i, it)| match it {
+            Item::Line(l) if l.depth == 0 => Some((i, l.text.as_str())),
+            _ => None,
+        })
+        .collect();
+    comments_heading(top.iter().map(|(_, t)| *t)).map(|k| top[k].0)
 }
 
 type V = Vertex<ChangeId>;
