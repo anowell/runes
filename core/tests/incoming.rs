@@ -336,6 +336,8 @@ const STEPS: &[&str] = &[
     "incoming-mid-write",
     "incoming-after-write",
     "incoming-after-tree",
+    // Review M1: killed between dropping the marker and the plan.
+    "incoming-between-finish",
 ];
 
 fn temporary_on_channel(engine: &Engine) -> bool {
@@ -444,4 +446,36 @@ fn incoming_fold_orders_draft_comment_last() {
         text.find("draft comment").unwrap(),
     );
     assert!(i < d, "{text}");
+}
+
+/// Review H2, scenario 3: an apply killed with its plan saved; before the
+/// next command, a person edits a file the plan would write. The repair
+/// keeps the person's text instead of overwriting it.
+#[test]
+fn repair_does_not_overwrite_a_file_edited_after_the_crash() {
+    let rs = stores("repair-edited", 1);
+    add_draft(&rs[1], PATH);
+    origin_changes(&rs[0]);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "child_apply",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            CHILD,
+            format!("{}\n{}", rs[1].root.display(), rs[0].root.display()),
+        )
+        .env("RUNES_TEST_CRASH_AT", "incoming-after-plan")
+        .output()
+        .unwrap();
+    assert!(!status.status.success(), "the child was not killed");
+    let edited = format!("{}EDITED AFTER THE CRASH\n", rs[1].read(PATH));
+    std::fs::write(rs[1].root.join(PATH), &edited).unwrap();
+    let engine = Engine::open(&rs[1].root).unwrap();
+    drop(engine.lock_write().unwrap());
+    assert_eq!(rs[1].read(PATH), edited, "the repair overwrote the edit");
+    assert!(!rs[1].root.join(".pijul/runes-applying").exists());
 }

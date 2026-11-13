@@ -86,6 +86,19 @@ orphan change file at most); a crash after it leaves the merged text as an
 unrecorded edit, which the next commit records. Nothing is reverted
 (`crash_between_write_and_record_loses_nothing`).
 
+**Writers that take no lock.** An editor writes the file without Runes'
+lock. Just before writing, the save compares the file with what it held
+when the save began; if it changed (a person saved meanwhile), the new
+text is folded as a draft made from the recorded state and the plan made
+again (at most three times, then the command fails and writes nothing).
+A command that writes the file first and records it next (no draft at the
+start) records nothing for a file whose bytes changed since it wrote them:
+it fails, the other writer's text stays as a draft, and nothing is
+recorded under the wrong author
+(`save_does_not_overwrite_a_draft_written_during_the_save`). The check
+and the write are not one atomic step: an edit landing in the
+microseconds between them is still lost (Not shown otherwise).
+
 **What the command reports.** A plain save reports nothing new. Otherwise
 the person sees `note:` lines on stderr (merged; draft kept, with the
 command to record it) and, for each conflict left, `conflict:` followed by
@@ -147,6 +160,16 @@ batch folds drafts again. A crash between the two (crash point
   `.pijul/runes-applying.plan` before any is made. The next write lock
   finishes or rolls back a batch a crash interrupted
   (`fold_kill9_leaves_draft_unrecorded`, `fold_is_atomic_on_error`).
+  Each planned write and removal carries a fingerprint of what the file
+  held when it was planned; carrying out the plan (now, or in the repair
+  after a crash) writes or removes a file only if it still holds that, or
+  already holds the planned bytes. A file edited since is kept as it is
+  and listed in `Incoming::unplaced`
+  (`repair_does_not_overwrite_a_file_edited_after_the_crash`); a move's
+  old file is then kept too, and an untracked file at a move's new name is
+  never overwritten. When a plan is done the marker goes first, then the
+  plan, so a crash between them never plans the batch twice (crash point
+  `incoming-between-finish`).
 - **Amended changes are refused.** A change that replaces earlier changes
   (Pijul's `replaces` chain) is rejected before it is applied, with nothing
   written: rewriting history would let a replica drop a change another

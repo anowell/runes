@@ -1003,3 +1003,73 @@ fn draft_status_overlapping_the_commands_status_stays_in_the_draft() {
     }
     s.assert_clean();
 }
+
+/// Run `args` paused at `step` (`RUNES_TEST_PAUSE_AT`); `during` runs while
+/// it waits; the command's output.
+fn paused(s: &S, step: &str, args: &[&str], during: impl FnOnce()) -> Output {
+    let dir = s.env.home().join(format!("pause-{}", unique()));
+    fs::create_dir_all(&dir).unwrap();
+    let child = s
+        .cmd()
+        .env("RUNES_TEST_PAUSE_AT", step)
+        .env("RUNES_TEST_PAUSE_DIR", &dir)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(&dir.join("paused"), 20), "never paused at {step}");
+    during();
+    fs::write(dir.join("go"), "").unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// Review H2: a person saves the file from their editor (no lock) while a
+/// command is saving it. With a draft already there (merge on save), the
+/// new draft is folded, never overwritten, and never recorded by the
+/// command. On the plain path (no draft before; the command wrote the file
+/// and records it next) the command refuses to record the other writer's
+/// text as its own.
+#[test]
+fn save_does_not_overwrite_a_draft_written_during_the_save() {
+    let s = setup("mos-h2");
+    for had_draft in [false, true] {
+        let id = s.new_rune(&format!("Raced {had_draft}"));
+        let path = s.file(&id);
+        if had_draft {
+            write_draft(&s, &id);
+        }
+        let step = if had_draft {
+            "save-before-write"
+        } else {
+            "commit-before-record"
+        };
+        let out = paused(
+            &s,
+            step,
+            &["comment", &id, "-m", "the command's comment"],
+            || {
+                let text = fs::read_to_string(&path).unwrap();
+                let d2 = text.replacen("## Acceptance\n", "SECOND DRAFT\n\n## Acceptance\n", 1);
+                fs::write(&path, d2).unwrap();
+            },
+        );
+        let text = s.text(&id);
+        let recorded = s.recorded(&id);
+        assert!(text.contains("SECOND DRAFT"), "had draft {had_draft}:\n{text}");
+        assert!(!recorded.contains("SECOND DRAFT"), "{recorded}");
+        assert!(!has_markers(&text), "{text}");
+        if had_draft {
+            assert!(out.status.success(), "{}", stderr(&out));
+            assert!(text.contains("the command's comment"), "{text}");
+            assert!(text.contains("DRAFT LINE") && text.contains("status \"wip\""));
+            assert!(recorded.contains("the command's comment"), "{recorded}");
+        } else {
+            assert!(!out.status.success(), "recorded over a raced write");
+            assert!(stderr(&out).contains("changed on disk"), "{}", stderr(&out));
+            assert!(!recorded.contains("the command's comment"), "{recorded}");
+        }
+        s.ok(&["commit", &id]);
+    }
+    s.assert_clean();
+}

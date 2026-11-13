@@ -987,7 +987,9 @@ fn move_in_store(store: &Store, from: &Path, to: &Path) -> Result<()> {
     let lock = engine.lock_write()?;
     let to = rel(to)?;
     layout::prepare(&engine, &lock, &to)?;
-    engine.move_path(&lock, &rel(from)?, &to)
+    engine.move_path(&lock, &rel(from)?, &to)?;
+    runes_core::note_moved(from, &store.path.join(&to));
+    Ok(())
 }
 const DEFAULT_STORE_NAME: &str = "proj";
 
@@ -1767,6 +1769,16 @@ fn commit_scope(
     for dir in dirs {
         layout::prepare_dir(&engine, &lock, dir)?;
     }
+    // A file this command wrote that holds something else now was written
+    // meanwhile by another process (an editor takes no lock): it is not
+    // recorded, so nothing is recorded under the wrong author (review H2).
+    runes_core::engine::pause_point("commit-before-record");
+    let raced: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| runes_core::changed_since_written(&store.path.join(p)))
+        .cloned()
+        .collect();
+    groups.retain(|(ps, _)| !ps.iter().any(|p| raced.contains(p)));
     // A key's claim is recorded only along with a change that uses it.
     if !groups.is_empty() {
         groups.splice(0..0, claim);
@@ -1775,6 +1787,13 @@ fn commit_scope(
     drop(lock);
     let when = (recorded.iter().any(Option::is_some)).then(now_epoch_secs);
     cache::refresh(store, &paths, when)?;
+    if !raced.is_empty() {
+        let list: Vec<String> = raced.iter().map(|p| p.display().to_string()).collect();
+        return Err(Error::new(format!(
+            "{} changed on disk while this command saved it (another program wrote it); this command's edit was not recorded there, and the file keeps the other writer's text as a draft. Run the command again.",
+            list.join(", ")
+        )));
+    }
     Ok(reassigned)
 }
 

@@ -136,17 +136,60 @@ pub fn save(engine: &Engine, lock: &WriteLock, edit: &Edit) -> Result<Saved> {
     let merged = edit
         .result
         .is_some_and(|(_, base, _)| base.changes != history);
-    let draft = match edit.draft {
-        Some((text, base)) => record_from(engine, base, edit.path, &name, text, &draft_meta())?,
-        None => None,
-    };
-    raw::raw_crash_point("save-after-changes");
-    let preview = preview(engine, edit.path, &name, ours, draft)?;
     let full = engine.root().join(edit.path);
-    let on_disk = std::fs::read(&full).ok();
-    if on_disk.as_deref() != Some(preview.file.as_bytes()) {
-        crate::write_atomic(&full, &preview.file)?;
-    }
+    // What the plan is made against: the file as it is now (the caller
+    // read its draft from it, or placed the draft elsewhere, as `move`
+    // does). A direct edit (an editor does not take the lock) that lands
+    // while the plan is computed is seen just before the write and folded
+    // as a draft, never overwritten (review H2).
+    let mut expect: Option<Vec<u8>> = std::fs::read(&full).ok();
+    let draft_base = match edit.draft {
+        Some((_, base)) => Some(base.clone()),
+        None => Base::of(engine, edit.path)?,
+    };
+    let mut draft_text: Option<String> = edit.draft.map(|(t, _)| t.to_string());
+    let mut temporary_all: Vec<Hash> = Vec::new();
+    let mut tries = 0;
+    let preview = loop {
+        let draft = match (&draft_text, &draft_base) {
+            (Some(text), Some(base)) => {
+                record_from(engine, base, edit.path, &name, text, &draft_meta())?
+            }
+            _ => None,
+        };
+        raw::raw_crash_point("save-after-changes");
+        crate::engine::pause_point("save-before-write");
+        let preview = preview(engine, edit.path, &name, ours, draft)?;
+        temporary_all.extend(&preview.temporary);
+        let on_disk = std::fs::read(&full).ok();
+        if on_disk == expect || on_disk.as_deref() == Some(preview.file.as_bytes()) {
+            if on_disk.as_deref() != Some(preview.file.as_bytes()) {
+                crate::write_atomic(&full, &preview.file)?;
+            }
+            break preview;
+        }
+        // The file changed since the plan: fold what it holds now.
+        tries += 1;
+        if tries > 3 {
+            return Err(Error::new(format!(
+                "{} keeps changing on disk while it is saved; nothing was written or recorded. Run the command again.",
+                edit.path.display()
+            )));
+        }
+        let Some(now) = on_disk else {
+            return Err(Error::new(format!(
+                "{} was removed while it was saved; nothing was written or recorded",
+                edit.path.display()
+            )));
+        };
+        draft_text = Some(String::from_utf8(now.clone()).map_err(|_| {
+            Error::new(format!(
+                "{} is not UTF-8 text; nothing was written or recorded",
+                edit.path.display()
+            ))
+        })?);
+        expect = Some(now);
+    };
     raw::raw_crash_point("save-after-write");
     let mut report = Report::default();
     if let Some(h) = ours {
@@ -168,7 +211,7 @@ pub fn save(engine: &Engine, lock: &WriteLock, edit: &Edit) -> Result<Saved> {
     // are not on the channel: their files go.
     {
         let (txn, channel) = engine.raw_txn()?;
-        for h in &preview.temporary {
+        for h in &temporary_all {
             if e!("has", txn.read().has_change(&channel, h))?.is_none() {
                 let _ = std::fs::remove_file(engine.raw_changes().filename(h));
             }

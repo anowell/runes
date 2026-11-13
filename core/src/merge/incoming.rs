@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 const MARKER: &str = "runes-applying";
 const PLAN: &str = "runes-applying.plan";
-const PLAN_HEADER: &str = "runes-applying-plan 1";
+const PLAN_HEADER: &str = "runes-applying-plan 2";
 
 /// What applying changes did to the working copy.
 #[derive(Clone, Debug, Default)]
@@ -418,12 +418,34 @@ fn log_from(txn: &RawTxn, channel: &raw::RawChannel, from: u64) -> Result<Vec<Ha
     Ok(out)
 }
 
+/// Why [`execute`] left a file alone.
+pub const CHANGED_SINCE_PLAN: &str =
+    "it changed on disk after the working copy update was planned; kept as it is";
+
+/// A stable fingerprint of a file's bytes (`-` for no file), saved in a
+/// plan: FNV-1a 64 and the length.
+fn fingerprint(bytes: Option<&[u8]>) -> String {
+    let Some(b) = bytes else {
+        return "-".into();
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for x in b {
+        h ^= u64::from(*x);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}.{}", b.len())
+}
+
 /// One step of a plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Op {
     Mkdir(String),
-    Write(String, Vec<u8>),
-    Remove(String),
+    /// Write the bytes; the file must still hold what the plan saw
+    /// (a [`fingerprint`]) or the bytes already.
+    Write(String, Vec<u8>, String),
+    /// Remove the file if it still holds what the plan saw; skipped when
+    /// the write it follows (a move's, named here) was skipped.
+    Remove(String, String, Option<String>),
     /// Add a tree entry for the inode vertex (change id, position).
     TreeAdd(String, u64, u64, bool),
     TreeMove(String, String),
@@ -448,12 +470,14 @@ impl Plan {
         for op in &self.ops {
             match op {
                 Op::Mkdir(p) => out.extend(format!("mkdir {p}\n").bytes()),
-                Op::Write(p, bytes) => {
-                    out.extend(format!("write {} {p}\n", bytes.len()).bytes());
+                Op::Write(p, bytes, expect) => {
+                    out.extend(format!("write {} {expect} {p}\n", bytes.len()).bytes());
                     out.extend(bytes);
                     out.push(b'\n');
                 }
-                Op::Remove(p) => out.extend(format!("remove {p}\n").bytes()),
+                Op::Remove(p, expect, after) => out.extend(
+                    format!("remove {expect}\t{}\t{p}\n", after.as_deref().unwrap_or("")).bytes(),
+                ),
                 Op::TreeAdd(p, c, pos, dir) => {
                     out.extend(format!("tree-add {c} {pos} {} {p}\n", u8::from(*dir)).bytes())
                 }
@@ -490,16 +514,27 @@ impl Plan {
                 }
                 "mkdir" => Op::Mkdir(rest.into()),
                 "write" => {
-                    let (len, p) = rest.split_once(' ')?;
+                    let (len, rest) = rest.split_once(' ')?;
+                    let (expect, p) = rest.split_once(' ')?;
                     let len: usize = len.parse().ok()?;
                     if text.len() < len + 1 {
                         return None;
                     }
                     let bytes = text[..len].to_vec();
                     text = &text[len + 1..];
-                    Op::Write(p.into(), bytes)
+                    Op::Write(p.into(), bytes, expect.into())
                 }
-                "remove" => Op::Remove(rest.into()),
+                "remove" => {
+                    let mut parts = rest.splitn(3, '\t');
+                    let expect = parts.next()?;
+                    let after = parts.next()?;
+                    let p = parts.next()?;
+                    Op::Remove(
+                        p.into(),
+                        expect.into(),
+                        (!after.is_empty()).then(|| after.to_string()),
+                    )
+                }
                 "tree-add" => {
                     let mut parts = rest.splitn(4, ' ');
                     let c = parts.next()?.parse().ok()?;
@@ -531,11 +566,12 @@ fn output_from(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Incoming>
     let mut kept = plan.out;
     kept.written = std::mem::take(&mut out.written);
     kept.removed = std::mem::take(&mut out.removed);
+    kept.unplaced.append(&mut out.unplaced);
     Ok(kept)
 }
 
 /// After a plan is carried out: its temporary change files go, then the
-/// plan, then the marker.
+/// marker, then the plan.
 fn finish(engine: &Engine, plan: &Plan) {
     let (txn, channel) = match engine.raw_txn() {
         Ok(x) => x,
@@ -547,8 +583,12 @@ fn finish(engine: &Engine, plan: &Plan) {
         }
     }
     drop((txn, channel));
-    let _ = std::fs::remove_file(engine.raw_dot_dir().join(PLAN));
+    // The marker first: a plan without a marker is never carried out, while
+    // a marker without its plan would plan again and fold a folded draft a
+    // second time (review M1).
     remove_marker(engine);
+    raw::raw_crash_point("incoming-between-finish");
+    let _ = std::fs::remove_file(engine.raw_dot_dir().join(PLAN));
 }
 
 fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
@@ -675,7 +715,11 @@ fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
                 if draft.is_some() {
                     plan.out.orphaned.push(PathBuf::from(old));
                 } else if bytes.is_some() {
-                    file_ops.push(Op::Remove(old.clone()));
+                    file_ops.push(Op::Remove(
+                        old.clone(),
+                        fingerprint(bytes.as_deref()),
+                        None,
+                    ));
                 }
             }
             (None, Some(new)) => {
@@ -687,7 +731,11 @@ fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
                 }
                 let text = &new_text[&t.v];
                 if bytes.as_deref() != Some(text.as_bytes()) {
-                    file_ops.push(Op::Write(new.clone(), text.clone().into_bytes()));
+                    file_ops.push(Op::Write(
+                        new.clone(),
+                        text.clone().into_bytes(),
+                        fingerprint(bytes.as_deref()),
+                    ));
                 }
                 tree_ops.push(Op::TreeAdd(
                     new.clone(),
@@ -711,11 +759,34 @@ fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
                     }
                     (None, _) => new_text[&t.v].clone(),
                 };
+                // At a new name, the file there now (normally none) is what
+                // the write may replace; an untracked file in the way is
+                // never overwritten (review H2).
+                let at_new = if old != new {
+                    let there = std::fs::read(engine.root().join(new)).ok();
+                    if there.as_deref().is_some_and(|b| b != text.as_bytes()) {
+                        plan.out
+                            .unplaced
+                            .push((PathBuf::from(new), "an untracked file is in the way".into()));
+                        continue;
+                    }
+                    there
+                } else {
+                    bytes.clone()
+                };
                 if old != new || bytes.as_deref() != Some(text.as_bytes()) {
-                    file_ops.push(Op::Write(new.clone(), text.into_bytes()));
+                    file_ops.push(Op::Write(
+                        new.clone(),
+                        text.into_bytes(),
+                        fingerprint(at_new.as_deref()),
+                    ));
                 }
                 if old != new {
-                    file_ops.push(Op::Remove(old.clone()));
+                    file_ops.push(Op::Remove(
+                        old.clone(),
+                        fingerprint(bytes.as_deref()),
+                        Some(new.clone()),
+                    ));
                     tree_ops.push(Op::TreeMove(old.clone(), new.clone()));
                 }
             }
@@ -772,25 +843,49 @@ fn execute(engine: &Engine, plan: &Plan) -> Result<Incoming> {
     let mut out = Incoming::default();
     let root = engine.root();
     let mut first_write = true;
+    let mut skipped: Vec<&str> = Vec::new();
     for op in &plan.ops {
         match op {
             Op::Mkdir(p) => std::fs::create_dir_all(root.join(p))?,
-            Op::Write(p, bytes) => {
+            Op::Write(p, bytes, expect) => {
                 let full = root.join(p);
                 if let Some(dir) = full.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
-                if std::fs::read(&full).ok().as_deref() != Some(&bytes[..]) {
+                if first_write {
+                    first_write = false;
+                    crate::engine::pause_point("incoming-before-write");
+                }
+                // Compare, then write: a file edited since the plan (a
+                // person's editor takes no lock; or between a crash and
+                // this repair) is kept as it is and reported (review H2).
+                let now = std::fs::read(&full).ok();
+                if now.as_deref() != Some(&bytes[..]) {
+                    if fingerprint(now.as_deref()) != *expect {
+                        skipped.push(p);
+                        out.unplaced
+                            .push((PathBuf::from(p), CHANGED_SINCE_PLAN.into()));
+                        continue;
+                    }
                     crate::write_atomic(&full, bytes)?;
                 }
                 out.written.push(PathBuf::from(p));
-                if first_write {
-                    first_write = false;
+                if out.written.len() == 1 {
                     raw::raw_crash_point("incoming-mid-write");
                 }
             }
-            Op::Remove(p) => {
-                match std::fs::remove_file(root.join(p)) {
+            Op::Remove(p, expect, after) => {
+                if after.as_deref().is_some_and(|a| skipped.contains(&a)) {
+                    continue;
+                }
+                let full = root.join(p);
+                let now = std::fs::read(&full).ok();
+                if now.is_some() && fingerprint(now.as_deref()) != *expect {
+                    out.unplaced
+                        .push((PathBuf::from(p), CHANGED_SINCE_PLAN.into()));
+                    continue;
+                }
+                match std::fs::remove_file(&full) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),

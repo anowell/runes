@@ -90,6 +90,7 @@ impl From<rusqlite::Error> for Error {
 /// be recorded in the same command (a bulk edit), where losing the write
 /// before the record loses nothing recorded.
 pub fn write_replace(path: &std::path::Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    note_written(path, contents.as_ref());
     let dir = path
         .parent()
         .ok_or_else(|| Error::new(format!("{} has no directory", path.display())))?;
@@ -108,6 +109,7 @@ pub fn write_replace(path: &std::path::Path, contents: impl AsRef<[u8]>) -> Resu
 }
 
 pub fn write_atomic(path: &std::path::Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    note_written(path, contents.as_ref());
     use std::io::Write;
     let dir = path
         .parent()
@@ -135,4 +137,49 @@ pub fn write_atomic(path: &std::path::Path, contents: impl AsRef<[u8]>) -> Resul
         return Err(Error::new(format!("write {}: {err}", path.display())));
     }
     Ok(())
+}
+
+/// What this process last wrote to each file, as a hash: a record checks
+/// the file still holds it, so an edit another process (an editor, which
+/// takes no lock) made in between is never recorded as this command's
+/// (review H2).
+static WRITTEN: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, u64>>> =
+    std::sync::Mutex::new(None);
+
+fn content_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn note_written(path: &std::path::Path, bytes: &[u8]) {
+    if let Ok(mut m) = WRITTEN.lock() {
+        m.get_or_insert_with(Default::default)
+            .insert(path.to_path_buf(), content_hash(bytes));
+    }
+}
+
+/// A file this process wrote moved from `from` to `to`.
+pub fn note_moved(from: &std::path::Path, to: &std::path::Path) {
+    if let Ok(mut m) = WRITTEN.lock() {
+        if let Some(m) = m.as_mut() {
+            if let Some(h) = m.remove(from) {
+                m.insert(to.to_path_buf(), h);
+            }
+        }
+    }
+}
+
+/// Whether `path` (as this process wrote it) holds something else now:
+/// `true` only for a file this process wrote whose bytes changed since.
+pub fn changed_since_written(path: &std::path::Path) -> bool {
+    let Some(want) = WRITTEN
+        .lock()
+        .ok()
+        .and_then(|m| m.as_ref().and_then(|m| m.get(path).copied()))
+    else {
+        return false;
+    };
+    std::fs::read(path).map(|b| content_hash(&b)).ok() != Some(want)
 }
