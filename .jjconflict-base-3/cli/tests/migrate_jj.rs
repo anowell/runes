@@ -91,7 +91,7 @@ fn backup_store(s: &Setup) -> Option<PathBuf> {
 }
 
 fn migrating(s: &Setup) -> PathBuf {
-    s.store.with_file_name("proj.migrating")
+    s.store.with_file_name(".proj.migrating")
 }
 
 /// The state after a finished migration.
@@ -203,6 +203,11 @@ fn cli_migrate_restarts_after_a_crash_while_building() {
     assert!(!out.status.success());
     assert!(s.store.join(".jj").is_dir());
     assert!(migrating(&s).exists(), "a partial build is left");
+    assert!(runes_core::engine::is_store(&migrating(&s)));
+    // The partial build is a store on disk, hidden: never listed as one.
+    let out = run(&s, &["store", "list"], None);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!text(&out).contains("migrating"), "{}", text(&out));
     assert!(fs::read_to_string(&s.config)
         .unwrap()
         .contains("backend jj"));

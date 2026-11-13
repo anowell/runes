@@ -31,7 +31,8 @@ pub fn discover_stores() -> Result<Vec<Store>> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        // Hidden directories are clones in progress (rn-esd), never stores.
+        // Hidden directories are builds in progress (a clone, rn-esd; a
+        // migration from jj, rn-uf6), never stores.
         if !name.starts_with('.') && is_store_dir(&path) {
             stores.push(Store { name, path });
         }

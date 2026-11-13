@@ -26,7 +26,7 @@ fn marker_of(store: &Path) -> Option<PathBuf> {
     [
         store.join(MARKER),
         store
-            .with_file_name(format!("{name}.migrating"))
+            .with_file_name(format!(".{name}.migrating"))
             .join(MARKER),
     ]
     .into_iter()

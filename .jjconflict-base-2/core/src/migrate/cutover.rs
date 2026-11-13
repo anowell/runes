@@ -32,7 +32,7 @@ pub struct Swap {
     pub name: String,
     /// The jj store, and afterwards the new store.
     pub store: PathBuf,
-    /// Where the new store is built: `<store>.migrating`.
+    /// Where the new store is built: `.<store>.migrating`.
     pub migrating: PathBuf,
     /// The backup directory; the jj store goes to `<backup>/store`.
     pub backup: PathBuf,
@@ -40,13 +40,16 @@ pub struct Swap {
     pub config: Option<PathBuf>,
 }
 
-/// Where the new store for `store` is built.
+/// Where the new store for `store` is built: a hidden sibling, so store
+/// discovery never lists it (hidden directories are builds in progress,
+/// see [`crate::config::discover_stores`]) and no store name, which never
+/// starts with a dot, can be the same directory.
 pub fn migrating_path(store: &Path) -> PathBuf {
     let name = store
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    store.with_file_name(format!("{name}.migrating"))
+    store.with_file_name(format!(".{name}.migrating"))
 }
 
 impl Swap {
@@ -287,7 +290,7 @@ mod tests {
         let swap = Swap {
             name: "proj".into(),
             store: "/h/stores/proj".into(),
-            migrating: "/h/stores/proj.migrating".into(),
+            migrating: "/h/stores/.proj.migrating".into(),
             backup: "/h/backups/proj-jj-2026-11-13".into(),
             config: Some("/h/config.kdl".into()),
         };
@@ -310,7 +313,7 @@ mod tests {
     fn migrating_is_a_sibling() {
         assert_eq!(
             migrating_path(Path::new("/h/stores/proj")),
-            PathBuf::from("/h/stores/proj.migrating")
+            PathBuf::from("/h/stores/.proj.migrating")
         );
     }
 }
