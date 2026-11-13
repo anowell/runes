@@ -1677,7 +1677,10 @@ fn trial_replays_identically() {
 fn soak_unknowns_replay_as_classified() {
     for (seed, want) in [
         (0xc1a5_5028u64, None),
-        (0x50a2_0074, Some("rn-c3w/2")),
+        // Converges on the integrated tip (the person now resolves a
+        // conflict that people's changes alone draw); a known failure
+        // would still be accepted, never an unknown one.
+        (0x50a2_0074, None),
         (0xc1a5_5165, Some("rn-c3w/6")),
         (0x60a3_018b, Some("rn-c3w/7")),
         (0x70a1_0171, Some("rn-c3w/2")),

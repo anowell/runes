@@ -658,7 +658,9 @@ fn conflicted_rune_stays_listed() {
         format!("{text}\n>>>>>>> 1 [ABC]\nmine\n======= 2 [DEF]\ntheirs\n<<<<<<< 1\n"),
     )
     .unwrap();
-    s.ok(&["commit", &id]);
+    // Markers no conflict recorded in the store draws are left in the
+    // working copy (a fold's) and never recorded (rn-ghj): the index
+    // lists the working copy.
     let row = s.row(&[], &id).expect("listed");
     assert_eq!(status(&row), "conflict");
     assert_eq!(row["conflict"], "markers");
@@ -685,7 +687,10 @@ fn fragment_file_listed() {
     let id = s.new_rune("Fragment");
     let path = s.file(&id);
     fs::write(&path, ">>>>>>> 1 [X]\nedited line\n<<<<<<< 1\n").unwrap();
-    s.ok(&["commit", &id]);
+    assert!(
+        !s.run(&["commit", &id]).status.success(),
+        "markers no recorded conflict draws are not recorded"
+    );
     let row = s.row(&[], &id).expect("listed by its path");
     assert_eq!(status(&row), "conflict (fragment)");
     assert!(row["path"].as_str().unwrap().ends_with(".md"));

@@ -142,6 +142,7 @@ const EXCHANGE: &[&str] = &[
     "pulled",
     "pushed",
     "signed",
+    "refused",
     "conflicts",
     "draftsKept",
     "signatureProblems",

@@ -122,7 +122,10 @@ fn parse_root_line(line: &str, doc: &mut RuneDoc) -> Result<()> {
         && kind
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if line.starts_with(char::is_whitespace) || !is_ident || !arg.starts_with('"') {
+    // An indented line is a field unless it opens the root's block (a
+    // field drawn above the root line by a conflict is not the root).
+    let indented_field = line.starts_with(char::is_whitespace) && !trimmed.ends_with('{');
+    if indented_field || !is_ident || !arg.starts_with('"') {
         return Err(Error::new(format!(
             "frontmatter must start with the root node (`<kind> \"<id>\" {{`), not `{trimmed}`"
         )));
