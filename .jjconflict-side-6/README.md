@@ -216,10 +216,13 @@ runes store doctor mystore
 The conversion replays the store's jj history (main line) into a new Pijul store, verifies it, then swaps it in; the jj store is kept under `~/.runes/backups/<store>-jj-<date>/`.
 
 1. Stop every agent and editor that uses runes.
-2. `cargo build --release --features migrate-jj`
-3. `target/release/runes store doctor <store> --from-jj --dry-run` writes nothing and reports what would happen, including files not yet recorded.
-4. `target/release/runes store doctor <store> --from-jj` (uncommitted files are refused; `--uncommitted carry` lays them over the new store as unrecorded edits, `--uncommitted leave` keeps them in the backup only).
-5. Relink the installed `runes` to this build, then resume agents.
+2. With the installed (jj-era) `runes`, commit what is not yet recorded (`runes commit`), so nothing is left uncommitted in the jj store. The new build cannot do this for you.
+3. Build into a separate target directory, so the installed binary is not replaced before the conversion succeeds: `CARGO_TARGET_DIR=target/migrate cargo build --release --features migrate-jj`.
+4. Dry run first: `target/migrate/release/runes store doctor <store> --from-jj --dry-run` writes nothing and reports the plan: duplicate ids and which copy is kept, commits off the main line (left in the backup), uncommitted files, and any path a store may not hold (rename or remove those in jj, then run the dry run again).
+5. `target/migrate/release/runes store doctor <store> --from-jj` (uncommitted files are refused; `--uncommitted carry` lays them over the new store as unrecorded edits, `--uncommitted leave` keeps them in the backup only). One conversion runs at a time.
+6. Only after it reports success, relink the installed `runes` to the new build (or rebuild into the usual target directory), then resume agents.
 
-If the run is killed during the swap, `runes store doctor <store>` finishes it and `runes store doctor <store> --rollback` undoes it.
+If the run is killed during the swap, `runes store doctor <store>` finishes it and `runes store doctor <store> --rollback` undoes it; until then, other commands refuse that store. A rollback refuses if the new store holds changes made after the conversion.
+
+To undo a completed conversion by hand (nothing does it for you once the swap has finished): stop agents, move `~/.runes/stores/<store>` aside, move `~/.runes/backups/<store>-jj-<date>/store` back to `~/.runes/stores/<store>`, copy `~/.runes/backups/<store>-jj-<date>/config.kdl.before` over `~/.runes/config.kdl` (if it exists), and relink the jj-era `runes`. Changes recorded in the new store after the conversion are not carried back.
 
