@@ -17,9 +17,9 @@ use jujutsu::{
 use pijul::{
     pijul_sdk_commit_paths, pijul_sdk_file_at_revision, pijul_sdk_file_before_revision,
     pijul_sdk_file_change_ids, pijul_sdk_file_log, pijul_sdk_file_rich_log,
-    pijul_sdk_has_uncommitted_changes, pijul_sdk_log, pijul_sdk_remotes, pijul_sdk_remove_path,
-    pijul_sdk_rich_log, pijul_sdk_show_change, pijul_sdk_status, pijul_sdk_sync,
-    pijul_sdk_uncommitted_rune_paths,
+    pijul_sdk_has_uncommitted_changes, pijul_sdk_init, pijul_sdk_log, pijul_sdk_remotes,
+    pijul_sdk_remove_path, pijul_sdk_rich_log, pijul_sdk_show_change, pijul_sdk_status,
+    pijul_sdk_sync, pijul_sdk_uncommitted_rune_paths,
 };
 
 /// A structured log entry from the backend.
@@ -138,25 +138,22 @@ impl BackendAdapter for CliBackend {
         if path.join(dot).exists() {
             return Ok(());
         }
+        if self.kind == BackendKind::Pijul {
+            return pijul_sdk_init(path);
+        }
         // Probe before create_dir_all, or a missing binary leaves an empty store behind.
         if !backend_available(&self.kind) {
             return Err(missing_backend_error(&self.kind));
         }
         std::fs::create_dir_all(path)?;
-        match self.kind {
-            BackendKind::Jj => Self::run_checked(
-                Command::new("jj")
-                    .arg("git")
-                    .arg("init")
-                    .arg("--colocate")
-                    .arg(path),
-                "jj git init --colocate",
-            )?,
-            BackendKind::Pijul => {
-                Self::run_checked(Command::new("pijul").arg("init").arg(path), "pijul init")?
-            }
-        }
-        Ok(())
+        Self::run_checked(
+            Command::new("jj")
+                .arg("git")
+                .arg("init")
+                .arg("--colocate")
+                .arg(path),
+            "jj git init --colocate",
+        )
     }
 
     fn commit_paths(

@@ -92,6 +92,14 @@ fn extract_changed_files(change: &libpijul::change::Change) -> Vec<String> {
     paths.into_iter().collect()
 }
 
+/// Create a pijul repository in process; no `pijul` binary needed.
+pub(super) fn pijul_sdk_init(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path)?;
+    PijulRepository::init(Some(path), None, None)
+        .map(|_| ())
+        .map_err(|e| Error::new(format!("pijul repository init failed: {e}")))
+}
+
 fn open_pijul_repo(store: &Store) -> Result<PijulRepository> {
     PijulRepository::find_root(Some(&store.path))
         .map_err(|e| Error::new(format!("pijul repository open failed: {e}")))

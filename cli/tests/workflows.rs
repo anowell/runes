@@ -1033,10 +1033,6 @@ fn runes_no_user(home: &Path, envs: &[(&str, &str)], args: &[&str]) -> String {
 }
 
 fn setup_pijul_store(test_name: &str) -> Option<(PathBuf, String)> {
-    if !command_exists("pijul") {
-        eprintln!("skipping: pijul not installed");
-        return None;
-    }
     let env = TestEnv::new(test_name);
     // A key generated for this test, never the user's identity.
     env.write_pijul_identity();
