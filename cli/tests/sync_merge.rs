@@ -1955,3 +1955,44 @@ fn awaiting_hub_a_pulled_conflict_is_pending_and_the_rune_stays_editable() {
     );
     assert_second_sync_is_noop(&ms);
 }
+
+/// What an authority does not settle (here a conflict in a file that is
+/// not a rune; likewise a conflict only this replica draws, rn-c3w case 4)
+/// is not left `pending` after a whole sync: the authority holds every
+/// change already, so waiting would never end. It is a conflict, exit 3,
+/// as without an authority.
+#[test]
+fn after_a_whole_sync_what_the_authority_left_is_a_conflict() {
+    let (hub, ms, _id) = network("sm-auth-left", 2);
+    make_authority(&hub);
+    let path = ".kinds/task.md";
+    // `runes commit` does not record `.kinds/` (docs/schema.md): the
+    // engine does.
+    let record = |m: &Machine, text: &str| {
+        fs::create_dir_all(m.store().join(".kinds")).unwrap();
+        fs::write(m.store().join(path), text).unwrap();
+        let e = Engine::open(&m.store()).unwrap();
+        let lock = e.lock_write().unwrap();
+        let meta = runes_core::engine::ChangeMeta::new(
+            "template".to_string(),
+            runes_core::engine::Author::new(&m.user, m.user.clone()),
+        );
+        e.record(&lock, &[PathBuf::from(path)], &meta).unwrap();
+    };
+    record(&ms[0], "# Template\n\nline\n");
+    ms[0].sync();
+    ms[1].sync();
+    record(&ms[0], "# Template\n\nmine\n");
+    record(&ms[1], "# Template\n\nyours\n");
+    ms[0].sync();
+    // A pull alone: it waits for the hub.
+    let out = ms[1].run(&["pull", "--store", "s", "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert!(v["pending"].to_string().contains("task.md"), "{v}");
+    // A whole sync: the hub has it and leaves it; a person resolves.
+    let (code, v) = ms[1].sync();
+    assert_eq!(code, 3, "{v}");
+    assert_eq!(v["pending"], serde_json::json!([]), "{v}");
+    assert!(v["conflicts"].to_string().contains("task.md"), "{v}");
+}

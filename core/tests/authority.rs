@@ -64,6 +64,20 @@ fn settled(hub: &Replica, clients: &[&Replica]) -> String {
     text
 }
 
+/// The author of the change credited with the line `line` of the file.
+fn credited(r: &Replica, line: &str) -> String {
+    let ann = r.engine.annotate(Path::new(PATH), None).unwrap().unwrap();
+    let n = ann
+        .text
+        .lines()
+        .position(|l| l == line)
+        .unwrap_or_else(|| panic!("{line:?} not in\n{}", ann.text));
+    let c = ann.credits.iter().find(|c| c.lines.contains(&n)).unwrap();
+    let text = testing::change_text(&r.engine, c.change).unwrap();
+    let at = text.find("name = \"").unwrap() + 8;
+    text[at..].split('"').next().unwrap().to_string()
+}
+
 fn authority_changes(r: &Replica) -> Vec<ChangeHash> {
     r.log()
         .into_iter()
@@ -234,6 +248,45 @@ fn edit_against_delete_later_wins() {
         let text = settled(&hub, &[&a, &b]);
         assert!(!text.contains("Paragraph two"), "{text}");
         assert_eq!(text.contains("line b edited."), edit_at > del_at, "{text}");
+        if edit_at > del_at {
+            // Kept by making the deleted edges alive again: the line is
+            // still Alice's.
+            assert_eq!(credited(&hub, "line b edited."), "alice");
+        }
+    }
+}
+
+/// A deletion conflict in the comment section (a comment deleted on one
+/// side, a comment added right after it on the other): the comment stays
+/// whoever is later, and every comment line keeps its author (rn-52k).
+#[test]
+fn comment_deletion_conflict_keeps_comments_and_their_authors() {
+    let base = BASE.replace(
+        "first comment\n",
+        "first comment\n\n---\n\ncarol's comment\n",
+    );
+    for (add_at, del_at) in [(T0 + 20, T0 + 10), (T0 + 10, T0 + 20)] {
+        let (hub, a, b) = network("au-czombie", &base);
+        a.edit(
+            |t| t.replace("carol's comment\n", "carol's comment\nmore from alice\n"),
+            "alice",
+            add_at,
+        );
+        b.edit(
+            |t| t.replace("\n---\n\ncarol's comment\n", ""),
+            "bob",
+            del_at,
+        );
+        sync(&hub, &[&a, &b]);
+        sync(&hub, &[&a, &b]);
+        let text = settled(&hub, &[&a, &b]);
+        assert!(text.contains("more from alice"), "{text}");
+        assert_eq!(authority_changes(&hub).len(), 1);
+        assert_eq!(credited(&hub, "more from alice"), "alice");
+        if text.contains("carol's comment") {
+            assert_eq!(credited(&hub, "carol's comment"), "origin");
+        }
+        assert_eq!(credited(&hub, "first comment"), "origin");
     }
 }
 

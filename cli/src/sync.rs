@@ -1,9 +1,11 @@
 //! `runes pull`, `push`, `sync`, `store clone|publish|remote` and the hidden
 //! `serve --stdio` (rn-esd). Exit codes for pull, push and sync: 0 done and
 //! clean; 3 done, with conflicts left (here, or reported by the remote),
-//! unless the remote is its store's authority (it says so at `hello`):
-//! then 0, the conflicts listed as `pending` (awaiting hub), and a sync
-//! that pushed pulls again to bring the authority's resolutions back;
+//! unless the remote is its store's authority (it says so at `hello`) and
+//! the exchange did not complete both ways (a pull alone, or a push that
+//! failed): then 0, the conflicts listed as `pending` (awaiting hub). A
+//! sync that pushed to an authority pulls again to bring its resolutions
+//! back; what stands after that is a conflict (exit 3);
 //! 1 failure (the report says what did succeed), or, when the cause can be
 //! told: 4 the remote cannot be reached (ssh failed or got no answer, or
 //! no store at its path; error code `unreachable`, or `host-key` when ssh
@@ -100,10 +102,14 @@ struct Report {
     resolutions: usize,
     /// Conflicts merge left in what was pulled, with their prompts.
     merge_conflicts: Vec<Conflict>,
-    /// The remote said it is its store's authority: what stays in conflict
-    /// here is settled there, so it is reported as `pending`, not as
-    /// conflicts.
+    /// The remote said it is its store's authority.
     authority: bool,
+    /// What stands in conflict here waits for the authority (reported as
+    /// `pending`): the remote is the authority and this exchange did not
+    /// complete both ways. After a whole sync the authority holds every
+    /// change here and settled what it could, so what still stands is a
+    /// conflict (one it escalated, or one only this replica draws).
+    awaiting: bool,
     errors: Vec<String>,
 }
 
@@ -117,8 +123,8 @@ impl Report {
             "pulled": self.pulled,
             "pushed": self.pushed,
             "signed": self.signed,
-            "conflicts": if self.authority { &[][..] } else { &self.conflicts[..] },
-            "pending": if self.authority { &self.conflicts[..] } else { &[][..] },
+            "conflicts": if self.awaiting { &[][..] } else { &self.conflicts[..] },
+            "pending": if self.awaiting { &self.conflicts[..] } else { &[][..] },
             "authority": self.authority,
             "draftsKept": self.drafts,
             "signatureProblems": self.signatures,
@@ -166,8 +172,8 @@ impl Report {
             );
         }
         for id in &self.conflicts {
-            if self.authority {
-                println!("awaiting hub: {id} (the remote settles it; your side stays editable)");
+            if self.awaiting {
+                println!("awaiting hub: {id} (the remote settles it once pushed; the rune stays editable)");
             } else {
                 println!("conflict: {id}");
             }
@@ -198,7 +204,7 @@ impl Report {
     fn exit_code(&self) -> i32 {
         if let Some(e) = self.errors.first() {
             error_kind(e).1
-        } else if !self.conflicts.is_empty() && !self.authority {
+        } else if !self.conflicts.is_empty() && !self.awaiting {
             EXIT_CONFLICTS
         } else {
             0
@@ -394,6 +400,8 @@ fn exchange_with(
         report.conflicts.extend(labels(&standing));
         // Under an authority, a prompt to resolve by hand is shown only for
         // what still stands (it settled the rest).
+        report.awaiting =
+            report.authority && !(direction == Direction::Both && report.errors.is_empty());
         if report.authority {
             report
                 .merge_conflicts

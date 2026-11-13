@@ -364,7 +364,8 @@ an apply left in conflict are noted in `.pijul-runes/runes-conflicts`, re-checke
 on every report, and dropped from that file at the next apply once resolved
 (`the_conflict_list_forgets_resolved_files`). Exit
 codes, with the error `code`: 0 done and clean; 3 done with conflicts left
-(no error), unless the remote is its store's authority: then the
+(no error), unless the remote is its store's authority and the exchange
+did not complete both ways (a pull alone, a failed push): then the
 conflicts are listed as `pending` (awaiting hub), `conflicts` is empty and
 the exit is 0; 1 `error`, any other failure; 4 `unreachable`, the remote cannot
 be reached (ssh failed, exit 255, or connection refused; no answer within the

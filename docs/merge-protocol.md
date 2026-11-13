@@ -553,10 +553,18 @@ hash) unless said otherwise:
   stays. A text side without the heading loses to a later text side.
 - **Deletion conflicts.** Per line: deleted when the latest deletion by a
   person is later than every side keeping it, kept otherwise. A
-  deletion by `runes` never counts; a comment line is never deleted.
-- **A side with a conflict inside it, or a span in the comments** is
-  rewritten as drawn (one new vertex). Its lines are then authored
-  `runes`, so comment credit for them moves (Decided).
+  deletion by `runes` never counts; a comment line is never deleted. A
+  kept line has its deleted edges made alive again (a `ResurrectZombies`
+  hunk, as Pijul records a person keeping it): it keeps its vertex, so
+  its author.
+- **Nested conflicts and the comment section** follow the same rules in
+  place: no line is ever written again, so every line, comments included,
+  stays credited to the change that wrote it (rn-52k;
+  `comment_deletion_conflict_keeps_comments_and_their_authors`, and the
+  fuzz's credit check). Before (protocol draft of 705a388f) such spans
+  were rewritten as one new vertex; that moved comment credit to `runes`
+  and, in soak trial 0xa07504eb, made a resolution that other apply
+  orders draw as a deletion conflict around the comments (below).
 - **Dependency cycles** (after the text is settled, across the runes the
   batch touched): the `dep` line added last, in the canonical order of the
   cycle members' histories, is dropped (`dep-cycle` kind). The field
@@ -573,9 +581,15 @@ resolution first), and `log --json` gives each item the same key (empty
 unless the item is an authority resolution).
 
 Clients. `sync` with an authority remote pulls, pushes, and when it pushed
-pulls again, so the authority's resolutions arrive in the same sync. What
-still stands in conflict is reported as `pending` (awaiting hub), not as
-`conflicts`, with exit 0; `merge.conflicts` keeps only prompts for files
+pulls again, so the authority's resolutions arrive in the same sync. When
+the exchange did not complete both ways (a `pull` alone, a failed push),
+what stands in conflict is reported as `pending` (awaiting hub), not as
+`conflicts`, with exit 0. After a whole sync the authority holds every
+change of this replica and settled what it could, so what still stands
+(a conflict it escalated, or rn-c3w case 4: one only this replica's apply
+order draws) is a conflict, exit 3, resolved by a person as without an
+authority (`after_a_whole_sync_what_the_authority_left_is_a_conflict`);
+ `merge.conflicts` keeps only prompts for files
 still in conflict. Meanwhile the conflicted rune stays readable (`show`
 draws it with markers, `conflict: "markers"`) and editable: `edit` and
 `comment` record on top of it, and the authority settles the result.
@@ -591,8 +605,12 @@ the hub; dependency cycle drops the later edge; dangling reference kept),
 `without_an_authority_a_prose_conflict_still_exits_3`),
 `core/tests/exchange.rs::hello_advertises_an_authority`, and the replica
 fuzz's authority topology (`RUNES_FUZZ_TOPOLOGY=authority`,
-`replica_fuzz_authority`: replica 0 is the hub, clients sync only with it
-and nobody resolves by hand; the hub must be clean after every push).
+`replica_fuzz_authority`: replica 0 is the hub, clients sync only with it,
+keep editing runes that await the hub (fields, title, prose, comments,
+markers kept) and never resolve by hand; the hub must be clean after
+every push; at the end a new clone of the hub, every change in the hub's
+order, equals it byte for byte with no conflict, and every comment line
+is credited to the change that wrote it).
 
 Decided: the authority signs nothing (its changes are rebuildable); the
 protocol stays v1 with new kinds; one authority per store, never checked.
@@ -696,11 +714,17 @@ Two runes made concurrently with the same id are both kept; the
   authority's canonical replay is clean, so it builds nothing, while a
   client holding the same changes draws the zombie (pinned by
   `core/tests/authority.rs::known_c3w_case4_still_draws_by_apply_order_through_the_hub`).
-  Case 7 still occurs (4 in a 10,000-trial authority soak). One soak
-  trial (0xa07504eb, 1 in 10,000, not classified) has every replica
-  agree while a fresh replay of the same changes draws a deletion
-  conflict around the comments, labelled by the authority's resolution:
-  the bug 1 shape, with the resolution recorded by `runes`, not a
-  person. Case 5 is not affected.
+  That client sees the conflict after a whole sync (exit 3) and resolves
+  it by hand, as without an authority. Case 7 still occurs (4 in a
+  10,000-trial authority soak). Trial 0xa07504eb (1 in 10,000) came from
+  the old rewrite construction: three changes (a person's prose deletion,
+  two authority resolutions, the later rewriting the comment section and
+  knowing the others only as `extra_known`) draw a deletion conflict
+  around the comments in 3 of their 6 apply orders, not in the hub's;
+  without the authority changes no order does. The hub, its clones and
+  the replicas agreed; a replica that received the resolution before the
+  person's change would have shown the comments in conflict. With
+  resolution in place (no rewrite) the same trial passes. Case 5 is not
+  affected.
 - **pijul-core is pinned** (`=1.0.0-beta.26`, `engine_version_pinned`). An
   upgrade re-measures the fuzz baseline.

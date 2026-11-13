@@ -20,18 +20,19 @@
 //!   its heading and is joined to the previous side by a `---` rule.
 //!   Sides without the heading are deleted.
 //! - **Deletion conflict** (a line deleted by one change and kept alive by
-//!   another): per line, the later of its deleters and its keepers wins. A
-//!   line whose deleter wins is deleted; when a keeper wins, the conflict's
-//!   kept lines are written again as one new vertex (the old ones deleted),
-//!   as Pijul has no other way to make a deleted line alive by hand.
+//!   another): per line, the later of its deleters (people only) and its
+//!   keepers wins. A line whose deleter wins is deleted; a kept line has
+//!   its deleted edges made alive again (`ResurrectZombies`, what Pijul
+//!   records when a person keeps it), so it keeps its vertex and author.
+//!   A comment line is never deleted.
 //! - **Any conflict in the comment section** (the comment resolver
-//!   escalated it): nothing is dropped; its lines are written again in the
-//!   order the replay draws them.
+//!   escalated it): the same rules, so nothing there is dropped or written
+//!   again; every comment line keeps its author (rn-52k).
 //!
 //! Nested conflicts follow the same rules inside the side that stays.
 
 use super::build::{self, Built, Outcome};
-use super::comments::{self, HEADING};
+use super::comments::HEADING;
 use super::fields;
 use super::graph::{b32, cp, e, Item, Line, View, ZOMBIE};
 use super::history::{FileRef, History};
@@ -64,6 +65,10 @@ type Insert = (
 #[derive(Default)]
 struct Plan<'a> {
     delete: Vec<&'a Line>,
+    /// Lines deleted by some change and kept: their deleted edges are
+    /// made alive again (Pijul's own resurrection), so each line keeps its
+    /// vertex and its author.
+    resurrect: Vec<&'a Line>,
     /// New vertices: up context, down context, text.
     insert: Vec<Insert>,
 }
@@ -193,16 +198,6 @@ fn deleters_and_keepers(view: &View, v: Vertex<ChangeId>) -> Result<(Vec<Hash>, 
     Ok((del, keep))
 }
 
-/// The line drawn before item `i`, and the one after item `j` (none at
-/// the end of the file: Pijul's end-of-file vertex is no context).
-fn around(items: &[Item], i: usize, j: usize) -> (Option<&Line>, Option<&Line>) {
-    let real = |l: &&Line| !l.v.change.is_root();
-    (
-        items[..i].iter().rev().filter_map(Item::line).find(real),
-        items[j + 1..].iter().filter_map(Item::line).find(real),
-    )
-}
-
 /// Every line of `items[s..e]` (nested conflicts included) to `plan.delete`.
 fn delete_all<'a>(items: &'a [Item], s: usize, e: usize, plan: &mut Plan<'a>) {
     plan.delete.extend(
@@ -293,13 +288,11 @@ fn in_comments(view: &View, l: &Line) -> Result<bool> {
 
 /// What stays of a conflict.
 #[derive(Default)]
-struct Settled {
+struct Settled<'a> {
     /// The text that stays, in order.
     kept: String,
-    /// It must be written again: the conflict's lines are deleted and
-    /// `kept` inserted in their place (a deleted line kept, or sides
-    /// that cannot be joined in place).
-    rewrite: bool,
+    /// The lines that stay, as drawn (joins are made between them).
+    lines: Vec<&'a Line>,
 }
 
 /// Settle the conflict `items[b..=e]`: deletions and joins into `plan`.
@@ -310,7 +303,7 @@ fn settle<'a>(
     b: usize,
     e: usize,
     plan: &mut Plan<'a>,
-) -> Result<Settled> {
+) -> Result<Settled<'a>> {
     let Item::Begin(kind) = items[b] else {
         unreachable!("a span starts with Begin")
     };
@@ -336,7 +329,7 @@ fn walk<'a>(
     t: usize,
     zombie: bool,
     plan: &mut Plan<'a>,
-    out: &mut Settled,
+    out: &mut Settled<'a>,
 ) -> Result<()> {
     let mut i = s;
     while i < t {
@@ -344,8 +337,8 @@ fn walk<'a>(
             Item::Begin(_) => {
                 let end = matching_end(items, i);
                 let inner = settle(view, hist, items, i, end, plan)?;
-                out.rewrite |= inner.rewrite;
                 out.kept.push_str(&inner.kept);
+                out.lines.extend(inner.lines);
                 i = end + 1;
                 continue;
             }
@@ -353,6 +346,7 @@ fn walk<'a>(
                 let (del, keep) = deleters_and_keepers(view, l.v)?;
                 if del.is_empty() {
                     out.kept.push_str(&l.text);
+                    out.lines.push(l);
                 } else {
                     // Only a person's deletion counts: a Runes resolution
                     // deleting a line it wrote again elsewhere (or a side it
@@ -377,14 +371,16 @@ fn walk<'a>(
                     if deleted && !in_comments(view, l)? {
                         plan.delete.push(l);
                     } else {
-                        // Kept: only a rewrite makes a deleted line alive
-                        // without markers.
-                        out.rewrite = true;
+                        plan.resurrect.push(l);
                         out.kept.push_str(&l.text);
+                        out.lines.push(l);
                     }
                 }
             }
-            Item::Line(l) => out.kept.push_str(&l.text),
+            Item::Line(l) => {
+                out.kept.push_str(&l.text);
+                out.lines.push(l);
+            }
             _ => {}
         }
         i += 1;
@@ -423,30 +419,6 @@ fn start_pos(view: &View, l: &Line) -> Result<Position<Option<Hash>>> {
     })
 }
 
-/// Delete every line of the span and write `text` in its place.
-fn rewrite<'a>(
-    view: &View,
-    file: &FileRef,
-    items: &'a [Item],
-    b: usize,
-    e: usize,
-    text: String,
-    plan: &mut Plan<'a>,
-) -> Result<()> {
-    delete_all(items, b, e, plan);
-    if text.is_empty() {
-        return Ok(());
-    }
-    let (before, after) = around(items, b, e);
-    let up = match before {
-        Some(l) => end_pos(view, l)?,
-        None => file.inode,
-    };
-    let down = after.map(|l| start_pos(view, l)).transpose()?;
-    plan.insert.push((up, down, text));
-    Ok(())
-}
-
 /// What a side of an order conflict is.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Role {
@@ -473,7 +445,7 @@ fn order_conflict<'a>(
     items: &'a [Item],
     sides: &[(usize, usize)],
     plan: &mut Plan<'a>,
-) -> Result<Settled> {
+) -> Result<Settled<'a>> {
     let heading_at = |s: usize, t: usize| {
         (s..t).find(|&i| matches!(&items[i], Item::Line(l) if l.text == HEADING))
     };
@@ -536,25 +508,20 @@ fn order_conflict<'a>(
         }
         headed += usize::from(role == Role::Headed);
     }
+    // Each piece settled in place (nested conflicts by the same rules),
+    // then joined to the previous one by an empty vertex, or by the rule
+    // between two first comments, from the last line kept to the first.
     let mut out = Settled::default();
-    let nested = pieces
-        .iter()
-        .any(|&(s, t, _)| items[s..t].iter().any(|it| matches!(it, Item::Begin(_))));
-    let mut scratch = Plan::default();
-    for &(s, t, sep) in &pieces {
-        out.kept.push_str(sep);
-        let target = if nested { &mut scratch } else { &mut *plan };
-        walk(view, hist, items, s, t, false, target, &mut out)?;
-    }
-    if nested {
-        out.rewrite = true;
-        return Ok(out);
-    }
     let mut prev: Option<&Line> = None;
     for &(s, t, sep) in &pieces {
-        let real = |l: &&Line| !l.v.change.is_root();
-        let first = items[s..t].iter().filter_map(Item::line).find(real);
-        let last = items[s..t].iter().rev().filter_map(Item::line).find(real);
+        let mut piece = Settled::default();
+        walk(view, hist, items, s, t, false, plan, &mut piece)?;
+        out.kept.push_str(sep);
+        out.kept.push_str(&piece.kept);
+        let real = |l: &&&Line| !l.v.change.is_root();
+        let first = piece.lines.iter().find(real).copied();
+        let last = piece.lines.iter().rev().find(real).copied();
+        out.lines.extend(piece.lines);
         let Some(first) = first else { continue };
         if let Some(p) = prev {
             plan.insert.push((
@@ -586,33 +553,17 @@ pub(crate) fn build(
         Ok(f) => f.fence,
         Err(why) => return Ok(Outcome::Escalate(why)),
     };
-    let heading = comments::heading(items);
     let mut plan = Plan::default();
     for (b, e) in spans {
         if b < fence {
             continue;
         }
-        if heading.is_some_and(|h| b > h) {
-            // The comment section: the comment resolver escalated it.
-            // Nothing is dropped: the drawn lines are written again.
-            let text: String = items[b..e]
-                .iter()
-                .filter_map(Item::line)
-                .map(|l| l.text.as_str())
-                .collect();
-            rewrite(view, file, items, b, e, text, &mut plan)?;
-            continue;
-        }
-        let mut inner = Plan::default();
-        let settled = settle(view, hist, items, b, e, &mut inner)?;
-        if settled.rewrite {
-            rewrite(view, file, items, b, e, settled.kept, &mut plan)?;
-        } else {
-            plan.delete.extend(inner.delete);
-            plan.insert.extend(inner.insert);
-        }
+        // In the comment section too (the comment resolver escalated it):
+        // a comment line is never deleted (`in_comments`), so its sides are
+        // joined and its deleted lines made alive again.
+        settle(view, hist, items, b, e, &mut plan)?;
     }
-    if plan.delete.is_empty() && plan.insert.is_empty() {
+    if plan.delete.is_empty() && plan.insert.is_empty() && plan.resurrect.is_empty() {
         return Ok(Outcome::Nothing);
     }
     let Some(ts) = hist
@@ -635,6 +586,17 @@ pub(crate) fn build(
         hunks.push(Hunk::Edit {
             change: Atom::EdgeMap(EdgeMap {
                 edges,
+                inode: file.inode,
+            }),
+            local: local(),
+            encoding: file.encoding.clone(),
+        });
+    }
+    let alive = resurrect_edges(view, &plan.resurrect)?;
+    if !alive.is_empty() {
+        hunks.push(Hunk::ResurrectZombies {
+            change: Atom::EdgeMap(EdgeMap {
+                edges: alive,
                 inode: file.inode,
             }),
             local: local(),
@@ -698,6 +660,19 @@ pub(crate) fn build(
 /// Edges deleting every alive vertex range of `lines` (parent edges
 /// already deleted are skipped, as in the field resolver), sorted.
 pub(crate) fn delete_edges(view: &View, lines: &[&Line]) -> Result<Vec<NewEdge<Option<Hash>>>> {
+    flip_edges(view, lines, false)
+}
+
+/// Edges making alive again every deleted parent edge of `lines` (what
+/// Pijul records when a person keeps a line drawn in a deletion conflict:
+/// the line keeps its vertex, and so its author), sorted.
+fn resurrect_edges(view: &View, lines: &[&Line]) -> Result<Vec<NewEdge<Option<Hash>>>> {
+    flip_edges(view, lines, true)
+}
+
+/// [`delete_edges`] (alive parent edges deleted) or [`resurrect_edges`]
+/// (deleted parent edges made alive).
+fn flip_edges(view: &View, lines: &[&Line], resurrect: bool) -> Result<Vec<NewEdge<Option<Hash>>>> {
     let mut lines: Vec<&Line> = lines.to_vec();
     lines.sort_by_key(|l| (l.v.change, l.v.start, l.start));
     lines.dedup_by_key(|l| (l.v, l.start));
@@ -727,7 +702,7 @@ pub(crate) fn delete_edges(view: &View, lines: &[&Line]) -> Result<Vec<NewEdge<O
             let edge = e!("graph", edge)?;
             if !edge.flag().contains(EdgeFlags::PARENT)
                 || edge.flag().contains(EdgeFlags::PSEUDO)
-                || edge.flag().contains(EdgeFlags::DELETED)
+                || edge.flag().contains(EdgeFlags::DELETED) != resurrect
             {
                 continue;
             }
@@ -742,7 +717,11 @@ pub(crate) fn delete_edges(view: &View, lines: &[&Line]) -> Result<Vec<NewEdge<O
             };
             edges.push(NewEdge {
                 previous,
-                flag: previous | EdgeFlags::DELETED,
+                flag: if resurrect {
+                    previous - EdgeFlags::DELETED
+                } else {
+                    previous | EdgeFlags::DELETED
+                },
                 from: view.ext_pos(from)?,
                 to: Vertex {
                     change: view.ext(del.change)?,

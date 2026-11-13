@@ -425,6 +425,16 @@ fn file_key(path: &str) -> String {
     layout::path_id(Path::new(path)).unwrap_or_else(|| path.to_string())
 }
 
+/// The conflict marker lines of `text`, in order (labels dropped).
+fn marker_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|l| {
+            l.starts_with(">>>>>>>") || l.starts_with("=======") || l.starts_with("<<<<<<<")
+        })
+        .map(|l| &l[..7])
+        .collect()
+}
+
 fn checkout(r: &Replica) -> Res<BTreeMap<String, String>> {
     Ok(r.engine
         .checkout()
@@ -905,12 +915,14 @@ impl Trial {
             self.flush(r)?;
             text = std::fs::read_to_string(self.rs[r].root.join(&path)).map_err(err("read"))?;
         }
-        if has_markers(&text) && self.hub.is_some() {
-            // A client never resolves: the rune waits for the hub.
-            self.stat("awaiting_hub");
-            return Ok(());
+        // With an authority a client never resolves: it keeps editing the
+        // rune as drawn (fields, title, prose, comments), markers kept, and
+        // the hub settles the result.
+        let awaiting = has_markers(&text) && self.hub.is_some();
+        if awaiting {
+            self.stat("edits_while_awaiting_hub");
         }
-        if has_markers(&text) {
+        if has_markers(&text) && !awaiting {
             if markers_outside_prose(&text)
                 && !self.deleted.contains(&id)
                 && self.people_alone_draw_outside_prose(r, &id)?
@@ -1023,10 +1035,14 @@ impl Trial {
             57..=79 => {
                 // One to three comments in a row, each recorded.
                 let n = 1 + self.rng.below(3);
-                let mut now = text;
+                let mut now = text.clone();
                 for c in 0..n {
                     let body = format!("{tag} comment {c}");
                     now = add_comment(&now, &body);
+                    if awaiting && marker_lines(&now) != marker_lines(&text) {
+                        self.stat("edits_that_would_touch_markers");
+                        return Ok(());
+                    }
                     self.record(r, &path, &now, &who, secs + c as i64)?;
                     self.comments.push((id.clone(), body));
                 }
@@ -1047,6 +1063,11 @@ impl Trial {
                 None => return Ok(()),
             },
         };
+        if awaiting && marker_lines(&new) != marker_lines(&text) {
+            // That edit would remove or move a marker: a resolution.
+            self.stat("edits_that_would_touch_markers");
+            return Ok(());
+        }
         if new != text && self.record(r, &path, &new, &who, secs)? {
             self.log
                 .push(format!("{}: r{r} edit {path} (op {kind})", self.step));
@@ -1610,6 +1631,78 @@ impl Trial {
                 differ,
                 detail,
             )));
+        }
+        if let Some(hub) = self.hub {
+            // A new clone of the hub (every change in the hub's order, as
+            // a pull from it applies them) is the hub, byte for byte.
+            let clone = Replica::new(&format!("fuzz{:x}", self.seed), "clone");
+            {
+                let lock = clone.engine.lock_write().map_err(err("lock"))?;
+                testing::apply(
+                    &clone.engine,
+                    &lock,
+                    &self.rs[hub].engine,
+                    &self.rs[hub].log(),
+                )
+                .map_err(err("clone apply"))?;
+            }
+            let (a, b) = (checkout(&self.rs[hub])?, checkout(&clone)?);
+            if a != b || b.values().any(|t| has_markers(t)) {
+                let files: BTreeSet<String> = a
+                    .keys()
+                    .chain(b.keys())
+                    .filter(|k| a.get(*k) != b.get(*k) || b.get(*k).is_some_and(|t| has_markers(t)))
+                    .map(|k| file_key(k))
+                    .collect();
+                let detail = files
+                    .iter()
+                    .filter_map(|f| b.iter().find(|(p, _)| file_key(p) == *f))
+                    .map(|(p, t)| format!("--- clone {p}\n{t}"))
+                    .collect();
+                return Ok(Some(self.failure(FailureKind::FreshDiffers, files, detail)));
+            }
+            // Every comment line is credited to the change that wrote it,
+            // never to a Runes resolution (rn-52k).
+            let mut miscredited = BTreeSet::new();
+            let mut why = String::new();
+            let e = &self.rs[hub].engine;
+            for (p, _) in out.iter().filter(|(p, _)| p.ends_with(".md")) {
+                let Some(ann) = e.annotate(Path::new(p), None).map_err(err("annotate"))? else {
+                    continue;
+                };
+                let lines: Vec<&str> = ann.text.lines().collect();
+                let Some(at) = lines.iter().position(|l| *l == "## Comments") else {
+                    continue;
+                };
+                for (n, l) in lines.iter().enumerate().skip(at + 1) {
+                    if l.trim().is_empty() || *l == "---" {
+                        continue;
+                    }
+                    let Some(c) = ann.credits.iter().find(|c| c.lines.contains(&n)) else {
+                        continue;
+                    };
+                    let text = testing::change_text(e, c.change).map_err(err("change text"))?;
+                    let runes = text
+                        .lines()
+                        .any(|t| t.starts_with("message = \"runes: resolve "));
+                    if runes || !text.contains(&format!("+ {l}\n")) {
+                        miscredited.insert(file_key(p));
+                        why.push_str(&format!(
+                            "{p} line {n} {l:?} credited to {}\n",
+                            text.lines()
+                                .find(|t| t.starts_with("message"))
+                                .unwrap_or("")
+                        ));
+                    }
+                }
+            }
+            if !miscredited.is_empty() {
+                return Ok(Some(self.failure(
+                    FailureKind::CommentsLost,
+                    miscredited,
+                    format!("a comment line credited to another change:\n{why}"),
+                )));
+            }
         }
         // Each comment made is in its rune exactly once.
         let mut lost = BTreeSet::new();
