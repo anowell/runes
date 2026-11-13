@@ -18,6 +18,10 @@ jiff = "0.2.23"
 terminal_size = "0.4"
 unicode-width = "0.2"
 
+[features]
+# `runes store doctor --from-jj` (rn-uf6): one-time conversion of jj stores.
+migrate-jj = ["runes-core/migrate-jj"]
+
 [dev-dependencies]
 # Lets tests inspect and downgrade the sqlite cache directly.
 rusqlite = { version = "0.35", features = ["bundled"] }
