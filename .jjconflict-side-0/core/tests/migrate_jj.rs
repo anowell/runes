@@ -1207,3 +1207,28 @@ fn migrate_refuses_while_another_run_holds_the_store() {
     let report = migrate(&home, Opts::default()).unwrap().verify.unwrap();
     assert!(report.failures.is_empty(), "{:?}", report.failures);
 }
+
+/// rn-uf6 review L1: the epoch year is the earliest commit's, so a commit
+/// dated before the first one (out of order) still gets a bucket of its own
+/// date.
+#[test]
+fn plan_epoch_is_the_earliest_year() {
+    let at = |i: usize, secs: i64| CommitIn {
+        id: format!("c{i}"),
+        change_id: String::new(),
+        author_name: "Ann".into(),
+        author_email: "ann@example.com".into(),
+        secs,
+        message: String::new(),
+        changes: vec![add(
+            &format!("rn/a{i}--x.md"),
+            &rune("task", &format!("rn-a{i}"), "X", ""),
+        )],
+    };
+    let year = 365 * DAY;
+    let commits = vec![at(0, T0), at(1, T0 - year)];
+    let mut alloc = |p: &str, _: &dyn Fn(&str) -> bool| -> Result<String> { Ok(format!("{p}-n")) };
+    let plan = plan::plan(&commits, &Mem, &mut alloc).unwrap();
+    assert_eq!(plan.epoch_year, 2025);
+    assert!(plan.refused_paths(None).is_empty());
+}

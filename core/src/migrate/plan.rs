@@ -377,9 +377,12 @@ pub fn random_allocator(project: &str, taken: &dyn Fn(&str) -> bool) -> Result<S
 
 /// Plan the replay of `commits` (oldest first).
 pub fn plan(commits: &[CommitIn], blobs: &dyn Blobs, alloc: Allocator) -> Result<Plan> {
+    // The earliest commit's year, wherever it sits in the order, so no
+    // commit dates a bucket before the epoch (review L1).
     let epoch_year = commits
-        .first()
+        .iter()
         .map(|c| utc_date(c.secs).year())
+        .min()
         .unwrap_or_else(|| crate::layout::today_utc().year());
     let events = Events::build(commits);
     let mut planner = Planner {

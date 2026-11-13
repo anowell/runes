@@ -19,7 +19,7 @@ pub struct Replayer<'a> {
 }
 
 /// A new store at `root` for a plan: a fresh store id whose epoch year is
-/// the year of the first commit.
+/// the year of the earliest commit.
 pub fn init(root: &Path, plan: &Plan) -> Result<Engine> {
     if root.exists() {
         return Err(Error::new(format!("{} already exists", root.display())));
