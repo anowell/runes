@@ -693,7 +693,14 @@ impl<'c> Inserter<'c> {
             &format!("UPDATE runes SET {TOUCHED_SQL} WHERE rowid = ?1"),
             [rowid],
         )?;
-        self.fts.execute(params![rowid, e.title, e.body])?;
+        // An unparsable file's title comes from its name: search sees only
+        // its text.
+        let fts_title = if e.conflict >= scan::UNPARSABLE {
+            ""
+        } else {
+            e.title.as_str()
+        };
+        self.fts.execute(params![rowid, fts_title, e.body])?;
         for dep in &e.deps {
             self.dep.execute(params![rowid, dep])?;
         }

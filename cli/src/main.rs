@@ -3182,6 +3182,32 @@ fn run_show(args: ShowArgs) -> Result<()> {
         Some((_, annotated)) => annotated.text.clone(),
         None => fs::read_to_string(&path)?,
     };
+    // A conflicted or unparsable file still shows (rn-2ki): as it is.
+    if at_revision.is_none() && parse_doc(&path).is_err() {
+        let rel = path.strip_prefix(&store.path).unwrap_or(&path);
+        let label = if runes_core::model::has_frontmatter(&content) {
+            "conflict"
+        } else {
+            "conflict (fragment)"
+        };
+        if args.json {
+            let json = serde_json::json!({
+                "id": layout::path_id(rel),
+                "store": store.name,
+                "path": rel.display().to_string(),
+                "status": label,
+                "description": content,
+            });
+            println!("{}", serde_json::to_string_pretty(&json).unwrap());
+        } else {
+            eprintln!(
+                "note: {} does not parse ({label}); shown as it is",
+                rel.display()
+            );
+            print!("{content}");
+        }
+        return Ok(());
+    }
 
     if args.json {
         let doc = parse_doc(&path)?;
