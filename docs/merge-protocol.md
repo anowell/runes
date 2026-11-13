@@ -208,7 +208,9 @@ Built with `pijul_core::change::Change` directly, never through record:
 
 - author `runes` alone (name only, no email or key);
 - message `runes: resolve fields v1` or `runes: resolve comments v1`;
-- timestamp: for fields the latest input change touching the frontmatter,
+- timestamp: for fields the latest change by a person touching the file
+  (prose and comment changes included; review M6,
+  `field_resolution_timestamp_is_the_latest_person_change_to_the_file`),
   for comments the latest change a join connects;
 - `dependencies`: what the hunks need (`pijul_core::change::dependencies`);
 - `extra_known`: every change touching the file that is not a dependency;
@@ -292,8 +294,8 @@ holds the block alone, under the root line). Tests:
 `root_lines_with_different_ids_escalate` (`core/tests/merge.rs`),
 `move_with_a_field_draft_merges_in_the_draft`
 (`cli/tests/merge_on_save.rs`). `title` is the body's `# ` heading, prose:
-concurrent retitles are a prose conflict, not last writer wins (Decided,
-review M4; see the decision log).
+concurrent retitles are a prose conflict, not last writer wins as rn-52k
+says (not implemented; left for the user, review M4).
 
 Escalated: a conflict in the opening fence, a root line as above, or
 anything that does not parse as fields. A resolution never deletes a line

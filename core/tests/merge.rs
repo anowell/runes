@@ -905,3 +905,24 @@ fn root_lines_with_different_ids_escalate() {
     );
     assert!(report.resolutions.is_empty(), "{report:?}");
 }
+
+/// Review M6: the protocol's byte rule for a field resolution's timestamp,
+/// pinned: the latest change by a person touching the file (a later
+/// comment counts), not only those touching the frontmatter.
+#[test]
+fn field_resolution_timestamp_is_the_latest_person_change_to_the_file() {
+    let rs = replicas("fields-ts", 2);
+    rs[0].edit(|t| set_field(t, "status", "wip"), "u0", T0 + 10);
+    rs[1].edit(|t| set_field(t, "status", "closed"), "u1", T0 + 20);
+    rs[1].edit(|t| comment(t, "later comment"), "u1", T0 + 99);
+    rs[0].pull(&rs[1], false);
+    let report = rs[0].resolve();
+    let fields: Vec<_> = report
+        .resolutions
+        .iter()
+        .filter(|r| r.kind == runes_core::merge::ResolutionKind::Fields)
+        .collect();
+    assert_eq!(fields.len(), 1, "{report:?}");
+    let info = rs[0].engine.change_info(fields[0].change).unwrap();
+    assert_eq!(info.timestamp, T0 + 99);
+}
