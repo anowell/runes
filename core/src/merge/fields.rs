@@ -217,7 +217,8 @@ impl Frame {
     /// Find the frontmatter, or say why it cannot be resolved.
     pub fn find(view: &View, items: &[Item]) -> Result<std::result::Result<Self, String>> {
         let line = |i: usize| items[i].line();
-        let Some(first) = (0..items.len()).find(|&i| line(i).is_some()) else {
+        let Some(first) = (0..items.len()).find(|&i| line(i).is_some_and(|l| !l.text.is_empty()))
+        else {
             return Ok(Err("the file is empty".into()));
         };
         if line(first).is_some_and(|l| l.text != "---\n" || l.depth != 0) {

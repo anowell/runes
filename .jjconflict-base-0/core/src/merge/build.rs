@@ -24,9 +24,14 @@ pub(crate) enum Outcome {
     Escalate(String),
 }
 
+thread_local! {
+    /// Test hook: the version this thread's resolutions claim.
+    pub(crate) static CLAIMED: std::cell::Cell<u32> = const { std::cell::Cell::new(PROTOCOL_VERSION) };
+}
+
 /// `runes: resolve <kind> v<version>`.
 pub(crate) fn message(kind: &str) -> String {
-    format!("runes: resolve {kind} v{PROTOCOL_VERSION}")
+    format!("runes: resolve {kind} v{}", CLAIMED.with(|c| c.get()))
 }
 
 /// The kind and protocol version a resolution's message names.

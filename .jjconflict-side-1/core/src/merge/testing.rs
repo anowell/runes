@@ -224,3 +224,48 @@ pub fn conflict_kinds(engine: &Engine, path: &Path) -> Result<Vec<u8>> {
 pub fn change_file(engine: &Engine, h: ChangeHash) -> PathBuf {
     engine.raw_changes().filename(&raw::pijul_hash(h))
 }
+
+/// Run `f` with this thread's resolutions claiming protocol `version`, as a
+/// newer Runes would build them.
+pub fn as_protocol<T>(version: u32, f: impl FnOnce() -> T) -> T {
+    super::build::CLAIMED.with(|c| c.set(version));
+    let out = f();
+    super::build::CLAIMED.with(|c| c.set(super::PROTOCOL_VERSION));
+    out
+}
+
+/// A copy of change `h` with the inserted bytes altered (every `a` becomes
+/// `b`; with none, the timestamp moved a second), saved under its new hash:
+/// a tampered change.
+pub fn tamper(engine: &Engine, h: ChangeHash) -> Result<ChangeHash> {
+    use pc::changestore::ChangeStore;
+    let mut c = engine
+        .raw_changes()
+        .get_change(&raw::pijul_hash(h))
+        .map_err(|e| Error::new(format!("{e:?}")))?;
+    let before = c.contents.clone();
+    for b in c.contents.iter_mut() {
+        if *b == b'a' {
+            *b = b'b';
+        }
+    }
+    if c.contents == before {
+        // Nothing to alter in the bytes (an order resolution): move its
+        // timestamp a second instead.
+        c.hashed.header.timestamp =
+            jiff::Timestamp::from_second(c.hashed.header.timestamp.as_second() + 1)
+                .map_err(|e| Error::new(e.to_string()))?;
+    }
+    let mut hasher = pc::pristine::Hasher::default();
+    hasher.update(&c.contents);
+    c.hashed.contents_hash = hasher.finish();
+    let saved = e!(
+        "save",
+        engine
+            .raw_changes()
+            .save_change(&mut c, |_, _| Ok::<_, pc::changestore::filesystem::Error>(
+                ()
+            ))
+    )?;
+    Ok(raw::change_hash(saved))
+}

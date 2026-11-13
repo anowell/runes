@@ -152,7 +152,7 @@ pub fn fields(text: &str) -> String {
         .join("|")
 }
 
-pub fn set_field(text: &str, k: &str, v: &str) -> String {
+fn set_field_all(text: &str, k: &str, v: &str) -> String {
     let mut out = String::new();
     let mut done = false;
     for l in text.split_inclusive('\n') {
@@ -169,7 +169,7 @@ pub fn set_field(text: &str, k: &str, v: &str) -> String {
     out
 }
 
-pub fn remove_field(text: &str, k: &str) -> String {
+fn remove_field_all(text: &str, k: &str) -> String {
     text.split_inclusive('\n')
         .filter(|l| !l.starts_with(&format!("  {k} ")))
         .collect()
@@ -182,7 +182,7 @@ pub fn labels_of(text: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn set_labels(text: &str, labels: &[&str]) -> String {
+fn set_labels_all(text: &str, labels: &[&str]) -> String {
     let line = if labels.is_empty() {
         String::new()
     } else {
@@ -212,11 +212,11 @@ pub fn set_labels(text: &str, labels: &[&str]) -> String {
     out
 }
 
-pub fn add_dep(text: &str, d: &str) -> String {
+fn add_dep_all(text: &str, d: &str) -> String {
     text.replacen("\n}\n", &format!("\n  dep \"{d}\"\n}}\n"), 1)
 }
 
-pub fn rm_dep(text: &str, d: &str) -> String {
+fn rm_dep_all(text: &str, d: &str) -> String {
     text.split_inclusive('\n')
         .filter(|l| *l != format!("  dep \"{d}\"\n"))
         .collect()
@@ -299,4 +299,68 @@ pub fn assert_converged(rs: &[Replica]) -> String {
         );
     }
     texts[0].clone()
+}
+
+/// Apply `f` to the frontmatter only (through the closing `}` line).
+fn in_fm(text: &str, f: impl Fn(&str) -> String) -> String {
+    match text.find("\n}\n---\n") {
+        Some(i) => f(&text[..i + 3]) + &text[i + 3..],
+        None => f(text),
+    }
+}
+
+pub fn set_field(text: &str, k: &str, v: &str) -> String {
+    in_fm(text, |t| set_field_all(t, k, v))
+}
+
+pub fn remove_field(text: &str, k: &str) -> String {
+    in_fm(text, |t| remove_field_all(t, k))
+}
+
+pub fn set_labels(text: &str, labels: &[&str]) -> String {
+    in_fm(text, |t| set_labels_all(t, labels))
+}
+
+pub fn add_dep(text: &str, d: &str) -> String {
+    in_fm(text, |t| add_dep_all(t, d))
+}
+
+pub fn rm_dep(text: &str, d: &str) -> String {
+    in_fm(text, |t| rm_dep_all(t, d))
+}
+
+/// `text` with each top-level conflict's sides sorted: Pijul renders
+/// sides in local apply order, which differs between replicas.
+pub fn canonical(text: &str) -> String {
+    let mut out = String::new();
+    let mut sides: Vec<String> = Vec::new();
+    let mut depth = 0;
+    for l in text.split_inclusive('\n') {
+        if l.starts_with(">>>>>>>") {
+            depth += 1;
+            if depth == 1 {
+                sides = vec![String::new()];
+                continue;
+            }
+        } else if l.starts_with("<<<<<<<") {
+            depth -= 1;
+            if depth == 0 {
+                sides.sort();
+                out.push_str(&format!(
+                    "<conflict>\n{}</conflict>\n",
+                    sides.join("<next>\n")
+                ));
+                continue;
+            }
+        } else if l.starts_with("=======") && depth == 1 {
+            sides.push(String::new());
+            continue;
+        }
+        if depth > 0 {
+            sides.last_mut().expect("a side").push_str(l);
+        } else {
+            out.push_str(l);
+        }
+    }
+    out
 }

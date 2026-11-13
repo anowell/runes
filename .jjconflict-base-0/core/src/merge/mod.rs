@@ -426,9 +426,12 @@ fn describe(view: &View, hist: &History, span: &[Item]) -> Result<String> {
             _ => {}
         }
     }
-    let mut out = String::new();
+    // Pijul renders sides in local apply order; the report orders them by
+    // the ladder (the side whose latest change is earliest first), so every
+    // replica reports the same.
+    let mut described = Vec::new();
     let mut base: Vec<(String, u64, String)> = Vec::new();
-    for (i, side) in sides.iter().enumerate() {
+    for side in &sides {
         let mut changes: Vec<Hash> = Vec::new();
         for l in side {
             if let Some(h) = view.ext(l.v.change)? {
@@ -437,9 +440,12 @@ fn describe(view: &View, hist: &History, span: &[Item]) -> Result<String> {
                 }
             }
         }
-        let who: Vec<String> = changes
+        let nodes: Vec<&history::Node> = changes
             .iter()
             .filter_map(|h| hist.index.get(h).map(|&i| &hist.nodes[i]))
+            .collect();
+        let who: Vec<String> = nodes
+            .iter()
             .map(|n| {
                 format!(
                     "{} at {} (change {})",
@@ -449,8 +455,28 @@ fn describe(view: &View, hist: &History, span: &[Item]) -> Result<String> {
                 )
             })
             .collect();
+        let mut text = String::new();
+        for l in side {
+            if !l.text.is_empty() {
+                text.push_str(&format!("    | {}\n", l.text.trim_end_matches('\n')));
+            }
+        }
+        for n in &nodes {
+            for (owner, pos, t) in &n.del {
+                let k = (b32(owner), *pos, t.clone());
+                if !base.contains(&k) {
+                    base.push(k);
+                }
+            }
+        }
+        let latest = nodes.iter().map(|n| n.key()).max();
+        described.push((latest, text, who));
+    }
+    described.sort();
+    let mut out = String::new();
+    for (i, (_, text, who)) in described.into_iter().enumerate() {
         out.push_str(&format!(
-            "  Side {}: by {}\n",
+            "  Side {}: by {}\n{text}",
             i + 1,
             if who.is_empty() {
                 "unknown".to_string()
@@ -458,21 +484,6 @@ fn describe(view: &View, hist: &History, span: &[Item]) -> Result<String> {
                 who.join("; ")
             }
         ));
-        for l in side {
-            if !l.text.is_empty() {
-                out.push_str(&format!("    | {}\n", l.text.trim_end_matches('\n')));
-            }
-        }
-        for h in &changes {
-            if let Some(&i) = hist.index.get(h) {
-                for (owner, pos, text) in &hist.nodes[i].del {
-                    let k = (b32(owner), *pos, text.clone());
-                    if !base.contains(&k) {
-                        base.push(k);
-                    }
-                }
-            }
-        }
     }
     base.sort();
     if !base.is_empty() {
