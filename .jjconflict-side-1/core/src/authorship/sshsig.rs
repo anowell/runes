@@ -7,7 +7,7 @@
 use crate::{Error, Result};
 use data_encoding::{BASE32_NOPAD, BASE64};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256};
 
 /// The namespace Pijul signs change hashes in.
 pub const NAMESPACE: &str = "pijul";
@@ -116,9 +116,8 @@ impl SecretKey {
 
 /// `N` bytes from the system's random source.
 pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
-    use std::io::Read;
     let mut out = [0u8; N];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut out)?;
+    crate::engine::os_random(&mut out)?;
     Ok(out)
 }
 
@@ -148,7 +147,6 @@ impl std::fmt::Display for SigError {
 fn signed_data(namespace: &str, hash_algorithm: &str, message: &[u8]) -> Result<Vec<u8>> {
     let digest = match hash_algorithm {
         "sha256" => Sha256::digest(message).to_vec(),
-        "sha512" => Sha512::digest(message).to_vec(),
         other => {
             return Err(Error::new(format!(
                 "unsupported signature hash algorithm '{other}'"
@@ -205,7 +203,11 @@ pub fn verify(
         .and_then(PublicKey::from_wire)
         .ok_or_else(|| malformed("not an ed25519 key"))?;
     let ns = r.string().map_err(|_| malformed("namespace"))?;
-    let _reserved = r.string().map_err(|_| malformed("reserved"))?;
+    // One change and key must have one valid signature: the reserved field
+    // empty, sha256 only (Pijul's choice), nothing after the signature.
+    if r.string() != Ok(&b""[..]) {
+        return Err(malformed("reserved field"));
+    }
     let hash_algorithm = r.string().map_err(|_| malformed("hash algorithm"))?;
     let sig_wire = r.string().map_err(|_| malformed("signature"))?;
     if !r.is_empty() {
@@ -215,7 +217,9 @@ pub fn verify(
     if ns != namespace {
         return Err(SigError::WrongNamespace(ns));
     }
-    let hash_algorithm = std::str::from_utf8(hash_algorithm).map_err(|_| malformed("hash"))?;
+    if hash_algorithm != HASH_ALGORITHM.as_bytes() {
+        return Err(malformed("hash algorithm"));
+    }
     let mut s = Reader::new(sig_wire);
     if s.string().ok() != Some(KEY_TYPE.as_bytes()) {
         return Err(malformed("signature type"));
@@ -225,7 +229,10 @@ pub fn verify(
         .ok()
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| malformed("signature length"))?;
-    let data = signed_data(&ns, hash_algorithm, message).map_err(|e| malformed(&e.to_string()))?;
+    if !s.is_empty() {
+        return Err(malformed("bytes after the signature"));
+    }
+    let data = signed_data(&ns, HASH_ALGORITHM, message).map_err(|e| malformed(&e.to_string()))?;
     let verifying = VerifyingKey::from_bytes(key.as_bytes()).map_err(|_| malformed("key"))?;
     verifying
         .verify_strict(&data, &Signature::from_bytes(&sig))
@@ -348,6 +355,87 @@ mod tests {
         let narrow = armor(SIG_BEGIN, SIG_END, &blob, 70);
         assert_ne!(narrow, pem);
         assert_eq!(verify(&narrow, NAMESPACE, b"m"), Ok(k.public()));
+    }
+
+    /// An SSHSIG by `k` over `message` with the given fields, signed
+    /// properly over what it says, so only the field under test is odd.
+    fn custom(k: &SecretKey, reserved: &[u8], hash: &str, sig_trailer: &[u8]) -> String {
+        let digest = match hash {
+            "sha512" => sha2::Sha512::digest(b"m").to_vec(),
+            _ => Sha256::digest(b"m").to_vec(),
+        };
+        let mut data = MAGIC.to_vec();
+        put_string(&mut data, NAMESPACE.as_bytes());
+        put_string(&mut data, reserved);
+        put_string(&mut data, hash.as_bytes());
+        put_string(&mut data, &digest);
+        let mut sig_wire = Vec::new();
+        put_string(&mut sig_wire, KEY_TYPE.as_bytes());
+        put_string(&mut sig_wire, &k.0.sign(&data).to_bytes());
+        sig_wire.extend_from_slice(sig_trailer);
+        let mut blob = MAGIC.to_vec();
+        blob.extend_from_slice(&VERSION.to_be_bytes());
+        put_string(&mut blob, &k.public().wire());
+        put_string(&mut blob, NAMESPACE.as_bytes());
+        put_string(&mut blob, reserved);
+        put_string(&mut blob, hash.as_bytes());
+        put_string(&mut blob, &sig_wire);
+        armor(SIG_BEGIN, SIG_END, &blob, SIG_WIDTH)
+    }
+
+    /// One change and key have exactly one valid signature form: no bytes
+    /// after the signature, an empty reserved field, sha256 only.
+    #[test]
+    fn verify_is_strict_about_form() {
+        let k = key(4);
+        assert_eq!(
+            verify(&custom(&k, b"", "sha256", b""), NAMESPACE, b"m"),
+            Ok(k.public())
+        );
+        for (name, pem) in [
+            ("trailing", custom(&k, b"", "sha256", &[0; 13])),
+            ("reserved", custom(&k, b"\0", "sha256", b"")),
+            ("sha512", custom(&k, b"", "sha512", b"")),
+        ] {
+            assert!(
+                matches!(verify(&pem, NAMESPACE, b"m"), Err(SigError::Malformed(_))),
+                "{name}"
+            );
+        }
+    }
+
+    /// Bounded mutation test (fixed seed) of the decoded blob: no panic, and
+    /// nothing verifies except the original bytes.
+    #[test]
+    fn mutated_signatures_never_verify() {
+        let k = key(5);
+        let pem = sign(&k, NAMESPACE, b"m");
+        let blob = dearmor(&pem, SIG_BEGIN, SIG_END).unwrap();
+        let mut seed: u64 = 0x0dd5_eed0_0000_0001;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..20_000 {
+            let mut b = blob.clone();
+            match next() % 3 {
+                0 => {
+                    let i = (next() as usize) % b.len();
+                    b[i] ^= 1 << (next() % 8);
+                }
+                1 => b.truncate((next() as usize) % b.len()),
+                _ => {
+                    let i = (next() as usize) % b.len();
+                    b.insert(i, next() as u8);
+                }
+            }
+            let text = armor(SIG_BEGIN, SIG_END, &b, SIG_WIDTH);
+            if b != blob {
+                assert!(verify(&text, NAMESPACE, b"m").is_err(), "{text}");
+            }
+        }
     }
 
     #[test]

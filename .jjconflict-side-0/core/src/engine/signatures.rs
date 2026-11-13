@@ -149,9 +149,13 @@ impl Engine {
     /// The armored signature stored with change `hash`, if any.
     pub fn signature(&self, hash: ChangeHash) -> Result<Option<String>> {
         let change = e!("read change", self.changes.get_change(&hash.0))?;
-        Ok(signature_of(&change)
-            .and_then(|s| s.ok())
-            .map(str::to_string))
+        // A signature field that is not text is shown as its JSON, so it
+        // reads as present (and invalid), as `verify` judges it.
+        Ok(change
+            .unhashed
+            .as_ref()
+            .and_then(|u| u.get("signature"))
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)))
     }
 
     /// Store `signature` with change `hash` (or remove it), keeping the
@@ -187,24 +191,25 @@ impl Engine {
         verify_change_file(&self.change_file(hash), hash, known)
     }
 
-    /// Sign each of `hashes` that is unsigned and whose first author's key
-    /// is `key`'s. Others are left alone: changes already signed, changes by
-    /// someone else, and Runes' own bookkeeping changes, which carry no key
-    /// and stay unsigned so every replica has the same bytes. Returns the
-    /// changes signed.
+    /// Sign each of `hashes` whose first author's key is `key`'s and that
+    /// does not already carry a valid signature by `key`. A signature that
+    /// is missing, unreadable, or by another key is replaced, so a peer that
+    /// relays my change with a planted signature cannot keep it unsigned.
+    /// Changes by someone else and Runes' bookkeeping changes (no key; they
+    /// stay unsigned so every replica has the same bytes) are left alone.
+    /// Returns the changes signed.
     pub fn sign_unsigned(
         &self,
         lock: &WriteLock,
         hashes: &[ChangeHash],
         key: &SecretKey,
     ) -> Result<Vec<ChangeHash>> {
-        let mine = key.public().to_base64();
+        let mine = key.public();
+        let mine_b64 = mine.to_base64();
         let mut signed = Vec::new();
         for &hash in hashes {
             let change = e!("read change", self.changes.get_change(&hash.0))?;
-            if signature_of(&change).is_some()
-                || matches!(change.hashed.changes.as_slice(), [Hunk::AddRoot { .. }])
-            {
+            if matches!(change.hashed.changes.as_slice(), [Hunk::AddRoot { .. }]) {
                 continue;
             }
             let first_key = change
@@ -213,8 +218,13 @@ impl Engine {
                 .authors
                 .first()
                 .and_then(|a| a.0.get("key"));
-            if first_key != Some(&mine) {
+            if first_key != Some(&mine_b64) {
                 continue;
+            }
+            if let Some(Ok(armored)) = signature_of(&change) {
+                if sshsig::verify(armored, NAMESPACE, &hash.0.to_bytes()) == Ok(mine) {
+                    continue;
+                }
             }
             let signature = sshsig::sign(key, NAMESPACE, &hash.0.to_bytes());
             self.set_signature(lock, hash, Some(&signature))?;
@@ -415,6 +425,36 @@ mod tests {
                 signer: key.public().to_base64()
             })
         );
+    }
+
+    /// A peer that relays my change with a garbage signature must not stop
+    /// me from signing it (review rn-zoy finding 8).
+    #[test]
+    fn sign_unsigned_replaces_a_planted_invalid_signature() {
+        let s = store("planted");
+        let key = SecretKey::from_seed(&[1; 32]);
+        let mallory = SecretKey::from_seed(&[3; 32]);
+        let h = record(&s, "a.md", person(&key));
+        let lock = s.engine.lock_write().unwrap();
+        let garbage = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n";
+        s.engine.set_signature(&lock, h, Some(garbage)).unwrap();
+        assert_eq!(s.engine.sign_unsigned(&lock, &[h], &key).unwrap(), vec![h]);
+        assert!(matches!(
+            s.engine.verify(h, &known(&key)).unwrap(),
+            Verdict::Signed { .. }
+        ));
+        // A valid signature by another key is replaced too.
+        let theirs = sshsig::sign(&mallory, NAMESPACE, &h.0.to_bytes());
+        s.engine.set_signature(&lock, h, Some(&theirs)).unwrap();
+        assert_eq!(s.engine.sign_unsigned(&lock, &[h], &key).unwrap(), vec![h]);
+        // Mine, valid: left alone.
+        assert!(s
+            .engine
+            .sign_unsigned(&lock, &[h], &key)
+            .unwrap()
+            .is_empty());
+        // A signature field that is not text reads as invalid, not absent.
+        assert!(s.engine.signature(h).unwrap().is_some());
     }
 
     #[test]
