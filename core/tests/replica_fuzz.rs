@@ -402,6 +402,40 @@ fn checkout(r: &Replica) -> Res<BTreeMap<String, String>> {
         .collect())
 }
 
+/// What `r` renders, renamed runes keyed `id <id>` (see [`compare`]).
+fn by_id(r: &Replica, renamed: &BTreeSet<String>) -> Res<BTreeMap<String, String>> {
+    Ok(checkout(r)?
+        .into_iter()
+        .map(|(path, text)| match layout::path_id(Path::new(&path)) {
+            Some(id) if renamed.contains(&id) => (format!("id {id}"), text),
+            _ => (path, text),
+        })
+        .collect())
+}
+
+/// Every file under `root` outside `.pijul`, by relative path.
+fn disk(root: &Path) -> Res<BTreeMap<String, Vec<u8>>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Res<()> {
+        for entry in std::fs::read_dir(dir).map_err(err("read dir"))? {
+            let path = entry.map_err(err("dir entry"))?.path();
+            let rel = path.strip_prefix(root).expect("under root");
+            if rel.starts_with(".pijul") {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, out)?;
+            } else {
+                let bytes = std::fs::read(&path).map_err(err("read"))?;
+                out.insert(rel.to_string_lossy().into_owned(), bytes);
+            }
+        }
+        Ok(())
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out)?;
+    Ok(out)
+}
+
 /// Files rendering differently across `rs` (conflict sides in any order),
 /// noting the rn-c3w bug 2 symptom where a replica has a deletion conflict
 /// in the file. A rune in `renamed` is compared by id, not path: renamed
@@ -878,7 +912,10 @@ impl Trial {
         };
         let to = (r + 1) % self.rs.len();
         let state = self.rs[to].state();
-        let before = checkout(&self.rs[to])?;
+        let before = (
+            by_id(&self.rs[to], &self.renamed)?,
+            disk(&self.rs[to].root)?,
+        );
         let refused = {
             let e = self.engine(to);
             let lock = e.lock_write().map_err(err("lock"))?;
@@ -891,7 +928,13 @@ impl Trial {
         if !refused {
             return Err(format!("r{to} applied an amended change"));
         }
-        if self.rs[to].state() != state || checkout(&self.rs[to])? != before {
+        // Renamed runes by id: pijul-core draws the name of a rune renamed
+        // concurrently anew on each rendering (soak unknown 0xc1a55028).
+        let after = (
+            by_id(&self.rs[to], &self.renamed)?,
+            disk(&self.rs[to].root)?,
+        );
+        if self.rs[to].state() != state || after != before {
             return Err(format!("r{to}: a refused amend changed the store"));
         }
         self.stat("amends_refused");
@@ -1377,6 +1420,118 @@ fn replica_fuzz() {
     }
 }
 
+/// What a trial produced: its op log, its outcome, every change on every
+/// replica (message, time, authors) and every file every replica renders
+/// (by id for renamed runes, see [`compare`]); then the change hashes; and
+/// whether one rune was renamed on two replicas.
+fn fingerprint(seed: u64, steps: usize) -> (String, String, bool) {
+    let k = 3 + (seed % 2) as usize;
+    let mut t = Trial::new(seed, k, false).expect("a trial");
+    let res = t.run(steps).and_then(|_| t.check());
+    // A renamed rune's path by id: the name a name conflict is output
+    // under is pijul-core's draw (see the test below).
+    let by_id_path = |w: &str| match layout::path_id(Path::new(w)) {
+        Some(id) if w.ends_with(".md") && t.renamed.contains(&id) => format!("id:{id}"),
+        _ => w.to_string(),
+    };
+    let mut out: String = t
+        .log
+        .iter()
+        .map(|l| l.split(' ').map(by_id_path).collect::<Vec<_>>().join(" ") + "\n")
+        .collect();
+    let mut hashes = String::new();
+    for r in &t.rs {
+        out.push_str(&format!("\n== {}\n", r.name));
+        hashes.push_str(&format!("== {} {}\n", r.name, r.state()));
+        for h in r.log() {
+            let info = r.engine.change_shape(h).expect("change").info;
+            out.push_str(&format!(
+                "{} {} {:?}\n",
+                info.message, info.timestamp, info.authors
+            ));
+            hashes.push_str(&format!("{h}\n"));
+        }
+        for (key, text) in by_id(r, &t.renamed).expect("checkout") {
+            out.push_str(&format!("--- {key}\n{}", canonical(&text)));
+        }
+    }
+    out.push_str(&format!(
+        "\noutcome {:?}",
+        res.map(|f| f.map(|f| (f.kind, f.files)))
+    ));
+    let mut renames: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for l in &t.log {
+        if let Some((who, rest)) = l.split_once(" rename ") {
+            let id = layout::path_id(Path::new(rest.split(' ').next().unwrap_or("")));
+            let r = who.rsplit(' ').next().unwrap_or("").to_string();
+            renames.entry(id.unwrap_or_default()).or_default().insert(r);
+        }
+    }
+    let concurrent = renames.values().any(|rs| rs.len() > 1);
+    (out, hashes, concurrent)
+}
+
+fn first_difference(a: &str, b: &str) -> String {
+    let line = a
+        .lines()
+        .zip(b.lines())
+        .position(|(x, y)| x != y)
+        .unwrap_or(0);
+    let around = |t: &str| {
+        t.lines()
+            .skip(line.saturating_sub(3))
+            .take(12)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!(
+        "from line {line}:\n{}\n---- vs ----\n{}",
+        around(a),
+        around(b)
+    )
+}
+
+/// A trial replays exactly (review of the soak's four unknowns): the same
+/// seed gives the same op log, outcome, change metadata and bytes, so
+/// `RUNES_FUZZ_SEED=<trial seed> RUNES_FUZZ_TRIALS=1` reproduces a failure.
+/// The change hashes are the same too, except in a trial where one rune
+/// was renamed on two replicas: pijul-core 1.0.0-beta.26 outputs a name
+/// conflict under a name drawn from a randomly seeded hash map
+/// (`known_concurrent_rename_name_is_nondeterministic`), and a record of
+/// the file lists its name edges in hash-map order
+/// (`known_record_under_name_conflict_is_nondeterministic`), so the same
+/// edit there gets another hash in another process. The fuzz has no hook
+/// into those seeds. More seeds: `RUNES_FUZZ_REPLAY_SEEDS=0x1,0x2`.
+#[test]
+fn trial_replays_identically() {
+    let seeds: Vec<u64> = match std::env::var("RUNES_FUZZ_REPLAY_SEEDS") {
+        Ok(s) => s.split(',').filter_map(parse_u64).collect(),
+        Err(_) => vec![0xc1a5_5028, 0xc1a5_5054, 0x50a2_0074, 0x5eed_0001],
+    };
+    for seed in seeds {
+        let (a, ha, concurrent) = fingerprint(seed, 40);
+        for _ in 0..2 {
+            let (b, hb, _) = fingerprint(seed, 40);
+            if a != b {
+                if let Ok(dir) = std::env::var("RUNES_FUZZ_REPLAY_DUMP") {
+                    let _ = std::fs::write(format!("{dir}/0x{seed:x}.a"), &a);
+                    let _ = std::fs::write(format!("{dir}/0x{seed:x}.b"), &b);
+                }
+                panic!(
+                    "trial 0x{seed:x} replayed differently {}",
+                    first_difference(&a, &b)
+                );
+            }
+            if !concurrent && ha != hb {
+                panic!(
+                    "trial 0x{seed:x}: other change hashes {}",
+                    first_difference(&ha, &hb)
+                );
+            }
+        }
+    }
+}
+
 // --- the classifier, the gate, the person ---------------------------------
 
 fn failure(
@@ -1638,6 +1793,64 @@ fn known_concurrent_rename_name_is_nondeterministic() {
         names.len(),
         2,
         "the engine now picks one name: drop the by-id comparison in the fuzz"
+    );
+}
+
+/// Expected failure, outside the merge protocol (rn-c3w case 5): the same
+/// edit recorded on a file under a name conflict, in the same state, gets
+/// different change bytes, and the store renders differently afterwards
+/// (the edit under one name; or under one name with the old text under
+/// the other; or the old text plus a `<name>.<hash>` copy holding the
+/// edit). The output name is drawn from a randomly seeded `HashMap`
+/// (`known_concurrent_rename_name_is_nondeterministic`), and pijul-core's
+/// `collect_moved_edges` (`record.rs`) lists the name edges from
+/// `HashMap`s too. Not shown which of the two (or the engine's record
+/// path) splits the file. Replicas still converge on the changes they
+/// share, but a fuzz trial that records there does not replay to the same
+/// hashes (`trial_replays_identically`). When this test fails, records are
+/// deterministic: assert identical hashes in every trial again.
+#[test]
+fn known_record_under_name_conflict_is_nondeterministic() {
+    let rs = support_merge::replicas("recname", 3);
+    let base = support_merge::PATH;
+    let rename = |r: &Replica, to: &str, secs: i64| {
+        let lock = r.engine.lock_write().unwrap();
+        r.engine
+            .move_path(&lock, Path::new(base), Path::new(to))
+            .unwrap();
+        drop(lock);
+        r.write(to, &r.read(to), &r.name, secs);
+    };
+    rename(&rs[1], "rn/0bc/x--one.md", T0);
+    rename(&rs[2], "rn/0bc/x--two.md", T0 + 1);
+    let mut hashes = BTreeSet::new();
+    let mut texts = BTreeSet::new();
+    for k in 0..24 {
+        let to = Replica::new("recname", &format!("t{k}"));
+        to.pull(&rs[0], false);
+        to.pull(&rs[1], false);
+        to.pull(&rs[2], false);
+        // The same edit under the name it was output as, whichever.
+        let (path, text) = to.checkout().into_iter().next().expect("one file");
+        let text = String::from_utf8(text).unwrap();
+        let h = to
+            .write(&path, &comment(&text, "same edit"), "u", T0 + 9)
+            .expect("a change");
+        hashes.insert(h);
+        texts.insert(
+            to.checkout()
+                .into_iter()
+                .map(|(p, t)| format!("{p}: {}", String::from_utf8_lossy(&t).contains("same edit")))
+                .collect::<Vec<_>>(),
+        );
+    }
+    // Seen: the edit under the one name; the edit under one name and the
+    // old text under the other; the old text plus a `<name>.<hash>` copy
+    // holding the edit.
+    assert!(
+        hashes.len() > 1 && texts.len() > 1,
+        "the same record gives the same change and rendering ({texts:?}): \
+         records under a name conflict are deterministic"
     );
 }
 
