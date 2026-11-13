@@ -55,6 +55,15 @@ pub enum Invalid {
     SignerNotAuthor { signer: String },
     /// Valid and by the first author, whose key the verifier does not know.
     UnknownKey { signer: String },
+    /// The first author entry is an agent's, not a person's.
+    FirstAuthorNotPerson,
+    /// Valid and by the first author's key, but the entry's email is not
+    /// the person the key belongs to.
+    PersonMismatch {
+        signer: String,
+        claimed: String,
+        person: String,
+    },
 }
 
 impl std::fmt::Display for Invalid {
@@ -68,6 +77,10 @@ impl std::fmt::Display for Invalid {
                 write!(f, "signed by {signer}, which is not the first author's key")
             }
             Self::UnknownKey { signer } => write!(f, "signed by unknown key {signer}"),
+            Self::FirstAuthorNotPerson => f.write_str("the first author is not a person"),
+            Self::PersonMismatch {
+                claimed, person, ..
+            } => write!(f, "names {claimed:?}, but the signing key is {person}'s"),
         }
     }
 }
@@ -92,22 +105,42 @@ fn verdict(change: &Change, hash: &pc::Hash, known: &KnownKeys) -> Verdict {
         Err(SigError::WrongNamespace(ns)) => return Verdict::Invalid(Invalid::WrongNamespace(ns)),
         Err(SigError::BadSignature) => return Verdict::Invalid(Invalid::BadSignature),
     };
-    let first_key = change
-        .hashed
-        .header
-        .authors
-        .first()
-        .and_then(|a| a.0.get("key"));
-    if first_key != Some(&signer) {
+    let Some(first) = change.hashed.header.authors.first() else {
+        return Verdict::Invalid(Invalid::SignerNotAuthor { signer });
+    };
+    if !is_person(first) {
+        return Verdict::Invalid(Invalid::FirstAuthorNotPerson);
+    }
+    if first.0.get("key") != Some(&signer) {
         return Verdict::Invalid(Invalid::SignerNotAuthor { signer });
     }
-    match known.get(&signer) {
-        Some(person) => Verdict::Signed {
-            key: signer,
-            person: person.clone(),
-        },
-        None => Verdict::Invalid(Invalid::UnknownKey { signer }),
+    let Some(person) = known.get(&signer) else {
+        return Verdict::Invalid(Invalid::UnknownKey { signer });
+    };
+    // What a reader is shown (the entry's email) must be who signed.
+    if let Some(claimed) = first.0.get("email").filter(|e| !e.is_empty()) {
+        if !same_email(claimed, person) {
+            return Verdict::Invalid(Invalid::PersonMismatch {
+                signer,
+                claimed: claimed.clone(),
+                person: person.clone(),
+            });
+        }
     }
+    Verdict::Signed {
+        key: signer,
+        person: person.clone(),
+    }
+}
+
+/// Whether an author entry is a person's (not an agent's).
+fn is_person(author: &pc::change::Author) -> bool {
+    !author.0.contains_key(crate::authorship::ROLE)
+}
+
+/// Emails compare without case or surrounding space.
+pub(crate) fn same_email(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
 }
 
 /// Verify the change file at `path`, which should hold the change `hash`.
@@ -212,13 +245,8 @@ impl Engine {
             if matches!(change.hashed.changes.as_slice(), [Hunk::AddRoot { .. }]) {
                 continue;
             }
-            let first_key = change
-                .hashed
-                .header
-                .authors
-                .first()
-                .and_then(|a| a.0.get("key"));
-            if first_key != Some(&mine_b64) {
+            let first = change.hashed.header.authors.first();
+            if !first.is_some_and(|a| is_person(a) && a.0.get("key") == Some(&mine_b64)) {
                 continue;
             }
             if let Some(Ok(armored)) = signature_of(&change) {
@@ -455,6 +483,91 @@ mod tests {
             .is_empty());
         // A signature field that is not text reads as invalid, not absent.
         assert!(s.engine.signature(h).unwrap().is_some());
+    }
+
+    fn record_by(s: &Store, file: &str, authors: Vec<Author>) -> ChangeHash {
+        fs::write(s.root.join(file), format!("{file}\n")).unwrap();
+        let lock = s.engine.lock_write().unwrap();
+        let meta = ChangeMeta {
+            authors,
+            ..ChangeMeta::new("m", Author::default())
+        };
+        s.engine
+            .record(&lock, &[PathBuf::from(file)], &meta)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Review rn-zoy finding 2: a change signed by Mallory but naming the
+    /// victim must not verify as anyone's.
+    #[test]
+    fn verify_rejects_a_person_entry_naming_someone_else() {
+        let s = store("spoof-a");
+        let victim = SecretKey::from_seed(&[1; 32]);
+        let mallory = SecretKey::from_seed(&[3; 32]);
+        let mut both = known(&victim);
+        both.insert(mallory.public().to_base64(), "mallory@example.com".into());
+        // A: Mallory's key, the victim's email and name.
+        let a = record_by(
+            &s,
+            "a.md",
+            vec![Author {
+                key: mallory.public().to_base64(),
+                ..Author::new("Victim", "Ana@Example.com ")
+            }],
+        );
+        // B: an agent entry with Mallory's key first, then the victim.
+        let mut agent = crate::authorship::agent_entry(
+            "claude",
+            "s",
+            &crate::identity::Identity::parse("ana@example.com"),
+        );
+        agent.key = mallory.public().to_base64();
+        let b = record_by(&s, "b.md", vec![agent, person(&victim)]);
+        let lock = s.engine.lock_write().unwrap();
+        for h in [a, b] {
+            let sig = sshsig::sign(&mallory, NAMESPACE, &h.0.to_bytes());
+            s.engine.set_signature(&lock, h, Some(&sig)).unwrap();
+        }
+        assert_eq!(
+            s.engine.verify(a, &both).unwrap(),
+            Verdict::Invalid(Invalid::PersonMismatch {
+                signer: mallory.public().to_base64(),
+                claimed: "Ana@Example.com ".into(),
+                person: "mallory@example.com".into(),
+            })
+        );
+        assert_eq!(
+            s.engine.verify(b, &both).unwrap(),
+            Verdict::Invalid(Invalid::FirstAuthorNotPerson)
+        );
+        // The same email in another case still matches.
+        let c = record_by(
+            &s,
+            "c.md",
+            vec![Author {
+                key: victim.public().to_base64(),
+                ..Author::new("Ana", "ANA@example.com")
+            }],
+        );
+        s.engine.sign_unsigned(&lock, &[c], &victim).unwrap();
+        assert!(matches!(
+            s.engine.verify(c, &both).unwrap(),
+            Verdict::Signed { .. }
+        ));
+        // sign_unsigned never signs a change whose first entry is an agent.
+        let mut mine = crate::authorship::agent_entry(
+            "claude",
+            "s",
+            &crate::identity::Identity::parse("ana@example.com"),
+        );
+        mine.key = victim.public().to_base64();
+        let d = record_by(&s, "d.md", vec![mine]);
+        assert!(s
+            .engine
+            .sign_unsigned(&lock, &[d], &victim)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

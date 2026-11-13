@@ -60,15 +60,17 @@ pub struct Attribution {
     pub agent: Option<String>,
 }
 
-/// Attribute a change from its author entries. A person entry that carries
-/// a key but no email (as Pijul writes them) is mapped to a person through
-/// `person_of_key`, which reads the store's key claims.
+/// Attribute a change from its author entries. The person is the first
+/// entry, the one a signature must be by; if that entry is an agent's, no
+/// person is shown. When the entry carries a key that `person_of_key` (the
+/// store's key claims) maps to a person, that person is shown: the entry's
+/// own email and name are free text and are shown only when they agree.
 pub fn attribute(
     authors: &[Author],
     person_of_key: &dyn Fn(&str) -> Option<String>,
 ) -> Attribution {
     let agent = authors.iter().find(|a| is_agent(a)).map(|a| a.name.clone());
-    let Some(person) = authors.iter().find(|a| !is_agent(a)) else {
+    let Some(person) = authors.first().filter(|a| !is_agent(a)) else {
         return Attribution {
             agent,
             ..Attribution::default()
@@ -79,13 +81,15 @@ pub fn attribute(
         email: person.email.clone(),
         agent,
     };
-    if out.email.is_empty() && !person.key.is_empty() {
-        if let Some(email) = person_of_key(&person.key) {
-            if out.name == person.key {
-                out.name = email.clone();
-            }
-            out.email = email;
+    if person.key.is_empty() {
+        return out;
+    }
+    if let Some(owner) = person_of_key(&person.key) {
+        let agrees = out.email.trim().eq_ignore_ascii_case(owner.trim());
+        if !agrees || out.name.is_empty() || out.name == person.key {
+            out.name = owner.clone();
         }
+        out.email = owner;
     }
     out
 }
@@ -130,6 +134,39 @@ mod tests {
         assert_eq!(got.name, "Ana Ruiz");
         assert_eq!(got.email, "ana@example.com");
         assert_eq!(got.agent.as_deref(), Some("claude"));
+    }
+
+    /// Review rn-zoy finding 2: the person shown is the first entry, and
+    /// a known key names its owner whatever the entry's text says.
+    #[test]
+    fn attribution_follows_the_first_entry_and_its_key() {
+        let mallory = SecretKey::from_seed(&[3; 32]).public();
+        let owner = |k: &str| (k == mallory.to_base64()).then(|| "mallory@example.com".to_string());
+        // A: Mallory's key with the victim's name and email.
+        let a = Author {
+            key: mallory.to_base64(),
+            ..Author::new("Victim", "victim@example.com")
+        };
+        let got = attribute(&[a], &owner);
+        assert_eq!(
+            (got.name.as_str(), got.email.as_str()),
+            ("mallory@example.com", "mallory@example.com")
+        );
+        // B: an agent entry first, then the victim: no person is shown.
+        let victim = Identity::from_parts("Victim", "victim@example.com");
+        let authors = vec![
+            agent_entry("claude", "s", &victim),
+            person_entry(&victim, &key()),
+        ];
+        let got = attribute(&authors, &owner);
+        assert_eq!((got.name.as_str(), got.email.as_str()), ("", ""));
+        assert_eq!(got.agent.as_deref(), Some("claude"));
+        // The key's owner and the entry agree: the entry's name is kept.
+        let ana = Author {
+            key: mallory.to_base64(),
+            ..Author::new("Mal", "Mallory@Example.com")
+        };
+        assert_eq!(attribute(&[ana], &owner).name, "Mal");
     }
 
     #[test]
