@@ -189,3 +189,64 @@ fn a_non_rune_conflict_prompt_names_the_file() {
         c.prompt
     );
 }
+
+/// The canonical replay (docs/merge-protocol.md): five first names, every
+/// apply order of the five changes builds the same resolution, which every
+/// replica verifies; a replica that receives it before resolving builds
+/// nothing, and syncing both ways then moves no change.
+#[test]
+fn five_names_one_resolution_in_all_120_orders() {
+    let rs = mailmap_replicas("mm-c5", 5);
+    let lines = [
+        "Eve E <e@x.org>",
+        "Ana A <a@x.org>",
+        "Cy C <c@x.org>",
+        "Bo B <b@x.org>",
+        "Di D <d@x.org>",
+    ];
+    // Two equal timestamps: the order breaks the tie by hash.
+    let ts = [T0 + 3, T0 + 1, T0 + 3, T0 + 2, T0];
+    let us: Vec<ChangeHash> = rs
+        .iter()
+        .zip(lines)
+        .enumerate()
+        .map(|(i, (r, l))| add_line(r, l, &format!("u{i}"), ts[i]))
+        .collect();
+    let mut built: Option<(ChangeHash, String)> = None;
+    let mut first: Option<Replica> = None;
+    for (n, p) in perms(5).into_iter().enumerate() {
+        let r = mailmap_replicas(&format!("mm-c5-{n}"), 1).pop().unwrap();
+        for &i in &p {
+            r.apply(&rs[i], &[us[i]]);
+        }
+        let rep = resolve(&r);
+        assert_eq!(rep.resolutions.len(), 1, "{p:?}: {rep:?}");
+        let h = rep.resolutions[0].change;
+        verify(&r.engine, h).unwrap();
+        match &built {
+            Some((b, text)) => {
+                assert_eq!(*b, h, "{p:?}");
+                assert_eq!(&bytes(&r), text, "{p:?}");
+            }
+            None => built = Some((h, bytes(&r))),
+        }
+        if first.is_none() {
+            first = Some(r);
+        }
+    }
+    let (h, _) = built.unwrap();
+    let first = first.unwrap();
+    let receiver = mailmap_replicas("mm-c5-recv", 1).pop().unwrap();
+    for i in (0..5).rev() {
+        receiver.apply(&rs[i], &[us[i]]);
+    }
+    receiver.apply(&first, &[h]);
+    verify(&receiver.engine, h).unwrap();
+    assert!(resolve(&receiver).resolutions.is_empty());
+    assert_eq!(receiver.checkout(), first.checkout());
+    for (a, b) in [(&receiver, &first), (&first, &receiver)] {
+        let before = a.log().len();
+        a.pull(b, false);
+        assert_eq!(a.log().len(), before, "a second sync moved changes");
+    }
+}

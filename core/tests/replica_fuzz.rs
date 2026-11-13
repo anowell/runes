@@ -1436,23 +1436,10 @@ impl Trial {
                 self.stat("rebuilt");
                 if let Err(e) = merge::verify(&self.rs[0].engine, h) {
                     let files: BTreeSet<String> = info.paths.iter().map(|p| file_key(p)).collect();
-                    // rn-c3w case 6: the same inputs, applied in this
-                    // replica's log order, rebuild the resolution: the
-                    // inputs alone draw the file differently by apply order.
-                    let by_order =
-                        merge::rebuild_in_log_order(&self.rs[0].engine, h).ok() == Some(h);
-                    if by_order {
-                        for f in &files {
-                            self.symptoms
-                                .entry(f.clone())
-                                .or_default()
-                                .insert(Symptom::ResolutionInputsDrawnByApplyOrder);
-                        }
-                    }
                     return Ok(Some(self.failure(
                         FailureKind::RebuildMismatch,
                         files,
-                        format!("{}: {e} (rebuilds in log order: {by_order})", info.message),
+                        format!("{}: {e}", info.message),
                     )));
                 }
             }
@@ -1670,7 +1657,8 @@ fn trial_replays_identically() {
 /// amend changed the store", a re-rendered name conflict) now passes;
 /// 0x50a20074 (NotSettled: a fresh replica reported a deletion conflict
 /// the replicas did not have) is rn-c3w bug 2, judged on the bytes before
-/// the reports; 0xc1a55165 (RebuildMismatch) is rn-c3w case 6;
+/// the reports; 0xc1a55165 (RebuildMismatch, once rn-c3w "case 6")
+/// converges since resolutions are built on the canonical replay;
 /// 0x70a10171 (NotSettled) is bug 2 once a prose conflict every replica
 /// reports alike is left out of the failure's files.
 #[test]
@@ -1681,15 +1669,17 @@ fn soak_unknowns_replay_as_classified() {
         // conflict that people's changes alone draw); a known failure
         // would still be accepted, never an unknown one.
         (0x50a2_0074, None),
-        (0xc1a5_5165, Some("rn-c3w/6")),
+        (0xc1a5_5165, None),
         (0x60a3_018b, Some("rn-c3w/7")),
         (0x70a1_0171, Some("rn-c3w/2")),
         // A comment-section deletion conflict around an untouched comment,
         // drawn by three replicas' apply orders and not by the fourth's
         // from people's changes alone (no Runes change; the deleting
         // change never saw the comment): case 7's drawing, met mid-trial.
-        // A person resolves it like prose; the trial then ends as bug 2.
-        (0x80a2_0155, Some("rn-c3w/2")),
+        // A person resolves it like prose. With resolutions built on the
+        // canonical replay the trial ends as case 4 (before: bug 2); both
+        // are pijul-core apply-order drawings.
+        (0x80a2_0155, Some("rn-c3w/4")),
     ] {
         let mut stats = BTreeMap::new();
         let k = 3 + (seed % 2) as usize;

@@ -267,6 +267,53 @@ Built with `pijul_core::change::Change` directly, never through record:
 
 The hash is then a function of the file's history alone.
 
+### The canonical replay
+
+Pijul draws a conflict by the order a replica applied its changes (rn-c3w),
+so a resolution built from the replica's own drawing could differ between
+replicas holding the same changes. Every resolution is therefore built,
+verified and reported from one **canonical replay** (`core/src/merge/replay.rs`):
+
+- **Inputs:** every change touching the file (its history), plus every
+  change they depend on, transitively (directory, store and other changes).
+  `rebuild` takes the resolution's `dependencies` and `extra_known`, which
+  are that history at build time, plus the same closure.
+- **Order:** a topological order of the inputs' dependency graph (each
+  change after everything it depends on), and among the changes ready at
+  each step the earliest by the ladder first: the earlier timestamp, and
+  on equal timestamps the higher base32 hash (the ladder makes the lower
+  hash the later). Kahn's algorithm, as for the file's history, which is
+  this order restricted to the changes touching the file. No local log
+  order and no hash-map order: the order is a function of the set of
+  inputs. (Older first is also how replicas usually receive changes, so a
+  replica's own drawing is usually the replay's and no replay is made.)
+- **Where:** a scratch channel in the same transaction, never committed
+  (dropped before the transaction commits). The changes are applied one by
+  one in that order; the resolvers then read the file, its history and
+  `pijul_core::change::dependencies` from that channel, and the resolution
+  is built from that drawing, saved, applied and checked there, and then
+  applied to the replica's channel.
+- **When:** if the replica applied the file's changes in the canonical
+  order already (their relative order in its log equals it), its own
+  drawing is the replay's (changes that do not touch the file draw nothing
+  in it) and the resolvers run on it directly. Otherwise the replica's
+  drawing decides only whether there is work (a resolution to build or a
+  conflict to escalate); a file the resolvers find nothing in costs no
+  replay.
+
+So the bytes and hash of a resolution depend only on the set of changes
+the replica holds, and a replica that receives a resolution built
+elsewhere finds nothing left to build. Shown: `core/tests/canonical.rs`
+(every apply order of five concurrent comment, field and kind changes, a
+resolution on top of an earlier one, after a person's prose resolution;
+24 seeded orders of seven mixed changes; every replica verifies every
+resolution; a receiving replica builds nothing and a second sync moves no
+change). Before this rule the builder used the replica's own drawing and
+`verify` replayed inputs in another order (rn-c3w "case 6", soak trial
+0xc1a55165, which now converges). This changes how a resolution is
+constructed, so possibly its bytes; nothing has shipped, so the protocol
+keeps the number v1 (Decided).
+
 A change counts as Runes' own (a resolution, or a store, project or bucket
 change) only when its single author is exactly `{name = "runes"}` and its
 message starts `runes: `. A person who calls themself `runes` is a person.
@@ -276,8 +323,9 @@ message starts `runes: `. A person who calls themself `runes` is a person.
 `merge::rebuild(engine, hash)` recomputes any `runes`-authored change from
 what it declares: the store root (from its store id), a project or bucket
 directory (from its name and date), or a resolution (by applying exactly
-its `dependencies` and `extra_known`, with their dependencies, to a scratch
-channel and running the resolver there). `merge::verify` checks the result
+its `dependencies` and `extra_known`, with their dependencies, in the
+canonical order to a scratch channel and running the resolver there).
+`merge::verify` checks the result
 is the same hash. A peer or server can accept an unsigned `runes` change
 only when it verifies. Every resolution the fuzz builds verifies.
 
@@ -393,9 +441,10 @@ A prose conflict does not stop fields and comments from resolving.
 The report is a function of the changes, not of the replica. Pijul draws a
 conflict by the order the replica applied its changes (sides, nesting, and
 in rn-c3w case 4 which lines a deletion conflict holds), so a file left in
-conflict is described from a **canonical replay**: its history applied in
-the history order to a scratch channel that is never committed. The
-resolvers' reasons for stopping are read from the replay too. Replicas with
+conflict is described from the [canonical replay](#the-canonical-replay),
+on a scratch channel that is never committed. The resolvers' reasons for
+stopping are read from the replay alone, never from the replica's own
+drawing (review L6). Replicas with
 the same changes report the same conflicts, word for word, even where their
 working copies draw them differently.
 
@@ -491,7 +540,7 @@ Two runes made concurrently with the same id are both kept; the
   except in a trial where one rune was renamed on two replicas, where
   pijul-core's randomly seeded hash maps decide (rn-c3w case 5). A
   failure is known only under the predicates of `core/tests/fuzz_classify`
-  (bugs 1–3, cases 4, 6 and 7), each capped by
+  (bugs 1–3, cases 4 and 7), each capped by
   `replica_fuzz.baseline.kdl`.
 - `cli/tests/sync_merge.rs::seeded_sync_fuzz_full`: CLI replicas syncing
   through a hub with the real exchange (placement and the fold), drafts
@@ -515,6 +564,11 @@ Two runes made concurrently with the same id are both kept; the
   comment section, where it is escalated, not resolved. The replica fuzz
   (`core/tests/replica_fuzz.rs`) counts them as known failures under a
   strict predicate and caps their rate; `known_c3w_*` tests pin each.
+  Bug 3 also follows a person's record of an escalated frontmatter
+  conflict (CLI fuzz 0xf6042): their working copy then matches no drawing
+  of the recorded state, so the next pull folds it as a draft and leaves
+  `draft (temporary)` markers in it while the recorded states agree.
+  Pinned by `cli/tests/sync_merge.rs::full_fuzz_f6042_is_bug3_through_an_escalated_frontmatter_conflict`.
 - **rn-c3w case 4.** Without any recorded resolution and without Runes:
   two concurrent deletes sharing a blank line, next to a rewrite and a
   comment, make Pijul mark an edge to a vertex the deleting change never
@@ -531,17 +585,11 @@ Two runes made concurrently with the same id are both kept; the
   change bytes, and the store can render the edit under one name, under
   one name with the old text under the other, or as a `<name>.<hash>`
   copy. Pinned by `known_record_under_name_conflict_is_nondeterministic`.
-- **rn-c3w case 6.** After a person records a prose resolution, a Runes
-  resolution built on that file can fail `verify` (rebuilt from its
-  declared inputs in the declared order it finds nothing to resolve)
-  while the same inputs applied in the builder's log order rebuild it
-  exactly: the inputs draw the file differently by apply order. Pinned
-  by `soak_unknowns_replay_as_classified` (trial 0xc1a55165); the fuzz
-  checks it with `merge::rebuild_in_log_order`. The mismatch is the
-  verify's apply order (inputs sorted by hash, dependencies first) against
-  the builder's log order, on top of pijul-core drawing by apply order;
-  building and verifying on one canonical history-order replay would close
-  it (not done).
+- **rn-c3w case 6** is gone: it was Runes building a resolution from the
+  replica's drawing and verifying it on another apply order. Since
+  resolutions are built and verified on the canonical replay, its trial
+  (0xc1a55165) converges, and a 1,600-trial soak showed no rebuild
+  mismatch; the fuzz category and its baseline cap are removed.
 - **rn-c3w case 7.** With no recorded prose resolution, replicas holding
   the same changes can draw a file differently, one with a deletion
   conflict around an untouched comment and the others clean; replaying

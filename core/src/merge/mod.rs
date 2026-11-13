@@ -5,8 +5,10 @@
 //! frontmatter fields. Each is one change built by hand with a fixed header
 //! (author `runes`, timestamp the latest input change, message
 //! `runes: resolve <comments|fields> v1`, dependencies and `extra_known`
-//! sorted by hash), so replicas holding the same changes build the same
-//! change and converge. Prose conflicts are not resolved: they are reported
+//! sorted by hash), built from the canonical replay of the file's history
+//! (`replay`), so replicas holding the same changes build the same change
+//! whatever order they applied them in. Prose conflicts are not resolved:
+//! they are reported
 //! with a prompt a person or agent can act on.
 //!
 //! [`rebuild`] recomputes any `runes`-authored change (root, project,
@@ -23,6 +25,7 @@ mod graph;
 mod history;
 mod incoming;
 mod mailmap;
+mod replay;
 mod save;
 #[doc(hidden)]
 pub mod testing;
@@ -36,7 +39,7 @@ use history::{FileRef, History};
 use pc::change::Atom;
 use pc::changestore::ChangeStore;
 use pc::pristine::Position;
-use pc::{Hash, MutTxnT, MutTxnTExt};
+use pc::{Hash, MutTxnTExt};
 use pijul_core as pc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -382,6 +385,72 @@ fn newer_protocol(hist: &History) -> Option<u32> {
         .max()
 }
 
+/// One pass of the resolvers over a drawing of the file: the first
+/// resolution they build (applied to `view`'s channel, and checked there
+/// for fields), else why they stop.
+enum Pass {
+    Built(ResolutionKind, Hash),
+    Stuck(BTreeMap<Area, String>),
+}
+
+fn pass(view: &View, path: &Path, file: &FileRef, apply_built: bool) -> Result<Pass> {
+    let hist = History::read(view, file)?;
+    let items = view.items(file.v0)?;
+    let mut stuck = BTreeMap::new();
+    let done = |kind, mut b: Box<build::Built>, want: Option<String>| -> Result<Pass> {
+        if apply_built {
+            apply(view, &mut b)?;
+            if let Some(want) = want {
+                check_fields(view, file.v0, &want, path)?;
+            }
+        }
+        Ok(Pass::Built(kind, b.hash))
+    };
+    if mailmap::is_mailmap(path) {
+        if let Outcome::Built(b, _) = mailmap::build(view, file, &hist, &items)? {
+            return done(ResolutionKind::Mailmap, b, None);
+        }
+        return Ok(Pass::Stuck(stuck));
+    }
+    match fields::build(view, file, &hist, &items)? {
+        Outcome::Built(b, want) => return done(ResolutionKind::Fields, b, want),
+        Outcome::Escalate(why) => {
+            stuck.insert(Area::Frontmatter, why);
+        }
+        Outcome::Nothing => {}
+    }
+    match comments::build(view, file, &hist, &items)? {
+        Outcome::Built(b, _) => return done(ResolutionKind::Comments, b, None),
+        Outcome::Escalate(why) => {
+            stuck.insert(Area::Comments, why);
+        }
+        Outcome::Nothing => {}
+    }
+    Ok(Pass::Stuck(stuck))
+}
+
+/// [`pass`] on the canonical replay of the file's history (the changes
+/// touching it and what they depend on, in [`replay::order`]), so what is
+/// built depends on the set of changes alone. A resolution built is saved
+/// and checked on the replay, then applied to `view`'s channel.
+fn canonical_pass(view: &View, path: &Path, file: &FileRef, order: &[Hash]) -> Result<Pass> {
+    let scratch = replay::channel(view.changes, view.txn, replay::BUILD_CHANNEL, order)?;
+    let out = {
+        let canon = View::new(view.changes, view.txn, &scratch);
+        pass(&canon, path, file, true)
+    };
+    replay::drop(view.txn, replay::BUILD_CHANNEL, scratch)?;
+    if let Ok(Pass::Built(_, h)) = &out {
+        e!(
+            "apply resolution",
+            view.txn
+                .write()
+                .apply_change_rec(view.changes, &mut *view.channel.write(), h)
+        )?;
+    }
+    out
+}
+
 fn resolve_file(
     view: &View,
     path: &Path,
@@ -391,10 +460,7 @@ fn resolve_file(
     let file = FileRef::new(view, v0)?;
     let id = crate::layout::path_id(path);
     let mut built = Vec::new();
-    let mut stuck: BTreeMap<Area, String> = BTreeMap::new();
-    let mut settled = false;
     for _ in 0..MAX_PASSES {
-        stuck.clear();
         let hist = History::read(view, &file)?;
         if let Some(v) = newer_protocol(&hist) {
             report.conflicts.push(Conflict {
@@ -409,66 +475,35 @@ fn resolve_file(
             });
             return Ok((built, BTreeMap::new()));
         }
-        let items = view.items(v0)?;
-        if mailmap::is_mailmap(path) {
-            if let Outcome::Built(mut b, _) = mailmap::build(view, &file, &hist, &items)? {
-                apply(view, &mut b)?;
+        // When this channel applied the file's changes in the canonical
+        // order, its drawing is the replay's. Otherwise its drawing decides
+        // only whether there is work: when the resolvers find nothing in
+        // it, no replay is made.
+        let touching: BTreeSet<Hash> = hist.nodes.iter().map(|n| n.hash).collect();
+        let order = replay::order(view, touching.iter().copied())?;
+        let step = if replay::applied_in_order(view, &order, &touching)? {
+            pass(view, path, &file, true)?
+        } else if matches!(pass(view, path, &file, false)?, Pass::Stuck(s) if s.is_empty()) {
+            return Ok((built, BTreeMap::new()));
+        } else {
+            canonical_pass(view, path, &file, &order)?
+        };
+        match step {
+            Pass::Built(kind, h) => {
                 report.resolutions.push(Resolution {
                     path: path.to_path_buf(),
-                    kind: ResolutionKind::Mailmap,
-                    change: raw::change_hash(b.hash),
+                    kind,
+                    change: raw::change_hash(h),
                 });
-                built.push(b.hash);
-                continue;
+                built.push(h);
             }
-            settled = true;
-            break;
+            Pass::Stuck(stuck) => return Ok((built, stuck)),
         }
-        match fields::build(view, &file, &hist, &items)? {
-            Outcome::Built(mut b, want) => {
-                apply(view, &mut b)?;
-                if let Some(want) = want {
-                    check_fields(view, v0, &want, path)?;
-                }
-                report.resolutions.push(Resolution {
-                    path: path.to_path_buf(),
-                    kind: ResolutionKind::Fields,
-                    change: raw::change_hash(b.hash),
-                });
-                built.push(b.hash);
-                continue;
-            }
-            Outcome::Escalate(why) => {
-                stuck.insert(Area::Frontmatter, why);
-            }
-            Outcome::Nothing => {}
-        }
-        match comments::build(view, &file, &hist, &items)? {
-            Outcome::Built(mut b, _) => {
-                apply(view, &mut b)?;
-                report.resolutions.push(Resolution {
-                    path: path.to_path_buf(),
-                    kind: ResolutionKind::Comments,
-                    change: raw::change_hash(b.hash),
-                });
-                built.push(b.hash);
-                continue;
-            }
-            Outcome::Escalate(why) => {
-                stuck.insert(Area::Comments, why);
-            }
-            Outcome::Nothing => {}
-        }
-        settled = true;
-        break;
     }
-    if !settled {
-        return Err(Error::new(format!(
-            "{}: the resolvers did not settle in {MAX_PASSES} passes",
-            path.display()
-        )));
-    }
-    Ok((built, stuck))
+    Err(Error::new(format!(
+        "{}: the resolvers did not settle in {MAX_PASSES} passes",
+        path.display()
+    )))
 }
 
 /// The conflicts left in a file, described from a canonical replay: the
@@ -495,37 +530,28 @@ fn report_conflicts(
             return Ok(Vec::new());
         }
     }
-    let file = {
+    let (file, order) = {
         let view = View::new(engine.raw_changes(), &txn, &channel);
         let file = FileRef::new(&view, v0)?;
         let hist = History::read(&view, &file)?;
-        (file, hist.nodes.iter().map(|n| n.hash).collect::<Vec<_>>())
+        let order = replay::order(&view, hist.nodes.iter().map(|n| n.hash))?;
+        (file, order)
     };
-    let scratch = e!(
-        "scratch channel",
-        txn.write()
-            .open_or_create_channel(&pc::small_string::SmallString::from_str("runes-report"))
-    )?;
-    for h in &file.1 {
-        e!(
-            "replay",
-            txn.write()
-                .apply_change_rec(engine.raw_changes(), &mut *scratch.write(), h)
-        )?;
-    }
+    let scratch = replay::channel(engine.raw_changes(), &txn, replay::REPORT_CHANNEL, &order)?;
     let view = View::new(engine.raw_changes(), &txn, &scratch);
-    let hist = History::read(&view, &file.0)?;
+    let hist = History::read(&view, &file)?;
     let items = view.items(v0)?;
-    // Why the resolvers stop, read from the replay too (built changes are
-    // dropped; this only describes).
-    let mut reasons = stuck.clone();
+    // Why the resolvers stop, read from the replay alone (built changes are
+    // dropped; this only describes), never from the replica's own drawing
+    // (review L6).
+    let mut reasons = BTreeMap::new();
     if id.is_none() {
         // Not a rune: no field or comment rules apply.
-    } else if let Outcome::Escalate(why) = fields::build(&view, &file.0, &hist, &items)? {
+    } else if let Outcome::Escalate(why) = fields::build(&view, &file, &hist, &items)? {
         reasons.insert(Area::Frontmatter, why);
     }
     if id.is_some() {
-        if let Outcome::Escalate(why) = comments::build(&view, &file.0, &hist, &items)? {
+        if let Outcome::Escalate(why) = comments::build(&view, &file, &hist, &items)? {
             reasons.insert(Area::Comments, why);
         }
     }
@@ -760,9 +786,9 @@ fn describe(view: &View, hist: &History, span: &[Item]) -> Result<String> {
 
 /// Recompute a `runes`-authored change (store root, project or bucket
 /// directory, comment or field resolution) from the inputs it declares and
-/// return the hash that gives. A resolution is rebuilt on a scratch channel
-/// holding exactly its dependencies and `extra_known` (with what they depend
-/// on), never committed. Errors for a change Runes did not author or a
+/// return the hash that gives. A resolution is rebuilt on the canonical
+/// replay (`replay`) of exactly its dependencies and `extra_known` (with
+/// what they depend on), never committed: where it was built. Errors for a change Runes did not author or a
 /// protocol version this build does not know.
 pub fn rebuild(engine: &Engine, change: ChangeHash) -> Result<ChangeHash> {
     let h = raw::pijul_hash(change);
@@ -821,7 +847,7 @@ pub fn rebuild(engine: &Engine, change: ChangeHash) -> Result<ChangeHash> {
                 "{change} was made by merge protocol v{version}; this build rebuilds v{PROTOCOL_VERSION}"
             )));
         }
-        rebuild_resolution(engine, &c, &kind, None)?
+        rebuild_resolution(engine, &c, &kind)?
     } else {
         return Err(Error::new(format!(
             "{change} is not a change Runes builds ({msg:?})"
@@ -850,53 +876,9 @@ pub fn verify(engine: &Engine, change: ChangeHash) -> Result<()> {
     }
 }
 
-/// Test support (rn-c3w case 6): rebuild resolution `change` applying its
-/// inputs, with everything they depend on, in this store's log order
-/// rather than the declared order. Equal to `change` while [`rebuild`]
-/// differs means the inputs alone draw the file differently by apply
-/// order: pijul-core, not the resolver.
-#[doc(hidden)]
-pub fn rebuild_in_log_order(engine: &Engine, change: ChangeHash) -> Result<ChangeHash> {
-    let c = e!(
-        "read change",
-        engine.raw_changes().get_change(&raw::pijul_hash(change))
-    )?;
-    let (kind, _) = build::parse_message(&c.header.message)
-        .ok_or_else(|| Error::new(format!("{change} is not a resolution")))?;
-    let mut need: std::collections::BTreeSet<Hash> = Default::default();
-    let mut stack: Vec<Hash> = c
-        .dependencies
-        .iter()
-        .chain(&c.extra_known)
-        .copied()
-        .collect();
-    while let Some(h) = stack.pop() {
-        if need.insert(h) {
-            let d = e!("read change", engine.raw_changes().get_change(&h))?;
-            stack.extend(d.dependencies.iter().copied());
-        }
-    }
-    let order: Vec<Hash> = testing::log(engine)?
-        .into_iter()
-        .map(raw::pijul_hash)
-        .filter(|h| need.contains(h))
-        .collect();
-    Ok(raw::change_hash(rebuild_resolution(
-        engine,
-        &c,
-        &kind,
-        Some(&order),
-    )?))
-}
-
-/// `order`: apply exactly these, one by one, instead of the declared
-/// inputs recursively.
-fn rebuild_resolution(
-    engine: &Engine,
-    c: &pc::change::Change,
-    kind: &str,
-    order: Option<&[Hash]>,
-) -> Result<Hash> {
+/// Rebuild resolution `c` on the canonical replay of the inputs it
+/// declares (its dependencies and `extra_known`, with what they depend on).
+fn rebuild_resolution(engine: &Engine, c: &pc::change::Change, kind: &str) -> Result<Hash> {
     let mut inode = None;
     for hunk in &c.changes {
         for a in hunk.iter() {
@@ -908,32 +890,12 @@ fn rebuild_resolution(
         }
     }
     let inode = inode.ok_or_else(|| Error::new("a resolution has no hunk"))?;
-    let (txn, _main): (RawTxn, RawChannel) = engine.raw_txn()?;
-    let scratch = e!(
-        "scratch channel",
-        txn.write()
-            .open_or_create_channel(&pc::small_string::SmallString::from_str("runes-rebuild"))
+    let (txn, main): (RawTxn, RawChannel) = engine.raw_txn()?;
+    let order = replay::order(
+        &View::new(engine.raw_changes(), &txn, &main),
+        c.dependencies.iter().chain(&c.extra_known).copied(),
     )?;
-    match order {
-        Some(order) => {
-            for d in order {
-                e!(
-                    "apply an input",
-                    txn.write()
-                        .apply_change(engine.raw_changes(), &mut *scratch.write(), d)
-                )?;
-            }
-        }
-        None => {
-            for d in c.dependencies.iter().chain(&c.extra_known) {
-                e!(
-                    "apply an input",
-                    txn.write()
-                        .apply_change_rec(engine.raw_changes(), &mut *scratch.write(), d)
-                )?;
-            }
-        }
-    }
+    let scratch = replay::channel(engine.raw_changes(), &txn, replay::REBUILD_CHANNEL, &order)?;
     let view = View::new(engine.raw_changes(), &txn, &scratch);
     let owner = inode
         .change

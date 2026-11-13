@@ -57,11 +57,6 @@ pub enum Symptom {
     /// Case 4: same changes, the file drawn differently by apply order with
     /// a deletion conflict, and the conflict visible on every replica.
     VisibleDeletionConflictByOrder,
-    /// Case 6: a Runes resolution does not rebuild from its declared
-    /// inputs in the declared order, but does from the same inputs in the
-    /// replica's log order: the inputs draw the file differently by apply
-    /// order.
-    ResolutionInputsDrawnByApplyOrder,
     /// Case 7: replaying each replica's own log, in its order, on a fresh
     /// store with no resolver reproduces each replica's rendering: the
     /// same changes draw the file differently by apply order alone.
@@ -142,13 +137,6 @@ pub const KNOWN_BUGS: &[KnownBug] = &[
         after_prose_resolution: false,
     },
     KnownBug {
-        id: "rn-c3w/6",
-        summary: "a resolution rebuilds from its inputs only in the replica's apply order",
-        symptom: Symptom::ResolutionInputsDrawnByApplyOrder,
-        kinds: &[FailureKind::RebuildMismatch],
-        after_prose_resolution: true,
-    },
-    KnownBug {
         id: "rn-c3w/7",
         summary: "same changes, drawn differently by apply order alone (fresh replays reproduce each replica)",
         symptom: Symptom::DrawnByApplyOrderAlone,
@@ -159,8 +147,7 @@ pub const KNOWN_BUGS: &[KnownBug] = &[
 
 /// The known bug a failure is, if (a) a person recorded a prose resolution,
 /// (b) every file involved is one they resolved, and (c) one of those files
-/// shows the bug's symptom. Never for errors; a rebuild mismatch only as
-/// case 6 (rebuilt in the replica's log order).
+/// shows the bug's symptom. Never for errors or a rebuild mismatch.
 ///
 /// Case 4 needs no prose resolution, but every file involved must show its
 /// symptom (a deletion conflict drawn by apply order, visible on every
