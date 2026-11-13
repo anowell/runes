@@ -1190,18 +1190,20 @@ fn resolve_store_with_context(
 /// A jj store is listed but never opened or written; converting it is
 /// rn-uf6.
 fn refuse_jj_store(user_config: &UserConfig, store: &Store) -> Result<()> {
-    if !engine::is_store(&store.path)
-        && (store.path.join(".jj").is_dir() || is_jj_backend(user_config, &store.name))
-    {
-        return Err(Error::new(engine::jj_store_message(&store.name)));
-    }
     // A store mid-swap (rn-uf6) is not used until the swap is finished or
-    // rolled back, so a rollback never has later work to lose.
-    if doctor_migrate::marker_in(&store.path) {
+    // rolled back, so a rollback never has later work to lose. Checked
+    // first: early in the swap the jj store is still in place, and the
+    // conversion hint would be wrong (e2e-migration M6).
+    if doctor_migrate::swap_under_way(&store.path) {
         return Err(Error::new(format!(
             "a migration of store '{0}' was interrupted; run `runes store doctor {0}` to finish it, or add --rollback to undo it",
             store.name
         )));
+    }
+    if !engine::is_store(&store.path)
+        && (store.path.join(".jj").is_dir() || is_jj_backend(user_config, &store.name))
+    {
+        return Err(Error::new(engine::jj_store_message(&store.name)));
     }
     Ok(())
 }
@@ -2269,6 +2271,29 @@ fn warn_if_modified(rows: &[cache::CacheRow]) {
     warn_modified(&modified);
 }
 
+/// Nudge about drafts written outside a bucket (the layout before buckets,
+/// where the jj-era binary writes): a commit never records them.
+fn warn_outside_bucket(store: &Store, rows: &[cache::CacheRow]) {
+    let outside: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.draft)
+        .filter(|row| {
+            let rel = Path::new(&row.path)
+                .strip_prefix(&store.path)
+                .unwrap_or(Path::new(&row.path));
+            screen::is_outside_bucket(store, rel)
+        })
+        .map(|row| row.id.as_str())
+        .collect();
+    if let Some(first) = outside.first() {
+        eprintln!(
+            "hint: {} draft(s) sit outside a bucket (e.g. {first}), where the previous, jj-era runes binary writes; `runes commit` will not record them. See `runes store doctor {}`.",
+            outside.len(),
+            store.name
+        );
+    }
+}
+
 fn stdin_is_tty() -> bool {
     atty::is(Stream::Stdin)
 }
@@ -3145,6 +3170,7 @@ fn run_list(args: ListArgs) -> Result<()> {
             output_issue_rows(&store, &listing, &page, columns.as_deref(), &display);
             if !json {
                 warn_if_modified(&listing.rows);
+                warn_outside_bucket(&store, &listing.rows);
             }
             Ok(())
         }

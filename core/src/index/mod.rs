@@ -233,10 +233,13 @@ pub struct HistoryEntry {
     pub batch: Option<String>,
 }
 
+/// `<runes home>/cache/<store>.index.sqlite`. Not `<store>.sqlite`: that
+/// name is the jj-era binary's cache, which it rewrites in its own schema
+/// whenever it runs (e2e-migration H2), so the two never share a file.
 pub fn cache_path(store: &Store) -> Result<PathBuf> {
     let root = crate::paths::runes_home()?.join("cache");
     std::fs::create_dir_all(&root)?;
-    Ok(root.join(format!("{}.sqlite", store.name)))
+    Ok(root.join(format!("{}.index.sqlite", store.name)))
 }
 
 /// An open, current index for one store.
@@ -307,6 +310,12 @@ fn validity(conn: &Connection, root: &Path) -> Validity {
         if tables != 8 {
             return Ok(Validity::Stale);
         }
+        // Tables another program rewrote under the same version (the
+        // jj-era binary recreates `runes` in its own schema, e2e-migration
+        // H2) lack the columns this build reads: the probe fails, Stale.
+        conn.prepare(&format!(
+            "SELECT {ROW_COLUMNS}, runes.touched, runes.hash, runes.state FROM runes LIMIT 0"
+        ))?;
         let stored: Option<String> = conn
             .query_row("SELECT value FROM meta WHERE key = 'root'", [], |r| {
                 r.get(0)

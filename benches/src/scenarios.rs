@@ -416,7 +416,7 @@ impl Bench {
                     .home
                     .join(".runes")
                     .join("cache")
-                    .join(format!("{STORE_NAME}.sqlite"));
+                    .join(format!("{STORE_NAME}.index.sqlite"));
                 runes_core::index::rewind_checkpoint(&db, &self.store, *n)
                     .map_err(|e| e.to_string())
             }
@@ -455,7 +455,7 @@ impl Bench {
                 let cache = self.home.join(".runes").join("cache");
                 for entry in fs::read_dir(&cache).into_iter().flatten().flatten() {
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with(&format!("{STORE_NAME}.sqlite")) {
+                    if name.starts_with(&format!("{STORE_NAME}.index.sqlite")) {
                         fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
                     }
                 }

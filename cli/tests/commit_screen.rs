@@ -211,3 +211,43 @@ fn store_doctor_writes_back_a_removed_rune() {
     let doctor = h.json(&["store", "doctor", "s"]);
     assert_eq!(doctor["problems"], serde_json::json!([]), "{doctor}");
 }
+
+/// e2e-migration H2: the jj-era binary writes new runes directly in the
+/// project directory. Neither a project-wide commit nor `runes commit <id>`
+/// records such a draft; `store doctor` and `list` name it.
+#[test]
+fn a_draft_outside_a_bucket_is_never_recorded() {
+    let h = Home::new("screen-flat");
+    h.rune("Anchor");
+    let before = h.changes();
+    let rel = PathBuf::from("demo/jpa--old-binary.md");
+    fs::write(
+        h.store().join(&rel),
+        "---\ntask \"demo-jpa\" {\n  status \"todo\"\n}\n---\n\n# Old binary\n",
+    )
+    .unwrap();
+    let out = h.json(&["commit", "--store", "s"]);
+    assert!(
+        out["skipped"].to_string().contains("outside a bucket"),
+        "{out}"
+    );
+    let named = h.run(&["commit", "demo-jpa"]);
+    assert!(
+        String::from_utf8_lossy(&named.stderr).contains("outside a bucket"),
+        "{}",
+        String::from_utf8_lossy(&named.stderr)
+    );
+    assert_eq!(h.changes(), before);
+    assert!(!h.tracked(&rel));
+    let doctor = h.json(&["store", "doctor", "s"]);
+    assert!(
+        doctor["problems"].to_string().contains("outside a bucket"),
+        "{doctor}"
+    );
+    let listed = h.run(&["list", "--project", "s:demo"]);
+    assert!(
+        String::from_utf8_lossy(&listed.stderr).contains("outside a bucket"),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+}

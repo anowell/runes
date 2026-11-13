@@ -10,6 +10,8 @@
 //!   another name, a hand copy holding an existing id) is skipped.
 //! - A rune file that does not parse is skipped.
 //! - A file outside the store's layout (`store_paths::allowed`) is skipped.
+//! - A new (never recorded) rune file outside a bucket is skipped, even when
+//!   named: the jj-era binary writes there (e2e-migration H2).
 //!
 //! [`check`] reports the same states for `store doctor`, read-only.
 
@@ -137,11 +139,21 @@ fn verdict(engine: &Engine, rel: &Path, restore: bool, strict: bool) -> Result<O
             restore,
         );
     }
-    if full.is_dir() || !strict {
+    if full.is_dir() {
+        return Ok(None);
+    }
+    let epoch = engine.store_id()?.epoch_year;
+    if outside_bucket(rel, epoch) && !engine.is_tracked(rel)? {
+        return skip(
+            layout::path_id(rel),
+            "a new rune outside a bucket (the layout before buckets, where the previous, jj-era runes binary writes); Runes records new runes only in buckets: recreate it with `runes new`, then delete this file".into(),
+            false,
+        );
+    }
+    if !strict {
         return Ok(None);
     }
     let rel_s = rel.to_string_lossy();
-    let epoch = engine.store_id()?.epoch_year;
     if !store_paths::allowed(&rel_s, epoch) {
         return skip(
             None,
@@ -173,6 +185,36 @@ fn verdict(engine: &Engine, rel: &Path, restore: bool, strict: bool) -> Result<O
         ),
         Ok(_) => Ok(None),
     }
+}
+
+/// Whether `rel` is a rune file directly in a project directory, or in a
+/// milestone container there: the layout before buckets (rn-ypb), which
+/// the jj-era binary still writes into a converted store (e2e-migration H2).
+fn outside_bucket(rel: &Path, epoch: i16) -> bool {
+    let parts: Vec<String> = rel
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let in_project = match parts.as_slice() {
+        [_, file] => file.ends_with(".md"),
+        [_, dir, file] => file.ends_with(".md") && dir.contains("--"),
+        _ => false,
+    };
+    in_project
+        && !parts[0].starts_with('.')
+        && layout::Bucket::parse(&parts[1], epoch).is_none()
+        && parts[1] != "_archive"
+        && parts[1] != ".kinds"
+}
+
+/// [`outside_bucket`] for a path of `store`, read from its engine's epoch.
+pub(crate) fn is_outside_bucket(store: &runes_core::config::Store, rel: &Path) -> bool {
+    let Ok(engine) = crate::engine_for(store) else {
+        return false;
+    };
+    engine
+        .store_id()
+        .is_ok_and(|id| outside_bucket(rel, id.epoch_year))
 }
 
 /// Split `paths` into what a commit records and what it skips (writing back

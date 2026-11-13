@@ -2301,7 +2301,7 @@ fn search_rebuilds_cache_without_index() {
     ))
     .to_string();
 
-    let cache_file = home.join(".runes").join("cache").join("test.sqlite");
+    let cache_file = home.join(".runes").join("cache").join("test.index.sqlite");
     let conn = rusqlite::Connection::open(&cache_file).expect("open cache");
     conn.execute_batch("DROP TABLE rune_fts;")
         .expect("drop fts");
@@ -3704,7 +3704,7 @@ fn set_status_on_disk(store_path: &Path, rune_id: &str, status: &str) {
 fn remove_cache(home: &Path, store_name: &str) {
     let cache_dir = home.join(".runes").join("cache");
     for suffix in ["", "-wal", "-shm"] {
-        let _ = fs::remove_file(cache_dir.join(format!("{store_name}.sqlite{suffix}")));
+        let _ = fs::remove_file(cache_dir.join(format!("{store_name}.index.sqlite{suffix}")));
     }
 }
 

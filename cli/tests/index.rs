@@ -103,7 +103,7 @@ impl S {
             .home()
             .join(".runes")
             .join("cache")
-            .join("test.sqlite")
+            .join("test.index.sqlite")
     }
 
     fn db(&self) -> rusqlite::Connection {
@@ -217,6 +217,26 @@ fn cache_schema_mismatch_rebuilds() {
     let _ = fs::remove_file(s.db_path());
     fs::write(PathBuf::from(&wal), b"garbage wal").unwrap();
     assert_eq!(s.ids(&[]), vec![id]);
+}
+
+/// e2e-migration H2: the jj-era binary recreates `runes` in its own schema
+/// under the same user_version; the next command rebuilds instead of failing
+/// with a raw SQL error. Its own cache file (`<store>.sqlite`) is never read.
+#[test]
+fn foreign_runes_table_rebuilds() {
+    let s = setup("idx-foreign");
+    let id = s.new_rune("Foreign check");
+    assert_eq!(s.ids(&[]), vec![id.clone()]);
+    s.db()
+        .execute_batch(
+            "DROP TABLE runes; CREATE TABLE runes (id TEXT PRIMARY KEY, short_id TEXT NOT NULL, project TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, assignee TEXT, title TEXT NOT NULL, path TEXT NOT NULL, labels TEXT NOT NULL, updated INTEGER, blocked INTEGER NOT NULL DEFAULT 0);",
+        )
+        .unwrap();
+    assert_eq!(s.ids(&[]), vec![id.clone()]);
+    let old = s.db_path().with_file_name("test.sqlite");
+    fs::write(&old, b"the jj-era cache, never opened").unwrap();
+    assert_eq!(s.ids(&[]), vec![id]);
+    assert_eq!(fs::read(&old).unwrap(), b"the jj-era cache, never opened");
 }
 
 fn dump(s: &S) -> Vec<String> {

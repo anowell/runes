@@ -60,14 +60,19 @@ Index (not canonical, rebuildable; `core/src/index/`):
 
 ```text
 ~/.runes/cache/
-  <store>.sqlite        # sqlite, WAL; schema version (9) in PRAGMA user_version
-  <store>.sqlite.lock   # serializes index writers
+  <store>.index.sqlite        # sqlite, WAL; schema version (9) in PRAGMA user_version
+  <store>.index.sqlite.lock   # serializes index writers
 ```
+
+`<store>.sqlite` (no `.index`) is the jj-era binary's cache: this build never
+opens it, so a jj-era binary run against a converted store cannot leave the
+index in its schema (e2e-migration H2).
 
 The index is the read path of `list`, `search`, `show`, `log <id>` and ID
 lookups. Deleting it is always safe; a missing, corrupt, older- or
-newer-schema file is rebuilt from the store (`cli/tests/index.rs`,
-`cache_schema_mismatch_rebuilds`). A damaged page that only shows when a
+newer-schema file, or one whose tables lack a column this build reads, is
+rebuilt from the store (`cli/tests/index.rs`, `cache_schema_mismatch_rebuilds`,
+`foreign_runes_table_rebuilds`). A damaged page that only shows when a
 command reads it (sqlite reports the file as corrupt) drops the file, and the
 command runs again on a rebuilt index (`corrupt_data_page_rebuilds`).
 
@@ -77,7 +82,7 @@ Freshness contract (Shown by the tests in `cli/tests/index.rs`):
   state). Every command compares it with the channel and ingests only the
   changes since; if the checkpoint is no longer in the channel (an unrecord),
   it rebuilds. Concurrent readers ingest each change once: writers take
-  `<store>.sqlite.lock`, then `BEGIN IMMEDIATE` (busy timeout 5 s), and
+  `<store>.index.sqlite.lock`, then `BEGIN IMMEDIATE` (busy timeout 5 s), and
   re-read the checkpoint inside the transaction.
 - **Runes' own writes** (`new`, `edit`, `comment`, `commit`, `move`, …)
   update their rows in the same command. Changes that arrive by `pull`, or
@@ -441,7 +446,7 @@ included.
 | `store init` | `name`, `path`, `default` |
 | `store remove` | `name`, `path`, `removed` (false: Runes never deletes a store), `message` |
 | `store doctor` | `store`, `migrated`, `indexRebuilt`, `draftsPruned` |
-| `store doctor --from-jj`, `--rollback`, finishing an interrupted conversion | `store`, `action` (`dry-run`, `migrated`, `rolled-back`, `resumed`); `dry-run`: `plan` (text); `migrated`: `plan`, `seconds`, `verified` (`{runes, otherFiles, changes, directoryChanges, droppedCopies, historyChecked, sampledTexts, samples}`), `backup`; `rolled-back`: `path`; `resumed`: `backup` (`cli/tests/migrate_jj.rs::cli_migrate_json`) |
+| `store doctor --from-jj`, `--rollback`, finishing an interrupted conversion | `store`, `action` (`dry-run`, `migrated`, `rolled-back`, `undone`, `resumed`); `dry-run`: `plan` (text); `migrated`: `plan`, `seconds`, `verified` (`{runes, otherFiles, changes, directoryChanges, droppedCopies, historyChecked, sampledTexts, samples}`), `backup`; `rolled-back`: `path`, `keptNewStore` (null, or where a new store with unrecorded edits was kept); `undone` (`--rollback` after a finished conversion): `path`, `keptNewStore`; `resumed`: `backup` (`cli/tests/migrate_jj.rs::cli_migrate_json`) |
 | `config list` | collection of `key`, `value`, `source` |
 | `config get`, `set`, `unset` | `key`, `value` (null after `unset`), `source` |
 | `quickstart` | `audience`, `text` |

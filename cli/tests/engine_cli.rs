@@ -454,5 +454,10 @@ fn a_jj_store_in_the_config_blocks_only_itself() {
         "{}",
         stderr(&out)
     );
-    assert!(!s.env.runes_home().join("cache").join("old.sqlite").exists());
+    assert!(!s
+        .env
+        .runes_home()
+        .join("cache")
+        .join("old.index.sqlite")
+        .exists());
 }
