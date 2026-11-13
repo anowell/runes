@@ -497,12 +497,44 @@ fn has_markers(text: &str) -> bool {
 }
 
 fn unmark(text: &str) -> String {
-    text.lines()
+    let lines: Vec<&str> = text
+        .lines()
         .filter(|l| {
             !(l.starts_with(">>>>>>>") || l.starts_with("=======") || l.starts_with("<<<<<<<"))
         })
-        .map(|l| format!("{l}\n"))
-        .collect()
+        .collect();
+    // In the frontmatter, as a person would: one root line, first (a move
+    // rewrites it, so pijul can order a concurrent field line above it:
+    // keeping lines in that order makes a frontmatter whose first node is a
+    // field), and one closing brace, last. Moves go to `other`, so its root
+    // line is the newer one.
+    let end = (lines.first() == Some(&"---"))
+        .then(|| {
+            lines
+                .iter()
+                .skip(1)
+                .position(|l| *l == "---")
+                .map(|p| p + 1)
+        })
+        .flatten();
+    let mut out: Vec<&str> = lines.clone();
+    if let Some(end) = end {
+        let fm = &lines[1..end];
+        let is_root = |l: &str| !l.starts_with(' ') && l.ends_with(" {");
+        let roots: Vec<&str> = fm.iter().copied().filter(|l| is_root(l)).collect();
+        let root = roots
+            .iter()
+            .find(|l| l.contains("\"other-"))
+            .or(roots.first())
+            .copied();
+        if let Some(root) = root {
+            out = vec!["---", root];
+            out.extend(fm.iter().copied().filter(|l| !is_root(l) && *l != "}"));
+            out.push("}");
+            out.extend(&lines[end..]);
+        }
+    }
+    out.iter().map(|l| format!("{l}\n")).collect()
 }
 
 /// What one trial ended with: converged, or a failure the classifier knows
@@ -1082,13 +1114,19 @@ fn sync_trial_full(seed: u64, rounds: usize, log: &mut Vec<String>) -> Result<()
         let quiet = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             sync_until_quiet(&ms, &order);
         }));
-        if quiet.is_err() {
-            return Err(failure(
+        if let Err(p) = quiet {
+            let mut f = failure(
                 FailureKind::NotConverged,
                 BTreeSet::new(),
                 &prose_resolved,
                 &ms,
-            ));
+            );
+            f.detail = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            return Err(f);
         }
         let mut any = false;
         for id in &ids {
@@ -1157,6 +1195,32 @@ fn sync_trial_full(seed: u64, rounds: usize, log: &mut Vec<String>) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Full fuzz seeds that failed on review second pass, replayed (operations
+/// replay exactly; change hashes and timings do not, the CLI has no test
+/// clock). In one run before the fix all five failed, and 0xf400d in four
+/// of seven: a frontmatter line this resolver does not read (`prio3r0
+/// high`), drawn after the closing brace by a conflict, was left out of the
+/// field region, so a resolution was built around it, drew a conflict with
+/// it, failed its own check, and every pull and push errored. It escalates
+/// now (none of them in two runs).
+#[test]
+fn full_fuzz_unread_stray_line_escalates() {
+    for seed in [0xf3029_u64, 0xf302c, 0xf3092, 0xf4061, 0xf400d] {
+        let mut log = Vec::new();
+        if let Err(f) = sync_trial_full(seed, 40, &mut log) {
+            // Other unknowns of these seeds (see the report) are not this.
+            assert!(
+                !f.detail.contains("did not produce its block"),
+                "0x{seed:x}: {:?} in {:?}\n{}\n{}",
+                f.kind,
+                f.files,
+                f.detail,
+                log.join("\n")
+            );
+        }
+    }
 }
 
 #[test]

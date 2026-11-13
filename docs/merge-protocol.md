@@ -310,7 +310,11 @@ such a line is alive in the frontmatter and a resolution would be built,
 the frontmatter escalates instead; when the lines it does read already
 equal the result, nothing is built and the line stays
 (`field_resolution_escalates_unparsed_line`,
-`unparsed_line_recorded_after_a_field_merge_survives`).
+`unparsed_line_recorded_after_a_field_merge_survives`). That holds for
+such a line a conflict draws after the closing brace too, as for field
+lines there (before, it was left out: the resolution was built around it,
+drew a conflict with it, failed its own check, and every pull and push of
+the store errored; `cli/tests/sync_merge.rs::full_fuzz_unread_stray_line_escalates`).
 
 ## Comments
 

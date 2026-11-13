@@ -604,10 +604,13 @@ pub(crate) fn build(
     let mut region: Vec<&Item> = items[region_start..frame.close].iter().collect();
     let mut stray = 0;
     // Field lines a conflict renders after the closing brace belong to the
-    // region too, wherever they land, if they sat in the frontmatter.
+    // region too, wherever they land, if they sat in the frontmatter. So do
+    // lines this resolver does not read (it escalates them below): left
+    // out, a resolution was built around one and drew a conflict with it
+    // (CLI full fuzz, review second pass).
     for it in &items[frame.close + 1..] {
         if let Item::Line(l) = it {
-            if l.depth > 0 && parse(&l.text).is_some() {
+            if l.depth > 0 && !l.text.trim().is_empty() {
                 let owner = view.ext(l.v.change)?;
                 if let Some(owner) = owner {
                     if frame.holds(view, owner, l.start.0.as_u64())? {
