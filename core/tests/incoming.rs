@@ -479,3 +479,76 @@ fn repair_does_not_overwrite_a_file_edited_after_the_crash() {
     assert_eq!(rs[1].read(PATH), edited, "the repair overwrote the edit");
     assert!(!rs[1].root.join(".pijul/runes-applying").exists());
 }
+
+/// Review H3: a rune renamed on two replicas, with a body edit on one, is
+/// in a name conflict on a third that receives both. It is not placed (its
+/// name is not settled), but its file holds the new text under the name it
+/// has, so the next commit records nothing and no incoming edit is
+/// reverted.
+#[test]
+fn unplaced_name_conflict_is_not_reverted_by_commit() {
+    let rs = stores("unplaced", 3);
+    let rename = |r: &Replica, to: &str, secs: i64| {
+        {
+            let lock = r.engine.lock_write().unwrap();
+            r.engine
+                .move_path(&lock, Path::new(QUIET), Path::new(to))
+                .unwrap();
+        }
+        let text = r
+            .read(to)
+            .replace("Text of q.", "Text of q, edited by them.");
+        r.write(to, &text, &r.name, secs);
+    };
+    rename(&rs[1], "rn/0bc/q--one.md", T0 + 1);
+    rename(&rs[2], "rn/0bc/q--two.md", T0 + 2);
+    let to = &rs[3];
+    incoming(to, &rs[1]);
+    let out = incoming(to, &rs[2]);
+    assert!(
+        out.unplaced
+            .iter()
+            .any(|(_, why)| why.contains("name conflict")),
+        "{:?}",
+        out.unplaced
+    );
+    let changed = to.engine.changed_paths().unwrap();
+    assert!(changed.is_empty(), "a commit would record {changed:?}");
+    let on_disk: Vec<String> = disk(&to.root)
+        .into_iter()
+        .filter(|(p, _)| p.starts_with("rn/0bc/q--"))
+        .map(|(_, b)| String::from_utf8(b).unwrap())
+        .collect();
+    assert_eq!(on_disk.len(), 1, "{on_disk:?}");
+    assert!(on_disk[0].contains("edited by them"), "{}", on_disk[0]);
+}
+
+/// Review H4: an apply whose working-copy update fails on every try (here
+/// a persistent injected failure) does not wedge the store: later write
+/// locks succeed and record edits of other runes; the update is retried
+/// and finished once it can be.
+#[test]
+fn repair_error_does_not_wedge_the_store() {
+    let rs = stores("wedge", 2);
+    origin_changes(&rs[0]);
+    testing::fail_at(Some("incoming-plan"));
+    let err = {
+        let lock = rs[1].engine.lock_write().unwrap();
+        let hashes = testing::missing(&rs[1].engine, &rs[0].engine).unwrap();
+        testing::copy_changes(&rs[1].engine, &rs[0].engine, &hashes).unwrap();
+        merge::apply_incoming(&rs[1].engine, &lock, &hashes)
+    };
+    assert!(err.is_err());
+    // Still failing: a write on an untouched rune goes through.
+    let text = rs[1]
+        .read(QUIET)
+        .replace("Text of q.", "Text of q, edited.");
+    rs[1].write(QUIET, &text, "r1", T0 + 20);
+    assert!(rs[1].recorded(QUIET).contains("edited"));
+    testing::fail_at(None);
+    // Once it can, the next write lock finishes the update.
+    drop(rs[1].engine.lock_write().unwrap());
+    incoming(&rs[2], &rs[0]);
+    assert_eq!(rs[1].read(PATH), rs[2].read(PATH));
+    assert!(rs[1].root.join(NEW_FAR).is_file());
+}

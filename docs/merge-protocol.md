@@ -145,8 +145,12 @@ batch folds drafts again. A crash between the two (crash point
 - **Placement.** Files the changes touched are found from their hunks. A
   new or moved file is written at the path Pijul's tree gives its vertex,
   without a full output of the store; deletions remove the file. A file
-  whose name is in conflict (two alive names) is not placed and is listed
-  in `Incoming::unplaced`. `direct_placement_matches_full_output` checks
+  whose name is in conflict (two alive names) keeps the name it has on
+  disk and is listed in `Incoming::unplaced`, but takes its new text there
+  (a draft of it is folded there), so the next commit records nothing
+  rather than the old text over the incoming edits (review H3,
+  `unplaced_name_conflict_is_not_reverted_by_commit`). A new file whose
+  name is in conflict is not written. `direct_placement_matches_full_output` checks
   the result against Pijul's own output for adds, moves, deletes and a new
   bucket directory.
 - **Drafts.** A touched file whose disk text differs from what was recorded
@@ -169,7 +173,11 @@ batch folds drafts again. A crash between the two (crash point
   old file is then kept too, and an untracked file at a move's new name is
   never overwritten. When a plan is done the marker goes first, then the
   plan, so a crash between them never plans the batch twice (crash point
-  `incoming-between-finish`).
+  `incoming-between-finish`). A batch whose update fails on every try (an
+  error that recurs) does not stop writes: the write lock prints a
+  warning, keeps the marker, and lets the command go on; every later
+  write lock retries it (review H4, `repair_error_does_not_wedge_the_store`).
+  Until it succeeds, the files it touched may not show the changes.
 - **Amended changes are refused.** A change that replaces earlier changes
   (Pijul's `replaces` chain) is rejected before it is applied, with nothing
   written: rewriting history would let a replica drop a change another

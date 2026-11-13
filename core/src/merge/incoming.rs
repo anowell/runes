@@ -702,12 +702,27 @@ fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
                 || new_text.get(&t.v).is_some_and(|n| n.as_bytes() == b)
         };
         let draft = bytes.as_deref().filter(|b| !is_known(b));
-        match (&t.old, &t.new) {
-            (_, Some(new)) if t.name_conflict => {
-                plan.out
-                    .unplaced
-                    .push((PathBuf::from(new), "a name conflict".into()));
-            }
+        // A name conflict (two alive names) is not settled here: the file
+        // stays under the name it has, but takes the new text there (or
+        // its draft is folded there), so nothing later records the old
+        // text back over the incoming edits (review H3).
+        let new_path = if t.name_conflict {
+            let Some(old) = &t.old else {
+                plan.out.unplaced.push((
+                    PathBuf::from(t.new.clone().unwrap_or_default()),
+                    "a name conflict".into(),
+                ));
+                continue;
+            };
+            plan.out.unplaced.push((
+                PathBuf::from(old),
+                "a name conflict (its text is written under its current name)".into(),
+            ));
+            Some(old)
+        } else {
+            t.new.as_ref()
+        };
+        match (t.old.as_ref(), new_path) {
             (None, None) => {}
             (Some(old), None) => {
                 // Deleted by the changes.
