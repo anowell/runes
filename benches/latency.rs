@@ -121,6 +121,9 @@ fn run() -> Result<bool, String> {
     ])?;
     // Steady state has a built cache: a store in use always has one.
     bench.runes(&["list", "--all"])?;
+    if args.only.is_empty() || args.only.iter().any(|o| scenarios::restores(o)) {
+        bench.snapshot()?;
+    }
 
     let mut outcomes = BTreeMap::new();
     for name in NAMES {
@@ -147,7 +150,7 @@ fn run() -> Result<bool, String> {
         }
         outcomes.insert(name.to_string(), outcome);
         if scenarios::mutates(name) {
-            bench.reset()?;
+            bench.reset(name)?;
         }
     }
 

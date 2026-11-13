@@ -89,6 +89,14 @@ pub fn mutates(name: &str) -> bool {
     )
 }
 
+/// Scenarios after which the store is restored rather than committed:
+/// `bulk.1000` records 1000 changes per run (33k at 33 runs), which would
+/// leave every later scenario on a store of several times the tier's
+/// changes (the cold rebuild reads one header per change).
+pub fn restores(name: &str) -> bool {
+    name == "bulk.1000"
+}
+
 /// Untimed work before each run.
 enum Prep {
     None,
@@ -502,10 +510,30 @@ impl Bench {
     }
 
     /// Back to the steady state after a mutating scenario: record whatever
-    /// it left unrecorded and age every rune's mtime.
-    pub fn reset(&self) -> Result<(), String> {
-        self.runes(&["commit", "--store", STORE_NAME])?;
-        age_runes(&self.store).map(|_| ())
+    /// it left unrecorded and age every rune's mtime. A scenario that
+    /// records thousands of changes ([`restores`]) gets the store as it was
+    /// before any scenario ran, so later scenarios measure the tier's store
+    /// and not one grown by it.
+    pub fn reset(&self, name: &str) -> Result<(), String> {
+        if !restores(name) {
+            self.runes(&["commit", "--store", STORE_NAME])?;
+            return age_runes(&self.store).map(|_| ());
+        }
+        fs::remove_dir_all(&self.store).map_err(|e| format!("drop store: {e}"))?;
+        copy_tree(&self.steady(), &self.store).map_err(|e| format!("restore store: {e}"))?;
+        age_runes(&self.store)?;
+        self.prepare(&Prep::DropCache, 0)?;
+        self.runes(&["list", "--all"]).map(|_| ())
+    }
+
+    /// Keep a copy of the steady-state store for [`Bench::reset`].
+    pub fn snapshot(&self) -> Result<(), String> {
+        let _ = fs::remove_dir_all(self.steady());
+        copy_tree(&self.store, &self.steady()).map_err(|e| format!("snapshot store: {e}"))
+    }
+
+    fn steady(&self) -> PathBuf {
+        self.home.join("steady-store")
     }
 
     /// Time `name`. A `gated` scenario always takes [`MEASURED_RUNS`] runs;
