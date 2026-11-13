@@ -107,6 +107,7 @@ fn run() -> Result<bool, String> {
         home: home.clone(),
         work,
         store,
+        fixture: built.store.clone(),
         spec: spec.clone(),
     };
     bench.runes(&["config", "set", "user.email", "bench@runes.dev", "--global"])?;

@@ -92,8 +92,8 @@ enum Prep {
     /// Record this many new runes, one change each, in the mirror
     /// (`true`) or in the store (`false`), after making sure of the mirror.
     Add(usize, bool),
-    /// Make sure of the mirror; remove the last run's clone and its store
-    /// definition, so `store clone` clones again.
+    /// Make sure of a copy of the fixture to clone from; remove the last
+    /// run's clone and its store definition, so `store clone` clones again.
     FreshClone,
     /// Delete the store's cache and set every rune's mtime to now (a
     /// checkout, clone or migration: files newer than their changes).
@@ -120,8 +120,10 @@ const MOVE_TO: &str = "{move-to}";
 /// many changes back in its own history.
 pub const REVISIONS_BACK: usize = 100;
 const REVISION: &str = "{revision}";
-/// Arguments standing in for the mirror's path and a clone's target.
+/// Arguments standing in for the mirror's path, a clone's source and a
+/// clone's target.
 const MIRROR: &str = "{mirror}";
+const CLONE_SOURCE: &str = "{clone-source}";
 const CLONE_TARGET: &str = "{clone}";
 const CLONE_NAME: &str = "bclone";
 
@@ -297,12 +299,13 @@ fn plan(name: &str, spec: &Spec) -> Plan {
             args: args(&["push"]),
             prep: Prep::Add(100, false),
         },
-        // A whole-store clone over a local path.
+        // A whole-store clone over a local path, of a copy of the fixture
+        // (so its size does not depend on the scenarios run before it).
         "clone" => Plan::Run {
             args: args(&[
                 "store",
                 "clone",
-                MIRROR,
+                CLONE_SOURCE,
                 "--name",
                 CLONE_NAME,
                 "--path",
@@ -324,6 +327,8 @@ pub struct Bench {
     pub home: PathBuf,
     pub work: PathBuf,
     pub store: PathBuf,
+    /// The tier's cached fixture store (never written).
+    pub fixture: PathBuf,
     pub spec: Spec,
 }
 
@@ -396,7 +401,11 @@ impl Bench {
             }
             Prep::Mirror => self.ensure_mirror(),
             Prep::FreshClone => {
-                self.ensure_mirror()?;
+                let source = self.clone_source();
+                if !source.exists() {
+                    copy_tree(&self.fixture, &source)
+                        .map_err(|e| format!("copy clone source: {e}"))?;
+                }
                 let target = self.clone_target();
                 if target.exists() {
                     fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
@@ -486,6 +495,7 @@ impl Bench {
                 // As a `file://` URL: the store's own `origin` names the
                 // bare path, and a URL a store has is pulled, not cloned.
                 MIRROR => format!("file://{}", self.mirror().display()),
+                CLONE_SOURCE => format!("file://{}", self.clone_source().display()),
                 CLONE_TARGET => self.clone_target().to_string_lossy().to_string(),
                 _ => a,
             })
@@ -564,6 +574,10 @@ impl Bench {
 impl Bench {
     fn mirror(&self) -> PathBuf {
         self.home.join("mirror")
+    }
+
+    fn clone_source(&self) -> PathBuf {
+        self.home.join("clone-source")
     }
 
     fn clone_target(&self) -> PathBuf {
