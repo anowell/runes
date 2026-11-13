@@ -77,6 +77,11 @@ pub trait Peer {
     fn lacks(&mut self, hashes: &[ChangeHash]) -> Result<Vec<ChangeHash>>;
     fn get(&mut self, hashes: &[ChangeHash]) -> Result<Vec<Vec<u8>>>;
     fn put(&mut self, changes: &[(ChangeHash, Vec<u8>)]) -> Result<PutReport>;
+    /// Whether the peer is its store's authority (said at `hello`): what
+    /// stays in conflict here is settled there once pushed.
+    fn authority(&self) -> bool {
+        false
+    }
     fn bye(&mut self) -> Result<()> {
         Ok(())
     }
@@ -225,7 +230,15 @@ pub struct Server {
     version: Option<u64>,
     /// `hello` created the store ([`ServeOptions::init`]).
     created: bool,
+    /// This replica is the store's authority: it settles what a push leaves
+    /// in conflict ([`crate::merge::settle_as_authority`]) and says so at
+    /// `hello`.
+    authority: bool,
 }
+
+/// A store whose engine directory (`engine::DOT_DIR`) holds this file is its store's authority when
+/// served ([`Server::authority`]).
+pub const AUTHORITY_MARKER: &str = "runes-authority";
 
 /// What a read-only server tells a peer that pushes.
 pub const READ_ONLY: &str =
@@ -281,7 +294,22 @@ impl Server {
             options,
             version: None,
             created: false,
+            authority: false,
         }
+    }
+
+    /// Serve as the store's authority (also when the store holds
+    /// [`AUTHORITY_MARKER`]): what a push leaves in conflict is settled
+    /// here, and `hello` tells the peer. Only one replica of a store may.
+    pub fn with_authority(mut self, on: bool) -> Self {
+        self.authority = on;
+        self
+    }
+
+    /// Whether this session serves the store's authority (known after
+    /// `hello`).
+    pub fn is_authority(&self) -> bool {
+        self.authority
     }
 
     pub fn greeted(&self) -> bool {
@@ -361,6 +389,7 @@ impl Server {
                 ));
             }
         }
+        self.authority |= engine.raw_dot_dir().join(AUTHORITY_MARKER).is_file();
         self.engine = Some(engine);
         self.version = Some(version);
         self.created = created;
@@ -440,10 +469,22 @@ impl Server {
                 receive_batch_with(engine, changes, &ctx, policy.as_ref())?
             }
         };
+        let conflicts = if self.authority && !out.conflicts.is_empty() {
+            let lock = engine.lock_write()?;
+            crate::merge::settle_as_authority(engine, &lock, &out.conflicts)?;
+            drop(lock);
+            let standing = engine.standing_conflicts()?;
+            out.conflicts
+                .into_iter()
+                .filter(|p| standing.contains(p))
+                .collect()
+        } else {
+            out.conflicts
+        };
         Ok(PutReport {
             applied: out.applied.applied,
             paths: out.applied.paths,
-            conflicts: out.conflicts,
+            conflicts,
             drafts_kept: out.applied.drafts_kept,
             signatures: out.signatures,
             state: engine.channel_position()?.state,
@@ -490,6 +531,9 @@ impl Peer for Server {
     }
     fn put(&mut self, changes: &[(ChangeHash, Vec<u8>)]) -> Result<PutReport> {
         Server::put(self, changes)
+    }
+    fn authority(&self) -> bool {
+        self.authority
     }
 }
 

@@ -1836,3 +1836,122 @@ fn move_and_a_recorded_odd_field_line_merge() {
         }
     }
 }
+
+// --- an authority hub (rn-zzo) ----------------------------------------------
+
+/// Make the hub its store's authority (`exchange::AUTHORITY_MARKER`).
+fn make_authority(hub: &Machine) {
+    fs::write(
+        hub.store()
+            .join(".pijul")
+            .join(runes_core::exchange::AUTHORITY_MARKER),
+        "",
+    )
+    .unwrap();
+}
+
+#[test]
+fn authority_hub_settles_a_prose_conflict_within_one_sync() {
+    let (hub, ms, id) = network("sm-auth-prose", 2);
+    make_authority(&hub);
+    ms[0].write(&id, "The plan is unchanged.", "The plan is A.", false);
+    ms[1].write(&id, "The plan is unchanged.", "The plan is B.", false);
+    let (code, v) = ms[0].sync();
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["authority"], true, "{v}");
+    // r1 pulls A (its own resolver leaves the prose conflict), pushes B,
+    // the hub settles (B is later), and the same sync brings that back.
+    let (code, v) = ms[1].sync();
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["pending"], serde_json::json!([]), "{v}");
+    assert_eq!(v["conflicts"], serde_json::json!([]), "{v}");
+    assert_eq!(v["merge"]["conflicts"], serde_json::json!([]), "{v}");
+    let reports = sync_until_quiet(&ms, &[0, 1]);
+    assert!(reports.iter().all(|(_, code, _)| *code == 0), "{reports:?}");
+    let text = ms[0].read(&id);
+    assert!(!has_markers(&text), "{text}");
+    assert!(
+        text.contains("The plan is B.") && !text.contains("The plan is A."),
+        "{text}"
+    );
+    assert_converged(&hub, &ms);
+    assert_second_sync_is_noop(&ms);
+    // The losing side is findable: in `show --json` and in `log --json`.
+    let show = ms[0].json(&["show", &format!("s:{id}")]);
+    let superseded = show["superseded"].as_array().unwrap();
+    assert_eq!(superseded.len(), 1, "{show}");
+    assert_eq!(superseded[0]["text"], "The plan is A.\n", "{show}");
+    let resolution = superseded[0]["resolution"].as_str().unwrap();
+    let log = ms[1].json(&["log", &format!("s:{id}")]);
+    let entry = log["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["revision"] == resolution)
+        .unwrap_or_else(|| panic!("{resolution} not in {log}"));
+    assert_eq!(entry["superseded"], show["superseded"], "{log}");
+    assert!(log["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["revision"] != resolution)
+        .all(|e| e["superseded"] == serde_json::json!([])));
+}
+
+#[test]
+fn without_an_authority_a_prose_conflict_still_exits_3() {
+    let (_hub, ms, id) = network("sm-auth-none", 2);
+    ms[0].write(&id, "The plan is unchanged.", "The plan is A.", false);
+    ms[1].write(&id, "The plan is unchanged.", "The plan is B.", false);
+    ms[0].sync();
+    let (code, v) = ms[1].sync();
+    assert_eq!(code, 3, "{v}");
+    assert_eq!(v["authority"], false, "{v}");
+    assert_eq!(v["pending"], serde_json::json!([]), "{v}");
+    assert!(v["conflicts"].to_string().contains(&id), "{v}");
+}
+
+#[test]
+fn awaiting_hub_a_pulled_conflict_is_pending_and_the_rune_stays_editable() {
+    let (hub, ms, id) = network("sm-auth-pending", 2);
+    make_authority(&hub);
+    ms[0].write(&id, "The plan is unchanged.", "The plan is A.", false);
+    ms[1].write(&id, "The plan is unchanged.", "The plan is B.", false);
+    ms[0].sync();
+    // A pull alone: r1's conflict waits for the hub.
+    let out = ms[1].run(&["pull", "--store", "s", "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert!(v["pending"].to_string().contains(&id), "{v}");
+    assert_eq!(v["conflicts"], serde_json::json!([]), "{v}");
+    // Reads and edits work meanwhile, on the conflicted file as drawn.
+    let show = ms[1].json(&["show", &format!("s:{id}")]);
+    assert_eq!(show["conflict"], "markers", "{show}");
+    ms[1].ok(&[
+        "edit",
+        &format!("s:{id}"),
+        "--title",
+        "Renamed",
+        "-m",
+        "retitle",
+    ]);
+    ms[1].ok(&["comment", &format!("s:{id}"), "-m", "meanwhile"]);
+    // The next sync pushes them; the hub settles, and all converge.
+    let (code, v) = ms[1].sync();
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["pending"], serde_json::json!([]), "{v}");
+    let reports = sync_until_quiet(&ms, &[1, 0]);
+    assert!(reports.iter().all(|(_, code, _)| *code == 0), "{reports:?}");
+    assert_converged(&hub, &ms);
+    let text = ms[0].read(&id);
+    assert!(!has_markers(&text), "{text}");
+    assert!(
+        text.contains("# Renamed") && text.contains("meanwhile"),
+        "{text}"
+    );
+    assert!(
+        text.contains("The plan is B.") && !text.contains("The plan is A."),
+        "{text}"
+    );
+    assert_second_sync_is_noop(&ms);
+}

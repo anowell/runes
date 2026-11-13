@@ -387,6 +387,9 @@ impl Peer for SshPeer {
         let r = self.wire.put(changes);
         self.check(r)
     }
+    fn authority(&self) -> bool {
+        self.wire.authority()
+    }
     fn bye(&mut self) -> Result<()> {
         let r = self.wire.bye();
         let r = self.check(r);

@@ -433,10 +433,11 @@ fn handle(
                 None => None,
             };
             let (version, id) = server.hello(lo, hi, id.as_ref())?;
-            (
-                json!({"version": version, "versions": [PROTOCOL_MIN, PROTOCOL_MAX], "store": id.to_text()}),
-                vec![],
-            )
+            let mut reply = json!({"version": version, "versions": [PROTOCOL_MIN, PROTOCOL_MAX], "store": id.to_text()});
+            if server.is_authority() {
+                reply["authority"] = json!(true);
+            }
+            (reply, vec![])
         }
         "state" => {
             let pos = server.state()?;
@@ -544,6 +545,8 @@ pub struct Wire<R: FrameRead, W: Write> {
     w: W,
     /// Change bytes this session may still receive.
     budget: u64,
+    /// The peer said at `hello` it is its store's authority.
+    authority: bool,
 }
 
 impl<R: FrameRead, W: Write> Wire<R, W> {
@@ -552,6 +555,7 @@ impl<R: FrameRead, W: Write> Wire<R, W> {
             r,
             w,
             budget: session_bytes(),
+            authority: false,
         }
     }
 
@@ -589,8 +593,13 @@ impl<R: FrameRead, W: Write> Peer for Wire<R, W> {
                 "exchange: the peer chose protocol version {version}; this runes speaks {PROTOCOL_MIN} to {PROTOCOL_MAX}"
             )));
         }
+        self.authority = v.get("authority").and_then(Value::as_bool) == Some(true);
         StoreId::from_text(get_str(&v, "store")?)
             .ok_or_else(|| Error::new("exchange: bad store id from the peer"))
+    }
+
+    fn authority(&self) -> bool {
+        self.authority
     }
 
     fn state(&mut self) -> Result<LogPosition> {

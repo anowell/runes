@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 pub use authority::Superseded;
 pub use comments::comments_heading;
 pub(crate) use incoming::{abandon_apply, begin_apply, refuse_if_amended};
-pub use incoming::{after_apply, apply_incoming, repair, Incoming};
+pub use incoming::{after_apply, apply_incoming, repair, settle_as_authority, Incoming};
 pub use save::{save, Base, Edit, Saved, DRAFT_AUTHOR};
 
 /// Whether two renderings of a file are the same text: equal, or equal but

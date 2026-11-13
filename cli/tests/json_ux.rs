@@ -134,6 +134,7 @@ const SHOW_EXTRA: &[&str] = &[
     "updatedBy",
     "comments",
     "body",
+    "superseded",
 ];
 /// What pull, push and sync print (one object; a failure adds `error`).
 const EXCHANGE: &[&str] = &[
@@ -145,6 +146,8 @@ const EXCHANGE: &[&str] = &[
     "signed",
     "refused",
     "conflicts",
+    "pending",
+    "authority",
     "draftsKept",
     "signatureProblems",
     "repaired",
@@ -225,6 +228,7 @@ fn json_show() {
     );
     let v = s.json_ok(&["show", &b]);
     assert_eq!(keys(&v), with(SUMMARY, &[&["schema"], SHOW_EXTRA].concat()));
+    assert_eq!(v["superseded"], serde_json::json!([]));
     // The first and last change, attributed and with their signature state
     // (rn-zoy), in the shape `log` items use.
     for by in ["createdBy", "updatedBy"] {
@@ -327,9 +331,11 @@ fn json_log() {
                 "authors",
                 "verification",
                 "message",
-                "runes"
+                "runes",
+                "superseded"
             ])
         );
+        assert_eq!(item["superseded"], serde_json::json!([]));
         assert_eq!(
             item["authors"],
             serde_json::json!([{"name": "Test User", "email": "test@runes.dev"}])

@@ -237,6 +237,30 @@ pub fn log_entry(
     out
 }
 
+/// Text an authority resolution removed (`log --json`'s and `show
+/// --json`'s `superseded`): `{resolution, revision, text}`, `revision`
+/// being the change that wrote `text` (docs/merge-protocol.md, Authority
+/// resolutions).
+pub fn superseded(resolution: &str, items: &[crate::merge::Superseded]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|s| {
+            json!({
+                "resolution": resolution,
+                "revision": s.change.to_string(),
+                "text": s.text,
+            })
+        })
+        .collect()
+}
+
+/// Whether `message` names an authority resolution: the changes whose
+/// [`crate::merge::superseded`] record can be non-empty. A cheap filter;
+/// the record itself also checks the author.
+pub fn is_authority_resolution(message: &str) -> bool {
+    message.starts_with("runes: resolve authority ")
+}
+
 /// Where the shapes read other runes and changes from: a [`Store`] (the
 /// [`index`] module's functions, which keep one index per store per thread:
 /// the CLI), or an [`Index`] the caller owns (a server's threads).

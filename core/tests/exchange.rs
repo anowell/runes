@@ -1672,3 +1672,23 @@ fn a_store_has_no_dot_pijul_and_a_legacy_one_is_named() {
     );
     fs::remove_dir_all(&target).unwrap();
 }
+
+/// An authority says so at `hello` (explicitly, or from the store's
+/// marker), and a wire client reads it; any other server says nothing.
+#[test]
+fn hello_advertises_an_authority() {
+    let (a, _) = pair("authority-hello");
+    let (_, frames) = session(&a, hello(&store_id(7)));
+    assert!(frames[0].get("authority").is_none(), "{}", frames[0]);
+    let mut server = a.server().with_authority(true);
+    let mut out = Vec::new();
+    wire::serve(&mut server, &mut Cursor::new(hello(&store_id(7))), &mut out).unwrap();
+    let mut wire = Wire::new(Cursor::new(out), Vec::new());
+    assert!(!wire.authority());
+    wire.hello(Some(&store_id(7))).unwrap();
+    assert!(wire.authority());
+    fs::write(a.root.join(runes_core::engine::DOT_DIR).join(exchange::AUTHORITY_MARKER), "").unwrap();
+    let mut server = a.server();
+    Peer::hello(&mut server, Some(&store_id(7))).unwrap();
+    assert!(Peer::authority(&server));
+}

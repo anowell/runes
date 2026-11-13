@@ -1,6 +1,9 @@
 //! `runes pull`, `push`, `sync`, `store clone|publish|remote` and the hidden
 //! `serve --stdio` (rn-esd). Exit codes for pull, push and sync: 0 done and
-//! clean; 3 done, with conflicts left (here, or reported by the remote);
+//! clean; 3 done, with conflicts left (here, or reported by the remote),
+//! unless the remote is its store's authority (it says so at `hello`):
+//! then 0, the conflicts listed as `pending` (awaiting hub), and a sync
+//! that pushed pulls again to bring the authority's resolutions back;
 //! 1 failure (the report says what did succeed), or, when the cause can be
 //! told: 4 the remote cannot be reached (ssh failed or got no answer, or
 //! no store at its path; error code `unreachable`, or `host-key` when ssh
@@ -97,6 +100,10 @@ struct Report {
     resolutions: usize,
     /// Conflicts merge left in what was pulled, with their prompts.
     merge_conflicts: Vec<Conflict>,
+    /// The remote said it is its store's authority: what stays in conflict
+    /// here is settled there, so it is reported as `pending`, not as
+    /// conflicts.
+    authority: bool,
     errors: Vec<String>,
 }
 
@@ -110,7 +117,9 @@ impl Report {
             "pulled": self.pulled,
             "pushed": self.pushed,
             "signed": self.signed,
-            "conflicts": self.conflicts,
+            "conflicts": if self.authority { &[][..] } else { &self.conflicts[..] },
+            "pending": if self.authority { &self.conflicts[..] } else { &[][..] },
+            "authority": self.authority,
             "draftsKept": self.drafts,
             "signatureProblems": self.signatures,
             "refused": self.refused,
@@ -157,7 +166,11 @@ impl Report {
             );
         }
         for id in &self.conflicts {
-            println!("conflict: {id}");
+            if self.authority {
+                println!("awaiting hub: {id} (the remote settles it; your side stays editable)");
+            } else {
+                println!("conflict: {id}");
+            }
         }
         for id in &self.drafts {
             println!(
@@ -185,7 +198,7 @@ impl Report {
     fn exit_code(&self) -> i32 {
         if let Some(e) = self.errors.first() {
             error_kind(e).1
-        } else if !self.conflicts.is_empty() {
+        } else if !self.conflicts.is_empty() && !self.authority {
             EXIT_CONFLICTS
         } else {
             0
@@ -264,6 +277,7 @@ fn do_pull(store: &Store, url: &str, remote: &str, report: &mut Report) -> Resul
         repaired,
         outcome,
     } = exchange::pull(&engine, peer.as_mut(), remote)?;
+    report.authority |= peer.authority();
     report.pulled += fetched;
     report.repaired += repaired;
     // The index read the damaged files as they were (no authors, no time);
@@ -307,6 +321,7 @@ fn do_push(store: &Store, url: &str, remote: &str, init: bool, report: &mut Repo
         signed,
         report: put,
     } = exchange::push(&engine, peer.as_mut(), remote, key.as_ref())?;
+    report.authority |= peer.authority();
     report.pushed += sent.len();
     report.signed += signed.len();
     report.conflicts.extend(labels(&put.conflicts));
@@ -355,13 +370,35 @@ fn exchange_with(
         }
     }
     if matches!(direction, Direction::Push | Direction::Both) && report.errors.is_empty() {
+        let before = report.pushed;
         if let Err(e) = do_push(&store, &url, &name, false, report) {
             report.errors.push(format!("push: {e}"));
+        }
+        // An authority settled what was pushed: its resolutions come back
+        // in the same sync.
+        if direction == Direction::Both
+            && report.authority
+            && report.pushed > before
+            && report.errors.is_empty()
+        {
+            // What the hub left stands here too once pulled: the list is
+            // read again below.
+            report.conflicts.clear();
+            if let Err(e) = do_pull(&store, &url, &name, report) {
+                report.errors.push(format!("pull: {e}"));
+            }
         }
     }
     // Conflicts that stand here, whichever exchange made them.
     if let Ok(standing) = engine_for(&store).and_then(|e| e.standing_conflicts()) {
         report.conflicts.extend(labels(&standing));
+        // Under an authority, a prompt to resolve by hand is shown only for
+        // what still stands (it settled the rest).
+        if report.authority {
+            report
+                .merge_conflicts
+                .retain(|c| standing.contains(&c.path));
+        }
     }
     report.conflicts.sort();
     report.conflicts.dedup();

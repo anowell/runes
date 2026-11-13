@@ -3859,8 +3859,49 @@ fn print_show_json(store: &Store, rel: &Path, doc: &RuneDoc, at: Option<ChangeHa
             paths: runes_core::view::Paths::Absolute,
         },
     )?;
+    let mut detail = detail;
+    detail["superseded"] = serde_json::json!(rune_superseded(store, rel, at)?);
     output::object(detail);
     Ok(())
+}
+
+/// The text the authority resolutions in the rune's history (up to `at`,
+/// when given) removed, oldest resolution first ([`runes_core::view::superseded`]).
+fn rune_superseded(
+    store: &Store,
+    rel: &Path,
+    at: Option<ChangeHash>,
+) -> Result<Vec<serde_json::Value>> {
+    let engine = engine_for(store)?;
+    let mut resolutions: Vec<(i64, String)> = match at {
+        Some(hash) => engine
+            .history_at(rel, hash, usize::MAX)?
+            .into_iter()
+            .filter(|info| runes_core::view::is_authority_resolution(&info.message))
+            .map(|info| (info.timestamp, info.hash.to_string()))
+            .collect(),
+        None => cache::file_history(store, rel, usize::MAX)?
+            .into_iter()
+            .filter(|e| runes_core::view::is_authority_resolution(&e.message))
+            .map(|e| (e.timestamp, e.hash))
+            .collect(),
+    };
+    resolutions.sort();
+    let mut out = Vec::new();
+    for (_, revision) in resolutions {
+        out.extend(change_superseded(&engine, &revision)?);
+    }
+    Ok(out)
+}
+
+/// [`runes_core::view::superseded`] of one change; empty unless it is an
+/// authority resolution.
+fn change_superseded(engine: &Engine, revision: &str) -> Result<Vec<serde_json::Value>> {
+    let Some(hash) = ChangeHash::parse(revision) else {
+        return Ok(Vec::new());
+    };
+    let items = runes_core::merge::superseded(engine, hash)?;
+    Ok(runes_core::view::superseded(revision, &items))
 }
 
 /// The rune's first and last recorded change (at `at`, when given), with
@@ -5863,11 +5904,12 @@ fn collect_log_entries(
 }
 
 /// `log --json`: the envelope of one item per commit, `limit` as asked.
-fn print_log_entries_json(entries: &[MatchedEntry], limit: usize) {
+fn print_log_entries_json(store: &Store, entries: &[MatchedEntry], limit: usize) -> Result<()> {
+    let engine = engine_for(store)?;
     let items: Vec<_> = entries
         .iter()
         .map(|entry| {
-            runes_core::view::log_entry(
+            let mut item = runes_core::view::log_entry(
                 &entry.revision,
                 entry.timestamp,
                 &runes_core::authorship::Attribution {
@@ -5878,11 +5920,20 @@ fn print_log_entries_json(entries: &[MatchedEntry], limit: usize) {
                 entry.verification.get(),
                 &entry.description,
                 &entry.rune_ids,
-            )
+            );
+            item["superseded"] = serde_json::json!(if runes_core::view::is_authority_resolution(
+                &entry.description
+            ) {
+                change_superseded(&engine, &entry.revision)?
+            } else {
+                Vec::new()
+            });
+            Ok(item)
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let total = items.len();
     output::items(items, total, 0, Some(limit));
+    Ok(())
 }
 
 fn format_log_entries(
@@ -6097,7 +6148,7 @@ fn run_log(args: LogArgs) -> Result<()> {
         limit,
     )?;
     if json {
-        print_log_entries_json(&entries, limit);
+        print_log_entries_json(&store, &entries, limit)?;
     } else {
         let display = user_display(&user_cfg, &store)?;
         let output = format_log_entries(

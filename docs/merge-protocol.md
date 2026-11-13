@@ -528,6 +528,80 @@ rune's: `File <path> has N conflict(s). It is not a rune...`, resolved by
 editing it and running `runes commit --store <store>`
 (`a_non_rune_conflict_prompt_names_the_file`).
 
+## Authority resolutions (v1, rn-zzo)
+
+A store may have one authority: the replica that settles what clients
+cannot settle deterministically (user decision 2026-11-13). A served store
+is its authority when its `.pijul` holds `runes-authority`
+(`exchange::AUTHORITY_MARKER`), or when the embedding server builds its
+`Server` `with_authority(true)`. It says so at `hello`, and after every
+`put` it runs `merge::settle_as_authority` on the files the batch left in
+conflict. Its changes are authored `runes`, like every resolution, with
+the kinds `authority` and `dep-cycle` (`runes: resolve authority v1`), and
+are rebuilt and verified like the others; clients never build them
+(`clients_never_build_authority_resolutions`). It runs only where the
+field and comment resolvers built nothing, on the canonical replay.
+
+Rules, per conflict, by the ladder (dependency, then time, then the lower
+hash) unless said otherwise:
+
+- **Prose block, title.** The later side stays; the others are deleted.
+  Two insertions at one spot count as one block. Decided.
+- **First comments.** Every side holding the `## Comments` heading stays,
+  in history order: the first whole, the others from after their heading,
+  joined by `---`. A side whose first line is already in the comments
+  stays. A text side without the heading loses to a later text side.
+- **Deletion conflicts.** Per line: deleted when the latest deletion by a
+  person is later than every side keeping it, kept otherwise. A
+  deletion by `runes` never counts; a comment line is never deleted.
+- **A side with a conflict inside it, or a span in the comments** is
+  rewritten as drawn (one new vertex). Its lines are then authored
+  `runes`, so comment credit for them moves (Decided).
+- **Dependency cycles** (after the text is settled, across the runes the
+  batch touched): the `dep` line added last, in the canonical order of the
+  cycle members' histories, is dropped (`dep-cycle` kind). The field
+  resolver counts such a drop as a removal, so a later field merge does
+  not add the edge back.
+- **Dangling references** (a `dep` on a tombstoned or missing rune) are
+  kept and listed in `Report::dangling`.
+
+The text a resolution deletes, by the change that wrote it, is its
+*superseded* record (`merge::superseded`): read from the resolution alone,
+so every replica holding it lists the same. `show --json` lists the
+rune's records as `superseded: [{resolution, revision, text}]` (oldest
+resolution first), and `log --json` gives each item the same key (empty
+unless the item is an authority resolution).
+
+Clients. `sync` with an authority remote pulls, pushes, and when it pushed
+pulls again, so the authority's resolutions arrive in the same sync. What
+still stands in conflict is reported as `pending` (awaiting hub), not as
+`conflicts`, with exit 0; `merge.conflicts` keeps only prompts for files
+still in conflict. Meanwhile the conflicted rune stays readable (`show`
+draws it with markers, `conflict: "markers"`) and editable: `edit` and
+`comment` record on top of it, and the authority settles the result.
+
+Shown:
+`core/tests/authority.rs` (later prose side wins and is superseded; same
+result in both push orders; concurrent titles; two first comments, also
+with a later comment; edit against delete; a resolution racing client
+edits settles the next round; the rn-c3w bug 1–3 shapes settle through
+the hub; dependency cycle drops the later edge; dangling reference kept),
+`cli/tests/sync_merge.rs` (`authority_hub_settles_a_prose_conflict_within_one_sync`,
+`awaiting_hub_a_pulled_conflict_is_pending_and_the_rune_stays_editable`,
+`without_an_authority_a_prose_conflict_still_exits_3`),
+`core/tests/exchange.rs::hello_advertises_an_authority`, and the replica
+fuzz's authority topology (`RUNES_FUZZ_TOPOLOGY=authority`,
+`replica_fuzz_authority`: replica 0 is the hub, clients sync only with it
+and nobody resolves by hand; the hub must be clean after every push).
+
+Decided: the authority signs nothing (its changes are rebuildable); the
+protocol stays v1 with new kinds; one authority per store, never checked.
+
+Not shown: a dependency-cycle rebuild when other files in the replay form
+other cycles; the cost of the dangling scan on a large store; two
+authorities (they would conflict again); a client choosing its own side
+to show while awaiting the hub (it shows the conflict as drawn).
+
 ## Versions
 
 The message carries the protocol version. A replica never overrides a
@@ -617,5 +691,16 @@ Two runes made concurrently with the same id are both kept; the
   first comment of a rune both insert the `## Comments` heading; that is a
   prose conflict, reported alike on every replica, not a comment merge.
   Pinned by `cli/tests/sync_merge.rs::first_comments_made_concurrently_conflict_on_the_heading`.
+  An authority settles it (both comments stay).
+- **Under an authority.** Case 4 still draws by apply order: the
+  authority's canonical replay is clean, so it builds nothing, while a
+  client holding the same changes draws the zombie (pinned by
+  `core/tests/authority.rs::known_c3w_case4_still_draws_by_apply_order_through_the_hub`).
+  Case 7 still occurs (4 in a 10,000-trial authority soak). One soak
+  trial (0xa07504eb, 1 in 10,000, not classified) has every replica
+  agree while a fresh replay of the same changes draws a deletion
+  conflict around the comments, labelled by the authority's resolution:
+  the bug 1 shape, with the resolution recorded by `runes`, not a
+  person. Case 5 is not affected.
 - **pijul-core is pinned** (`=1.0.0-beta.26`, `engine_version_pinned`). An
   upgrade re-measures the fuzz baseline.

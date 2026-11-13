@@ -123,7 +123,7 @@ Every request is `{"op": "<name>", ...}`; the first must be `hello`.
 
 | op | request fields | reply | then |
 | --- | --- | --- | --- |
-| `hello` | `versions: [lo, hi]`, `store` (id text; absent when cloning) | `version`, `versions`, `store` | |
+| `hello` | `versions: [lo, hi]`, `store` (id text; absent when cloning) | `version`, `versions`, `store`, and `authority: true` from a store's authority (docs/merge-protocol.md, Authority resolutions) | |
 | `state` | | `changes` (log length), `state` (Merkle, base32) | |
 | `position` | `state` | `position`: the log position just after the change at which the channel had that state, or null | |
 | `log` | `from`, `limit` (≤ 10 000) | `hashes` (log order), `next`, `state` after the last listed, `done` | |
@@ -351,8 +351,8 @@ and for hand-edited fields under pulled field edits
 `--store` and `--remote` (default `origin`, else the only remote). With the
 global `--json` they print one object (docs/schema.md, JSON output):
 `{"schema": 1, "store", "remote", "pulled", "pushed", "signed",
-"conflicts": [ids], "draftsKept": [ids], "signatureProblems", "refused", "repaired",
-"merge"}`, where `merge` is null when nothing was pulled, else
+"conflicts": [ids], "pending": [ids], "authority", "draftsKept": [ids],
+"signatureProblems", "refused", "repaired", "merge"}`, where `merge` is null when nothing was pulled, else
 `{"merged", "draftKept", "resolutions", "conflicts": [{"area", "reason",
 "prompt"}]}` for the pull side;
 a failure adds `"error": {"code", "message"}` beside what did succeed, early
@@ -364,7 +364,9 @@ an apply left in conflict are noted in `.pijul-runes/runes-conflicts`, re-checke
 on every report, and dropped from that file at the next apply once resolved
 (`the_conflict_list_forgets_resolved_files`). Exit
 codes, with the error `code`: 0 done and clean; 3 done with conflicts left
-(no error); 1 `error`, any other failure; 4 `unreachable`, the remote cannot
+(no error), unless the remote is its store's authority: then the
+conflicts are listed as `pending` (awaiting hub), `conflicts` is empty and
+the exit is 0; 1 `error`, any other failure; 4 `unreachable`, the remote cannot
 be reached (ssh failed, exit 255, or connection refused; no answer within the
 idle timeout; or no store at a local path,
 `a_missing_local_remote_is_unreachable`), also exit 4 with code `host-key`
