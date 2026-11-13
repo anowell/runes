@@ -390,21 +390,37 @@ fn newer_protocol(hist: &History) -> Option<u32> {
 /// for fields), else why they stop.
 enum Pass {
     Built(ResolutionKind, Hash),
+    /// Built, not applied (`apply_built` false), with the block a field
+    /// resolution must produce.
+    Pending(ResolutionKind, Box<build::Built>, Option<String>),
     Stuck(BTreeMap<Area, String>),
+}
+
+/// Apply a pending resolution to `view`'s channel and check it there.
+fn settle(view: &View, path: &Path, file: &FileRef, pending: Pass) -> Result<Pass> {
+    match pending {
+        Pass::Pending(kind, mut b, want) => {
+            apply(view, &mut b)?;
+            if let Some(want) = want {
+                check_fields(view, file.v0, &want, path)?;
+            }
+            Ok(Pass::Built(kind, b.hash))
+        }
+        other => Ok(other),
+    }
 }
 
 fn pass(view: &View, path: &Path, file: &FileRef, apply_built: bool) -> Result<Pass> {
     let hist = History::read(view, file)?;
     let items = view.items(file.v0)?;
     let mut stuck = BTreeMap::new();
-    let done = |kind, mut b: Box<build::Built>, want: Option<String>| -> Result<Pass> {
+    let done = |kind, b: Box<build::Built>, want: Option<String>| -> Result<Pass> {
+        let pending = Pass::Pending(kind, b, want);
         if apply_built {
-            apply(view, &mut b)?;
-            if let Some(want) = want {
-                check_fields(view, file.v0, &want, path)?;
-            }
+            settle(view, path, file, pending)
+        } else {
+            Ok(pending)
         }
-        Ok(Pass::Built(kind, b.hash))
     };
     if mailmap::is_mailmap(path) {
         if let Outcome::Built(b, _) = mailmap::build(view, file, &hist, &items)? {
@@ -479,12 +495,14 @@ fn resolve_file(
         // order, its drawing is the replay's. Otherwise its drawing decides
         // only whether there is work: when the resolvers find nothing in
         // it, no replay is made.
+        let probe = pass(view, path, &file, false)?;
+        if matches!(&probe, Pass::Stuck(s) if s.is_empty()) {
+            return Ok((built, BTreeMap::new()));
+        }
         let touching: BTreeSet<Hash> = hist.nodes.iter().map(|n| n.hash).collect();
         let order = replay::order(view, touching.iter().copied())?;
         let step = if replay::applied_in_order(view, &order, &touching)? {
-            pass(view, path, &file, true)?
-        } else if matches!(pass(view, path, &file, false)?, Pass::Stuck(s) if s.is_empty()) {
-            return Ok((built, BTreeMap::new()));
+            settle(view, path, &file, probe)?
         } else {
             canonical_pass(view, path, &file, &order)?
         };
@@ -498,6 +516,7 @@ fn resolve_file(
                 built.push(h);
             }
             Pass::Stuck(stuck) => return Ok((built, stuck)),
+            Pass::Pending(..) => unreachable!("settled above"),
         }
     }
     Err(Error::new(format!(
