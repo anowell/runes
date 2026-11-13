@@ -250,8 +250,21 @@ fn builtin_views_help() -> String {
     help
 }
 
+/// `list --help` epilogue: the views, then what a listing sees of edits
+/// made outside runes (the index's freshness contract, docs/schema.md).
+fn list_help() -> String {
+    format!(
+        "{}\nFreshness: rows a listing returns are re-read when their file changed, so\n\
+         they never show stale fields, and are marked `*` when they differ from what\n\
+         was recorded. Filters match what runes last read: after editing a file\n\
+         directly, a filtered list can miss the rune (or still include it) until you\n\
+         `runes commit <id>` it or pass --fresh (--all always re-reads every file).\n",
+        builtin_views_help()
+    )
+}
+
 #[derive(Debug, Default, Parser)]
-#[command(after_help = builtin_views_help())]
+#[command(after_help = list_help())]
 struct ListArgs {
     /// Built-in view to apply (open, mine, all, closed)
     #[arg(value_name = "view")]
@@ -262,8 +275,9 @@ struct ListArgs {
     /// Filter by project (or store:project; empty string for all)
     #[arg(long)]
     project: Option<String>,
-    /// Show runes in any status (alias for the `all` view)
-    #[arg(long = "all", conflicts_with = "view")]
+    /// Every matching row, no page limit; without a view it also means the
+    /// `all` view (any status). Stats every file first, like --fresh.
+    #[arg(long = "all")]
     all: bool,
     /// Filter by kind (e.g. tasks, bugs, docs, decisions, milestones)
     #[arg(short = 'k', long = "kind")]
@@ -298,6 +312,19 @@ struct ListArgs {
     /// Output as JSON
     #[arg(long)]
     json: bool,
+    /// Rows per page (default 50)
+    #[arg(long, conflicts_with = "all")]
+    limit: Option<usize>,
+    /// Rows to skip before the page
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    /// Order: updated, created, id, title or status, optionally :asc or :desc
+    /// (default updated:desc; ties by id)
+    #[arg(long)]
+    sort: Option<String>,
+    /// Re-read every rune file first, so filters see edits made outside runes
+    #[arg(long)]
+    fresh: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -325,6 +352,21 @@ struct SearchArgs {
     /// Output as JSON
     #[arg(long)]
     json: bool,
+    /// Every match, no page limit (stats every file first, like --fresh)
+    #[arg(long = "all")]
+    all: bool,
+    /// Rows per page (default 50)
+    #[arg(long, conflicts_with = "all")]
+    limit: Option<usize>,
+    /// Rows to skip before the page
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    /// Order (default: relevance): updated, created, id, title or status, optionally :asc or :desc
+    #[arg(long)]
+    sort: Option<String>,
+    /// Re-read every rune file first, so filters see edits made outside runes
+    #[arg(long)]
+    fresh: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -544,6 +586,8 @@ fn main() {
     let result = handle_command(command);
     if std::env::var_os("RUNES_TEST_COUNT_OPENS").is_some() {
         eprintln!("engine-opens={}", engine::opens());
+        eprintln!("history-walks={}", engine::history_walks());
+        eprintln!("index-ingests={}", cache::ingests());
     }
     if let Err(err) = result {
         eprintln!("error: {err}");
@@ -666,16 +710,23 @@ fn rich_log(store: &Store, limit: usize) -> Result<Vec<LogEntry>> {
     }
 }
 
-/// The rune's own history, newest first (its path stands in for the files).
+/// The rune's own history, newest first (its path stands in for the files),
+/// from the index's history (it follows moves; no history walk).
 fn file_rich_log(store: &Store, rel_path: &Path, limit: usize) -> Result<Vec<LogEntry>> {
-    let entries = engine_for(store)?.history(rel_path, limit)?;
+    let entries = cache::file_history(store, rel_path, limit)?;
     let path = rel_path.display().to_string();
     Ok(entries
         .into_iter()
-        .map(|info| {
-            let mut entry = LogEntry::from_info(info);
-            entry.changed_files = vec![path.clone()];
-            entry
+        .map(|entry| {
+            let author = entry.authors.first().cloned().unwrap_or_default();
+            LogEntry {
+                revision: entry.hash,
+                timestamp: entry.timestamp,
+                author: author.name,
+                author_email: author.email,
+                description: entry.message,
+                changed_files: vec![path.clone()],
+            }
         })
         .collect())
 }
@@ -1068,7 +1119,19 @@ fn resolve_full_id(store: &Store, full_id: &str) -> Result<PathBuf> {
             return Ok(store.path.join(rel));
         }
     }
-    Ok(store.path.join(layout::resolve_one(&store.path, full_id)?))
+    match layout::resolve_one(&store.path, full_id) {
+        Ok(rel) => Ok(store.path.join(rel)),
+        Err(err) => {
+            // An old id the index saw renamed (rn-7up): follow it, and say so.
+            if let Ok(Some((new_id, rel))) = cache::renamed(store, full_id) {
+                if store.path.join(&rel).is_file() {
+                    eprintln!("note: {full_id} is now {new_id}");
+                    return Ok(store.path.join(rel));
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 /// A bare short id's file, in any project: from the cache, else from every
@@ -1714,17 +1777,6 @@ fn has_drifted(store: &Store, rel_path: &Path) -> bool {
     }
 }
 
-/// Whether the file was touched at or after `epoch_secs`.
-fn touched_since(store: &Store, rel_path: &Path, epoch_secs: i64) -> bool {
-    let Ok(mtime) = fs::metadata(store.path.join(rel_path)).and_then(|m| m.modified()) else {
-        return false;
-    };
-    let Ok(since_epoch) = mtime.duration_since(std::time::UNIX_EPOCH) else {
-        return false;
-    };
-    since_epoch.as_secs() as i64 >= epoch_secs
-}
-
 /// Nudge only about runes that are already in history but have drifted on disk.
 /// A never-committed draft is what `runes new` leaves behind by design, so
 /// warning about one would nag on every single list.
@@ -1744,12 +1796,12 @@ fn warn_modified(modified: &[&str]) {
     }
 }
 
-/// A rune with no timestamp never reached history, so it is a draft, not a
-/// modification — only the latter is worth a nudge.
-fn warn_if_modified(rows: &[cache::CacheRow], uncommitted_ids: &std::collections::HashSet<String>) {
+/// Nudge about runes that reached history and have edits not recorded
+/// yet; a draft is what `runes new` leaves by design, so it is not one.
+fn warn_if_modified(rows: &[cache::CacheRow]) {
     let modified: Vec<&str> = rows
         .iter()
-        .filter(|row| row.updated.is_some() && uncommitted_ids.contains(&row.id))
+        .filter(|row| row.modified)
         .map(|row| row.id.as_str())
         .collect();
     warn_modified(&modified);
@@ -2450,7 +2502,12 @@ fn run_list(args: ListArgs) -> Result<()> {
         blocked_by,
         blocks,
         json,
+        limit,
+        offset,
+        sort,
+        fresh,
     } = args;
+    let page = list_page(all, limit, offset, sort.as_deref(), fresh)?;
     let archived_mode = if archived {
         ArchivedMode::Only
     } else if with_archived {
@@ -2575,26 +2632,10 @@ fn run_list(args: ListArgs) -> Result<()> {
     }
     match list_kind {
         Some(ListKind::Rows(_)) | None => {
-            let mut rows = cache::query_cache(&store, &filters)?;
-            let uncommitted_ids = uncommitted_rune_ids(&store, &rows);
-            // Sort: uncommitted first, then by updated DESC (nulls last)
-            rows.sort_by(|a, b| {
-                let a_uncommitted = uncommitted_ids.contains(&a.id);
-                let b_uncommitted = uncommitted_ids.contains(&b.id);
-                match (a_uncommitted, b_uncommitted) {
-                    (true, false) => std::cmp::Ordering::Less,
-                    (false, true) => std::cmp::Ordering::Greater,
-                    _ => match (b.updated, a.updated) {
-                        (Some(b_ts), Some(a_ts)) => b_ts.cmp(&a_ts),
-                        (Some(_), None) => std::cmp::Ordering::Less,
-                        (None, Some(_)) => std::cmp::Ordering::Greater,
-                        (None, None) => a.id.cmp(&b.id),
-                    },
-                }
-            });
-            output_issue_rows(&store, &rows, &uncommitted_ids, json, &display);
+            let listing = cache::list(&store, &filters, &page)?;
+            output_issue_rows(&store, &listing, &page, json, &display);
             if !json {
-                warn_if_modified(&rows, &uncommitted_ids);
+                warn_if_modified(&listing.rows);
             }
             Ok(())
         }
@@ -2633,38 +2674,47 @@ fn open_states() -> Vec<String> {
     state::OPEN_STATES.iter().map(|s| s.to_string()).collect()
 }
 
-fn uncommitted_rune_ids(
-    store: &Store,
-    rows: &[cache::CacheRow],
-) -> std::collections::HashSet<String> {
-    // No timestamp means it never reached history: a draft. Anything else has
-    // to be compared against what history recorded.
-    rows.iter()
-        .filter(|row| row.updated.is_none() || has_unrecorded_edits(store, row))
-        .map(|row| row.id.clone())
-        .collect()
+/// The page a `list` or `search` asks for: 50 rows unless `--all` or
+/// `--limit`.
+fn list_page(
+    all: bool,
+    limit: Option<usize>,
+    offset: usize,
+    sort: Option<&str>,
+    fresh: bool,
+) -> Result<cache::Page> {
+    if limit == Some(0) {
+        return Err(Error::new(
+            "--limit must be at least 1 (use --all for every row)",
+        ));
+    }
+    Ok(cache::Page {
+        offset,
+        limit: if all {
+            None
+        } else {
+            Some(limit.unwrap_or(DEFAULT_PAGE))
+        },
+        sort: sort.map(cache::Sort::parse).transpose()?,
+        fresh,
+    })
 }
 
-/// Whether a rune that reached history has since drifted on disk. The mtime
-/// gate keeps the content comparison off the common path: a commit never
-/// rewrites the file it records, so an older mtime rules drift out.
-fn has_unrecorded_edits(store: &Store, row: &cache::CacheRow) -> bool {
-    let rel_path = Path::new(&row.path);
-    row.updated
-        .is_some_and(|ts| touched_since(store, rel_path, ts))
-        && has_drifted(store, rel_path)
-}
+const DEFAULT_PAGE: usize = 50;
 
 /// Render rune rows in the shared list/search shape, in the order given.
+/// JSON is the envelope `{"schema": 1, "items", "total", "offset", "limit"}`;
+/// a truncated table ends with how to see the rest.
 fn output_issue_rows(
     store: &Store,
-    rows: &[cache::CacheRow],
-    uncommitted_ids: &std::collections::HashSet<String>,
+    listing: &cache::Listing,
+    page: &cache::Page,
     json: bool,
     display: &UserDisplay,
 ) {
+    let rows = &listing.rows;
     if json {
-        let json_rows: Vec<serde_json::Value> = rows
+        let items: Vec<serde_json::Value> = rows
             .iter()
             .map(|row| {
                 serde_json::json!({
@@ -2674,18 +2724,42 @@ fn output_issue_rows(
                     "store": store.name,
                     "project": row.project,
                     "path": row.path,
-                    "status": row.status,
+                    "status": cache::conflict_label(row.conflict).unwrap_or(&row.status),
                     "assignee": if row.assignee.is_empty() { None } else { Some(&row.assignee) },
                     "labels": row.labels,
+                    "created": row.created,
                     "updated": row.updated,
-                    "uncommitted": uncommitted_ids.contains(&row.id),
+                    "uncommitted": row.uncommitted(),
+                    "modified": row.modified,
+                    "conflict": row.conflict != 0,
                     "blocked": row.blocked,
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&json_rows).unwrap());
+        let envelope = serde_json::json!({
+            "schema": 1,
+            "items": items,
+            "total": listing.total,
+            "offset": page.offset,
+            "limit": page.limit,
+        });
+        println!("{}", serde_json::to_string_pretty(&envelope).unwrap());
     } else {
-        print_issue_table(rows, uncommitted_ids, display);
+        let uncommitted: std::collections::HashSet<String> = rows
+            .iter()
+            .filter(|r| r.uncommitted())
+            .map(|r| r.id.clone())
+            .collect();
+        print_issue_table(rows, &uncommitted, display);
+        let shown_to = page.offset + rows.len();
+        if !rows.is_empty() && (page.offset > 0 || shown_to < listing.total) {
+            let next = if shown_to < listing.total {
+                format!(", --offset {shown_to}")
+            } else {
+                String::new()
+            };
+            println!("{} of {} (--all{next})", rows.len(), listing.total);
+        }
     }
 }
 
@@ -2699,6 +2773,11 @@ fn run_search(args: SearchArgs) -> Result<()> {
         archived,
         with_archived,
         json,
+        all,
+        limit,
+        offset,
+        sort,
+        fresh,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
     let project_flag_present = project.is_some();
@@ -2742,11 +2821,11 @@ fn run_search(args: SearchArgs) -> Result<()> {
         }),
         ..CacheFilter::default()
     };
-    let rows = cache::search_cache(&store, &term, &filters)?;
-    let uncommitted_ids = uncommitted_rune_ids(&store, &rows);
+    let page = list_page(all, limit, offset, sort.as_deref(), fresh)?;
+    let listing = cache::search(&store, &term, &filters, &page)?;
     let display = user_display(&user_cfg, &store)?;
-    output_issue_rows(&store, &rows, &uncommitted_ids, json, &display);
-    if !json && rows.is_empty() {
+    output_issue_rows(&store, &listing, &page, json, &display);
+    if !json && listing.rows.is_empty() {
         println!("No runes match '{term}'.");
     }
     Ok(())
@@ -2971,10 +3050,11 @@ fn print_issue_table(
     let status_strs: Vec<String> = rows
         .iter()
         .map(|r| {
+            let status = cache::conflict_label(r.conflict).unwrap_or(&r.status);
             if r.blocked {
-                format!("{} [blocked]", r.status)
+                format!("{status} [blocked]")
             } else {
-                r.status.clone()
+                status.to_string()
             }
         })
         .collect();
@@ -3042,7 +3122,9 @@ fn print_issue_table(
         } else {
             color::colored_id(&row.id)
         };
-        let status_display = if row.blocked {
+        let status_display = if let Some(label) = cache::conflict_label(row.conflict) {
+            color::red(label)
+        } else if row.blocked {
             let base = color::status_color(&row.status);
             format!("{} {}", base, color::yellow("[blocked]"))
         } else {
@@ -3075,6 +3157,10 @@ fn print_issue_table(
 fn run_show(args: ShowArgs) -> Result<()> {
     let (cfg, user_cfg, cwd) = load_context()?;
     let (store, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &args.id)?;
+    // The index re-reads the shown file if it changed outside runes.
+    if let Ok(rel) = path.strip_prefix(&store.path) {
+        cache::settle_path(&store, rel)?;
+    }
     // At a revision, the rune's text and line credits as of that change.
     let at_revision = match &args.revision {
         Some(revision) => {
@@ -4892,7 +4978,8 @@ fn run_diff(args: DiffArgs) -> Result<()> {
         print_unified_diff(rel_path, &before, &after);
     } else {
         // The draft: recorded text against the file on disk; nothing when
-        // the rune is clean.
+        // the rune is clean. The index re-reads the file too.
+        cache::settle_path(&store, rel_path)?;
         let diff = engine_for(&store)?.diff(rel_path)?;
         if diff.is_empty() {
             return Ok(());

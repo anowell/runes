@@ -11,6 +11,7 @@ pijul-core = { version = "=1.0.0-beta.26", default-features = false, features = 
 jiff = "0.2"
 similar = "2.7.0"
 getrandom = "0.4"
+blake3 = "1.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

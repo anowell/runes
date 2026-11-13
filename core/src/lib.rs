@@ -1,4 +1,6 @@
-pub mod cache;
+pub mod index;
+/// The index's former name; `cache::` callers read the index.
+pub use index as cache;
 pub mod config;
 pub mod engine;
 pub mod identity;

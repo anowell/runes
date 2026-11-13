@@ -1284,6 +1284,7 @@ dependencies = [
 name = "runes-core"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "getrandom",
  "jiff",
  "libc",

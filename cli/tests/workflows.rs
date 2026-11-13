@@ -2242,7 +2242,8 @@ fn search_matches_body_and_closed_runes() {
     );
 
     let json = runes_ok(&home, &["search", "login", "--project", "proj", "--json"]);
-    let parsed: Vec<serde_json::Value> = serde_json::from_str(&json).expect("parse search json");
+    let envelope: serde_json::Value = serde_json::from_str(&json).expect("parse search json");
+    let parsed = envelope["items"].as_array().expect("items");
     let ids: Vec<&str> = parsed.iter().filter_map(|r| r["id"].as_str()).collect();
     assert_eq!(
         ids,

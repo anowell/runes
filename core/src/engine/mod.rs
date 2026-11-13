@@ -42,6 +42,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 pub mod diff;
 pub use diff::{DiffHunk, DiffLine, FileDiff};
+mod feed;
+pub use feed::{history_walks, FedChange, Feed};
 
 /// The engine pinned by this build (rn-j5m). Benchmark fixtures are cached
 /// per engine version, so bump it with the dependency.
@@ -1404,6 +1406,7 @@ impl Engine {
 
     /// (channel position, hash) of each change touching `path`, oldest first.
     fn history_ids(&self, path: &Path) -> Result<Vec<(u64, Hash)>> {
+        feed::count_history_walk();
         let (txn, channel) = self.read_txn()?;
         let Some(pos) = Self::file_vertex(&txn, &internal(path)?)? else {
             return Ok(Vec::new());

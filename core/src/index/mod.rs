@@ -1,0 +1,1588 @@
+//! The index: a per-store sqlite file (WAL) that is the read path of
+//! `list`, `search`, `show`, `log <id>` and id lookups (rn-xzr, rn-uc6).
+//!
+//! It is derived data: deleting it at any time is safe, and a missing,
+//! corrupt, older- or newer-schema file is rebuilt from the store.
+//!
+//! Freshness contract (also in docs/schema.md):
+//! - Channel: the index keeps a checkpoint (log position and state). Every
+//!   open compares it with [`Engine::channel_position`] and ingests only the
+//!   changes since; an unrecorded checkpoint means a cold rebuild.
+//! - Drift: each row keeps the ingested size, mtime (ns) and content hash. A
+//!   read stats the rows it returns, hashes a file only when size or mtime
+//!   differ, re-ingests it when the hash differs, and queries again, so a
+//!   returned row never shows stale fields. `fresh` reads (`--fresh`,
+//!   `list --all`) stat every file of the scope first, picking up files
+//!   created, moved or deleted outside Runes.
+//! - Without `fresh`, filters and full-text search match the last-ingested
+//!   content: a file edited outside Runes can be missed by a filtered read,
+//!   or still match it, until something re-ingests it.
+//! - A row is `modified` when its content differs from what was last
+//!   recorded; that is known from the hash Runes saw at record time, or, for
+//!   changes it ingested from the channel, checked against the recorded text
+//!   the first time the row is returned.
+//! - Writers (ingest) take a sidecar file lock, then `BEGIN IMMEDIATE`
+//!   (busy timeout 5 s), and re-read the checkpoint inside the transaction,
+//!   so concurrent readers ingest each change once.
+
+mod scan;
+
+pub use scan::{conflict_label, has_conflict_markers};
+
+use crate::config::Store;
+use crate::engine::{self, Engine, FedChange};
+use crate::layout;
+use crate::{Error, Result};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use scan::Scanned;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+/// Bumped when the layout changes; any other version is rebuilt. v5: the
+/// index of rn-xzr (checkpoint, drift columns, history, identities,
+/// conflict rows).
+pub const SCHEMA_VERSION: i64 = 5;
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `recorded` value of a row whose recorded content is not known yet.
+const UNKNOWN: &str = "?";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchivedMode {
+    Exclude,
+    Only,
+    Include,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CacheFilter {
+    pub project: Option<String>,
+    pub statuses: Vec<String>,
+    pub kind: Option<String>,
+    pub assignee: Option<String>,
+    pub labels: Vec<String>,
+    pub archived: Option<ArchivedMode>,
+    /// Filter to runes that have at least one unresolved dep.
+    pub blocked: Option<bool>,
+    /// Filter to runes that depend on this specific ID.
+    pub blocked_by: Option<String>,
+    /// Filter to runes that are a dependency OF this specific ID (reverse lookup).
+    pub blocks: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Updated,
+    Created,
+    Id,
+    Title,
+    Status,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sort {
+    pub key: SortKey,
+    pub desc: bool,
+}
+
+impl Default for Sort {
+    fn default() -> Self {
+        Sort {
+            key: SortKey::Updated,
+            desc: true,
+        }
+    }
+}
+
+impl Sort {
+    /// `updated|created|id|title|status[:asc|:desc]`; the direction
+    /// defaults to descending for times and ascending otherwise.
+    pub fn parse(text: &str) -> Result<Sort> {
+        let (key, dir) = match text.split_once(':') {
+            Some((k, d)) => (k, Some(d)),
+            None => (text, None),
+        };
+        let key = match key {
+            "updated" => SortKey::Updated,
+            "created" => SortKey::Created,
+            "id" => SortKey::Id,
+            "title" => SortKey::Title,
+            "status" => SortKey::Status,
+            other => {
+                return Err(Error::new(format!(
+                    "unknown sort key '{other}' (updated, created, id, title, status)"
+                )))
+            }
+        };
+        let desc = match dir {
+            None => matches!(key, SortKey::Updated | SortKey::Created),
+            Some("desc") => true,
+            Some("asc") => false,
+            Some(other) => {
+                return Err(Error::new(format!(
+                    "unknown sort direction '{other}' (asc, desc)"
+                )))
+            }
+        };
+        Ok(Sort { key, desc })
+    }
+
+    fn order_sql(&self) -> String {
+        let col = match self.key {
+            SortKey::Updated => "runes.touched",
+            SortKey::Created => "coalesce(runes.created, runes.touched)",
+            SortKey::Id => "runes.id",
+            SortKey::Title => "runes.title COLLATE NOCASE",
+            SortKey::Status => "runes.status",
+        };
+        let dir = if self.desc { "DESC" } else { "ASC" };
+        format!("{col} {dir}, runes.id ASC, runes.path ASC")
+    }
+}
+
+/// Which rows of a listing to return.
+#[derive(Debug, Clone, Default)]
+pub struct Page {
+    pub offset: usize,
+    /// `None`: every row.
+    pub limit: Option<usize>,
+    /// `None`: the default order (`updated:desc` for lists, relevance for
+    /// search).
+    pub sort: Option<Sort>,
+    /// Stat every file of the scope before querying.
+    pub fresh: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Listing {
+    pub rows: Vec<CacheRow>,
+    /// Rows matching the filter, before offset and limit.
+    pub total: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CacheRow {
+    pub id: String,
+    pub project: String,
+    pub kind: String,
+    pub status: String,
+    pub assignee: String,
+    pub title: String,
+    pub path: String,
+    pub labels: Vec<String>,
+    /// Time of the last recorded change to the rune (none for a draft).
+    pub updated: Option<i64>,
+    /// Time of the change that created it.
+    pub created: Option<i64>,
+    pub blocked: bool,
+    pub archived: bool,
+    /// Never recorded.
+    pub draft: bool,
+    /// Its file differs from what was last recorded.
+    pub modified: bool,
+    /// See [`conflict_label`].
+    pub conflict: i64,
+}
+
+impl CacheRow {
+    /// A draft or a rune with unrecorded edits.
+    pub fn uncommitted(&self) -> bool {
+        self.draft || self.modified
+    }
+}
+
+/// A change as the history index keeps it.
+#[derive(Debug, Clone)]
+pub struct HistoryEntry {
+    pub hash: String,
+    pub timestamp: i64,
+    pub authors: Vec<engine::Author>,
+    pub message: String,
+    pub batch: Option<String>,
+}
+
+pub fn cache_path(store: &Store) -> Result<PathBuf> {
+    let root = crate::paths::runes_home()?.join("cache");
+    std::fs::create_dir_all(&root)?;
+    Ok(root.join(format!("{}.sqlite", store.name)))
+}
+
+/// An open, current index for one store.
+struct Index {
+    conn: Connection,
+    db_path: PathBuf,
+    root: PathBuf,
+    engine: Rc<Engine>,
+}
+
+thread_local! {
+    static OPEN: RefCell<HashMap<PathBuf, Rc<Index>>> = RefCell::new(HashMap::new());
+}
+
+/// Exclusive lock on `<index>.lock`, serializing index writers across
+/// processes (sqlite's busy timeout stays the backstop).
+struct WriteGuard(#[allow(dead_code)] std::fs::File);
+
+fn write_guard(db_path: &Path) -> Result<WriteGuard> {
+    let mut lock = db_path.as_os_str().to_owned();
+    lock.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(PathBuf::from(lock))?;
+    file.lock()?;
+    Ok(WriteGuard(file))
+}
+
+fn connect(db_path: &Path) -> Result<Connection> {
+    let conn = Connection::open(db_path)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+    Ok(conn)
+}
+
+fn remove_db_files(db_path: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = db_path.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
+}
+
+/// Why an existing file cannot be used as is.
+#[derive(Debug, PartialEq)]
+enum Validity {
+    Current,
+    /// Readable but another version, another store or half-built.
+    Stale,
+    /// Not a database we can read.
+    Corrupt,
+}
+
+fn validity(conn: &Connection, root: &Path) -> Validity {
+    let check = || -> rusqlite::Result<Validity> {
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != SCHEMA_VERSION {
+            return Ok(Validity::Stale);
+        }
+        let tables: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN
+             ('meta', 'runes', 'rune_deps', 'rune_fts', 'changes', 'history', 'identities')",
+            [],
+            |r| r.get(0),
+        )?;
+        if tables != 7 {
+            return Ok(Validity::Stale);
+        }
+        let stored: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'root'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(if stored.as_deref() == Some(&root.to_string_lossy()) {
+            Validity::Current
+        } else {
+            Validity::Stale
+        })
+    };
+    match check() {
+        Ok(v) => v,
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+            ) =>
+        {
+            Validity::Corrupt
+        }
+        // A missing table: an older layout.
+        Err(_) => Validity::Stale,
+    }
+}
+
+impl Index {
+    /// Open the store's index, rebuilding it when it cannot be used, and
+    /// bring it up to the channel.
+    fn open(store: &Store) -> Result<Index> {
+        let db_path = cache_path(store)?;
+        let engine = engine::shared(&store.path)?;
+        let root = store.path.clone();
+        if db_path.exists() {
+            if let Ok(conn) = connect(&db_path) {
+                if validity(&conn, &root) == Validity::Current {
+                    return Ok(Index {
+                        conn,
+                        db_path,
+                        root,
+                        engine,
+                    });
+                }
+            }
+        }
+        let guard = write_guard(&db_path)?;
+        if !db_path.exists() {
+            // A WAL left by a deleted index must not replay into a new one.
+            remove_db_files(&db_path);
+        }
+        let mut conn = match connect(&db_path) {
+            Ok(conn) => conn,
+            Err(_) => {
+                remove_db_files(&db_path);
+                connect(&db_path)?
+            }
+        };
+        match validity(&conn, &root) {
+            Validity::Current => {}
+            Validity::Corrupt => {
+                drop(conn);
+                remove_db_files(&db_path);
+                conn = connect(&db_path)?;
+                rebuild(&conn, &engine, &root)?;
+            }
+            Validity::Stale => {
+                if rebuild(&conn, &engine, &root).is_err() {
+                    drop(conn);
+                    remove_db_files(&db_path);
+                    conn = connect(&db_path)?;
+                    rebuild(&conn, &engine, &root)?;
+                }
+            }
+        }
+        drop(guard);
+        Ok(Index {
+            conn,
+            db_path,
+            root,
+            engine,
+        })
+    }
+
+    fn checkpoint(&self, conn: &Connection) -> Result<(u64, String)> {
+        let get = |key: &str| -> Result<String> {
+            Ok(conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))?)
+        };
+        let changes: u64 = get("changes")?.parse().unwrap_or(0);
+        Ok((changes, get("state")?))
+    }
+
+    /// Ingest the changes the channel has beyond the checkpoint.
+    fn catch_up(&self) -> Result<()> {
+        let position = self.engine.channel_position()?;
+        let (changes, state) = self.checkpoint(&self.conn)?;
+        if position.changes == changes && position.state == state {
+            return Ok(());
+        }
+        let _guard = write_guard(&self.db_path)?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        // Another process may have ingested while this one waited.
+        let (changes, state) = self.checkpoint(&tx)?;
+        let position = self.engine.channel_position()?;
+        if position.changes == changes && position.state == state {
+            return Ok(tx.commit()?);
+        }
+        let intact = changes > 0 && self.engine.has_state_at(&state, changes - 1)?;
+        if !intact {
+            rebuild(&tx, &self.engine, &self.root)?;
+            return Ok(tx.commit()?);
+        }
+        let feed = self.engine.changes_since(changes)?;
+        INGESTS.with(|n| n.set(n.get() + 1));
+        ingest_feed(&tx, &self.engine, &self.root, &feed.changes)?;
+        set_checkpoint(&tx, &feed.position)?;
+        Ok(tx.commit()?)
+    }
+
+    fn write<R>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<R>) -> Result<R> {
+        let _guard = write_guard(&self.db_path)?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+}
+
+thread_local! {
+    static INGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many channel ingests this process ran (test hook).
+pub fn ingests() -> usize {
+    INGESTS.with(|n| n.get())
+}
+
+/// The store's index, opened once per process and caught up on each call.
+fn get(store: &Store) -> Result<Rc<Index>> {
+    let key = store.path.clone();
+    if let Some(index) = OPEN.with(|m| m.borrow().get(&key).cloned()) {
+        index.catch_up()?;
+        return Ok(index);
+    }
+    let index = Rc::new(Index::open(store)?);
+    index.catch_up()?;
+    OPEN.with(|m| m.borrow_mut().insert(key, index.clone()));
+    Ok(index)
+}
+
+/// The index only when one is already open or current on disk: no
+/// rebuild, no catch-up (id lookups verify what they get).
+fn peek(store: &Store) -> Option<Rc<Index>> {
+    if let Some(index) = OPEN.with(|m| m.borrow().get(&store.path).cloned()) {
+        return Some(index);
+    }
+    let db_path = cache_path(store).ok()?;
+    if !db_path.exists() {
+        return None;
+    }
+    let conn = connect(&db_path).ok()?;
+    if validity(&conn, &store.path) != Validity::Current {
+        return None;
+    }
+    let engine = engine::shared(&store.path).ok()?;
+    let index = Rc::new(Index {
+        conn,
+        db_path,
+        root: store.path.clone(),
+        engine,
+    });
+    OPEN.with(|m| m.borrow_mut().insert(store.path.clone(), index.clone()));
+    Some(index)
+}
+
+const SCHEMA: &str = "
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE runes (
+  rowid INTEGER PRIMARY KEY,
+  path TEXT NOT NULL UNIQUE,
+  id TEXT NOT NULL,
+  short_id TEXT NOT NULL,
+  project TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  state TEXT NOT NULL,
+  assignee TEXT NOT NULL,
+  title TEXT NOT NULL,
+  labels TEXT NOT NULL,
+  archived INTEGER NOT NULL,
+  blocked INTEGER NOT NULL DEFAULT 0,
+  conflict INTEGER NOT NULL,
+  vertex TEXT,
+  created INTEGER,
+  updated INTEGER,
+  touched INTEGER NOT NULL,
+  size INTEGER NOT NULL,
+  mtime_ns INTEGER NOT NULL,
+  hash TEXT NOT NULL,
+  recorded TEXT
+);
+CREATE INDEX idx_runes_id ON runes(id);
+CREATE INDEX idx_runes_short ON runes(short_id);
+CREATE INDEX idx_runes_vertex ON runes(vertex);
+CREATE INDEX idx_runes_touched ON runes(touched DESC, id);
+CREATE INDEX idx_runes_scope ON runes(project, archived, state);
+CREATE TABLE rune_deps (rune INTEGER NOT NULL, dep_id TEXT NOT NULL, PRIMARY KEY (rune, dep_id)) WITHOUT ROWID;
+CREATE INDEX idx_rune_deps_dep ON rune_deps(dep_id);
+CREATE VIRTUAL TABLE rune_fts USING fts5(title, body);
+CREATE TABLE changes (
+  seq INTEGER PRIMARY KEY,
+  hash TEXT NOT NULL,
+  timestamp INTEGER NOT NULL,
+  authors TEXT NOT NULL,
+  message TEXT NOT NULL,
+  batch TEXT
+);
+CREATE INDEX idx_changes_hash ON changes(hash);
+CREATE TABLE history (vertex TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (vertex, seq)) WITHOUT ROWID;
+CREATE TABLE identities (old_id TEXT PRIMARY KEY, new_id TEXT NOT NULL);
+";
+
+const DROP: &str = "
+DROP TABLE IF EXISTS meta;
+DROP TABLE IF EXISTS runes;
+DROP TABLE IF EXISTS rune_deps;
+DROP TABLE IF EXISTS rune_fts;
+DROP TABLE IF EXISTS changes;
+DROP TABLE IF EXISTS history;
+DROP TABLE IF EXISTS identities;
+";
+
+fn set_checkpoint(conn: &Connection, position: &engine::LogPosition) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('changes', ?1), ('state', ?2)",
+        params![position.changes.to_string(), position.state],
+    )?;
+    Ok(())
+}
+
+fn authors_text(authors: &[engine::Author]) -> String {
+    authors
+        .iter()
+        .map(|a| format!("{}\u{1f}{}", a.name, a.email))
+        .collect::<Vec<_>>()
+        .join("\u{1e}")
+}
+
+fn authors_from(text: &str) -> Vec<engine::Author> {
+    text.split('\u{1e}')
+        .filter(|s| !s.is_empty())
+        .map(|a| {
+            let (name, email) = a.split_once('\u{1f}').unwrap_or((a, ""));
+            engine::Author::new(name, email)
+        })
+        .collect()
+}
+
+fn insert_changes(conn: &Connection, changes: &[FedChange]) -> Result<()> {
+    let mut change_stmt = conn.prepare(
+        "INSERT OR REPLACE INTO changes (seq, hash, timestamp, authors, message, batch) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    let mut hist_stmt =
+        conn.prepare("INSERT OR IGNORE INTO history (vertex, seq) VALUES (?1, ?2)")?;
+    for c in changes {
+        change_stmt.execute(params![
+            c.seq as i64,
+            c.hash.to_string(),
+            c.timestamp,
+            authors_text(&c.authors),
+            c.message,
+            c.batch
+        ])?;
+        for key in &c.files {
+            hist_stmt.execute(params![key, c.seq as i64])?;
+        }
+    }
+    Ok(())
+}
+
+/// Cold rebuild, inside the caller's transaction (or autocommit on a
+/// fresh connection, where it opens its own).
+fn rebuild(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
+    let own_tx = conn.is_autocommit();
+    if own_tx {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+    }
+    let result = rebuild_in(conn, engine, root);
+    if own_tx {
+        if result.is_ok() {
+            conn.execute_batch("COMMIT")?;
+        } else {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+    }
+    result
+}
+
+fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
+    conn.execute_batch(DROP)?;
+    conn.execute_batch(SCHEMA)?;
+    let feed = engine.changes_since(0)?;
+    insert_changes(conn, &feed.changes)?;
+    // Created/updated per file key, from the feed (oldest first).
+    let mut times: HashMap<&str, (i64, i64)> = HashMap::new();
+    for c in &feed.changes {
+        for key in &c.files {
+            times
+                .entry(key.as_str())
+                .and_modify(|t| t.1 = c.timestamp)
+                .or_insert((c.timestamp, c.timestamp));
+        }
+    }
+    let keys: HashMap<String, String> = engine.file_keys()?.into_iter().collect();
+    let rels = scan::walk(root, None);
+    let scanned = scan::scan_all(root, &rels);
+    {
+        let mut ins = Inserter::new(conn)?;
+        for s in &scanned {
+            let vertex = keys.get(&s.rel).map(String::as_str);
+            let (created, updated) = vertex
+                .and_then(|k| times.get(k))
+                .map(|(c, u)| (Some(*c), Some(*u)))
+                .unwrap_or((None, None));
+            let recorded = vertex.map(|_| guess_recorded(s, updated));
+            ins.insert(s, vertex, created, updated, recorded.as_deref())?;
+        }
+    }
+    conn.execute_batch(
+        "UPDATE runes SET blocked = EXISTS (
+           SELECT 1 FROM rune_deps d LEFT JOIN runes r ON r.id = d.dep_id
+           WHERE d.rune = runes.rowid AND (r.state IS NULL OR r.state != 'closed'))",
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('root', ?1)",
+        [root.to_string_lossy()],
+    )?;
+    set_checkpoint(conn, &feed.position)?;
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+/// What was last recorded for a file the channel wrote: its own hash when
+/// the file is older than its last change (nothing rewrote it since),
+/// otherwise unknown until a read checks it.
+fn guess_recorded(s: &Scanned, updated: Option<i64>) -> String {
+    match updated {
+        Some(ts) if s.stat.mtime_ns / 1_000_000_000 < ts => s.hash.clone(),
+        _ => UNKNOWN.to_string(),
+    }
+}
+
+const TOUCHED_SQL: &str = "touched = CASE
+  WHEN vertex IS NULL OR (recorded IS NOT NULL AND recorded != '?' AND recorded != hash)
+    THEN max(coalesce(updated, 0), mtime_ns / 1000000000)
+  ELSE coalesce(updated, mtime_ns / 1000000000) END";
+
+struct Inserter<'c> {
+    conn: &'c Connection,
+    row: rusqlite::Statement<'c>,
+    fts: rusqlite::Statement<'c>,
+    dep: rusqlite::Statement<'c>,
+}
+
+impl<'c> Inserter<'c> {
+    fn new(conn: &'c Connection) -> Result<Self> {
+        Ok(Inserter {
+            conn,
+            row: conn.prepare(
+                "INSERT INTO runes (path, id, short_id, project, kind, status, state, assignee, title, labels, archived, conflict, vertex, created, updated, size, mtime_ns, hash, recorded, touched)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, 0)
+                 RETURNING rowid"
+            )?,
+            fts: conn.prepare("INSERT INTO rune_fts (rowid, title, body) VALUES (?1, ?2, ?3)")?,
+            dep: conn.prepare("INSERT OR IGNORE INTO rune_deps (rune, dep_id) VALUES (?1, ?2)")?,
+        })
+    }
+
+    fn insert(
+        &mut self,
+        s: &Scanned,
+        vertex: Option<&str>,
+        created: Option<i64>,
+        updated: Option<i64>,
+        recorded: Option<&str>,
+    ) -> Result<i64> {
+        let e = &s.entry;
+        let rowid: i64 = self.row.query_row(
+            params![
+                s.rel,
+                e.id,
+                e.short_id(),
+                e.project(),
+                e.kind,
+                e.status,
+                e.state(),
+                e.assignee,
+                e.title,
+                e.labels.join(","),
+                e.archived,
+                e.conflict,
+                vertex,
+                created,
+                updated,
+                s.stat.size,
+                s.stat.mtime_ns,
+                s.hash,
+                recorded
+            ],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            &format!("UPDATE runes SET {TOUCHED_SQL} WHERE rowid = ?1"),
+            [rowid],
+        )?;
+        self.fts.execute(params![rowid, e.title, e.body])?;
+        for dep in &e.deps {
+            self.dep.execute(params![rowid, dep])?;
+        }
+        Ok(rowid)
+    }
+}
+
+/// How a re-ingested row learns what was last recorded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recorded {
+    /// Runes just recorded the file as it is on disk.
+    Now,
+    /// The channel wrote it: [`guess_recorded`].
+    FromChannel,
+    /// Unchanged: the row's earlier value (an edit made outside Runes, or a
+    /// draft save).
+    Keep,
+}
+
+struct OldRow {
+    rowid: i64,
+    id: String,
+    path: String,
+    vertex: Option<String>,
+    recorded: Option<String>,
+}
+
+fn old_rows(conn: &Connection, sql: &str, arg: &str) -> Result<Vec<OldRow>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map([arg], |r| {
+        Ok(OldRow {
+            rowid: r.get(0)?,
+            id: r.get(1)?,
+            path: r.get(2)?,
+            vertex: r.get(3)?,
+            recorded: r.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+const OLD_COLS: &str = "SELECT rowid, id, path, vertex, recorded FROM runes";
+
+fn delete_row(conn: &Connection, rowid: i64) -> Result<()> {
+    conn.execute("DELETE FROM rune_fts WHERE rowid = ?1", [rowid])?;
+    conn.execute("DELETE FROM rune_deps WHERE rune = ?1", [rowid])?;
+    conn.execute("DELETE FROM runes WHERE rowid = ?1", [rowid])?;
+    Ok(())
+}
+
+/// Created and updated times of a file key, from the history index.
+fn key_times(conn: &Connection, key: &str) -> Result<(Option<i64>, Option<i64>)> {
+    Ok(conn.query_row(
+        "SELECT min(c.timestamp), max(c.timestamp) FROM history h JOIN changes c ON c.seq = h.seq WHERE h.vertex = ?1",
+        [key],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+/// Bring the row(s) of store-relative `rel` in line with the file on disk:
+/// insert, update or delete. Returns the ids touched (old and new).
+fn ingest_path(
+    conn: &Connection,
+    engine: &Engine,
+    root: &Path,
+    rel: &str,
+    rule: Recorded,
+) -> Result<Vec<String>> {
+    let mut touched = Vec::new();
+    let at_path = old_rows(conn, &format!("{OLD_COLS} WHERE path = ?1"), rel)?;
+    let Some(s) = scan::scan(root, rel) else {
+        for old in at_path {
+            delete_row(conn, old.rowid)?;
+            touched.push(old.id);
+        }
+        return Ok(touched);
+    };
+    let vertex = engine.file_key(Path::new(rel))?;
+    // The rune's earlier row elsewhere: same file key (a move), or same id
+    // with its file gone (a shell `mv` not recorded yet).
+    let mut previous: Vec<OldRow> = at_path;
+    if let Some(key) = &vertex {
+        for old in old_rows(conn, &format!("{OLD_COLS} WHERE vertex = ?1"), key)? {
+            if !previous.iter().any(|p| p.rowid == old.rowid) {
+                previous.push(old);
+            }
+        }
+    }
+    for old in old_rows(conn, &format!("{OLD_COLS} WHERE id = ?1"), &s.entry.id)? {
+        if old.path != rel
+            && !root.join(&old.path).is_file()
+            && !previous.iter().any(|p| p.rowid == old.rowid)
+        {
+            previous.push(old);
+        }
+    }
+    let carried = previous.iter().find(|p| p.path == rel).or(previous.first());
+    let vertex = vertex.or_else(|| {
+        // An unrecorded `mv` keeps the file's identity until it is recorded.
+        carried
+            .filter(|p| p.path != rel)
+            .and_then(|p| p.vertex.clone())
+    });
+    let (created, updated) = match &vertex {
+        Some(k) => key_times(conn, k)?,
+        None => (None, None),
+    };
+    let recorded = match rule {
+        Recorded::Now => Some(s.hash.clone()),
+        Recorded::FromChannel => vertex.as_ref().map(|_| guess_recorded(&s, updated)),
+        Recorded::Keep => match carried {
+            Some(p) => p.recorded.clone(),
+            None => vertex.as_ref().map(|_| UNKNOWN.to_string()),
+        },
+    };
+    for old in &previous {
+        if old.id != s.entry.id && old.vertex.is_some() && old.vertex == vertex {
+            conn.execute(
+                "INSERT OR REPLACE INTO identities (old_id, new_id) VALUES (?1, ?2)",
+                params![old.id, s.entry.id],
+            )?;
+        }
+        delete_row(conn, old.rowid)?;
+        touched.push(old.id.clone());
+    }
+    // An id that comes back is no longer an old name.
+    conn.execute("DELETE FROM identities WHERE old_id = ?1", [&s.entry.id])?;
+    Inserter::new(conn)?.insert(&s, vertex.as_deref(), created, updated, recorded.as_deref())?;
+    touched.push(s.entry.id.clone());
+    Ok(touched)
+}
+
+/// Recompute the blocked flag of `ids` and of every rune depending on one.
+fn update_blocked(conn: &Connection, ids: &[String]) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "UPDATE runes SET blocked = EXISTS (
+           SELECT 1 FROM rune_deps d LEFT JOIN runes r ON r.id = d.dep_id
+           WHERE d.rune = runes.rowid AND (r.state IS NULL OR r.state != 'closed'))
+         WHERE id = ?1 OR rowid IN (SELECT rune FROM rune_deps WHERE dep_id = ?1)",
+    )?;
+    let unique: BTreeSet<&String> = ids.iter().collect();
+    for id in unique {
+        stmt.execute([id])?;
+    }
+    Ok(())
+}
+
+fn ingest_feed(
+    conn: &Connection,
+    engine: &Engine,
+    root: &Path,
+    changes: &[FedChange],
+) -> Result<()> {
+    insert_changes(conn, changes)?;
+    let keys: BTreeSet<&String> = changes.iter().flat_map(|c| c.files.iter()).collect();
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    for key in keys {
+        if let Some(path) = engine.path_of_key(key)? {
+            if path.ends_with(".md") {
+                paths.insert(path);
+            }
+        }
+        let mut stmt = conn.prepare_cached("SELECT path FROM runes WHERE vertex = ?1")?;
+        for p in stmt.query_map([key], |r| r.get::<_, String>(0))? {
+            paths.insert(p?);
+        }
+    }
+    let mut ids = Vec::new();
+    for rel in &paths {
+        ids.extend(ingest_path(conn, engine, root, rel, Recorded::FromChannel)?);
+    }
+    update_blocked(conn, &ids)
+}
+
+fn rel_string(rel: &Path) -> String {
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+/// After Runes' own write: catch up with the channel, then re-ingest these
+/// store-relative paths. `updated` is `Some` when they were just recorded
+/// (their content is the recorded content), `None` for a draft save.
+pub fn refresh(store: &Store, paths: &[PathBuf], updated: Option<i64>) -> Result<()> {
+    let index = get(store)?;
+    let rule = if updated.is_some() {
+        Recorded::Now
+    } else {
+        Recorded::Keep
+    };
+    index.write(|tx| {
+        let mut ids = Vec::new();
+        for rel in paths {
+            ids.extend(ingest_path(
+                tx,
+                &index.engine,
+                &index.root,
+                &rel_string(rel),
+                rule,
+            )?);
+        }
+        update_blocked(tx, &ids)
+    })
+}
+
+/// Re-ingest one rune file if it drifted (what `show`, `diff` and `commit`
+/// of it do). Returns its row.
+pub fn settle_path(store: &Store, rel: &Path) -> Result<Option<CacheRow>> {
+    let index = get(store)?;
+    let rel = rel_string(rel);
+    let rows = query(
+        &index.conn,
+        &format!("SELECT {ROW_COLUMNS} FROM runes WHERE path = ?1"),
+        &[&rel as &dyn rusqlite::types::ToSql],
+    )?;
+    let missing = rows.is_empty() && index.root.join(&rel).is_file();
+    if missing {
+        index.write(|tx| {
+            let ids = ingest_path(tx, &index.engine, &index.root, &rel, Recorded::Keep)?;
+            update_blocked(tx, &ids)
+        })?;
+    } else if !settle(&index, &rows)? {
+        return Ok(rows.into_iter().next().map(|r| r.row));
+    }
+    Ok(query(
+        &index.conn,
+        &format!("SELECT {ROW_COLUMNS} FROM runes WHERE path = ?1"),
+        &[&rel as &dyn rusqlite::types::ToSql],
+    )?
+    .into_iter()
+    .next()
+    .map(|r| r.row))
+}
+
+/// Stat the rows a read is about to return; re-ingest the ones that
+/// drifted and check the recorded content of the ones not known yet.
+/// True when anything changed (the caller queries again).
+fn settle(index: &Index, rows: &[RawRow]) -> Result<bool> {
+    let mut drifted = Vec::new();
+    let mut verify = Vec::new();
+    for row in rows {
+        match scan::stat(&index.root.join(&row.row.path)) {
+            Some(st) if st.size == row.size && st.mtime_ns == row.mtime_ns => {
+                if row.recorded.as_deref() == Some(UNKNOWN) {
+                    verify.push(row);
+                }
+            }
+            _ => drifted.push(row),
+        }
+    }
+    if drifted.is_empty() && verify.is_empty() {
+        return Ok(false);
+    }
+    index.write(|tx| {
+        let mut ids = Vec::new();
+        for row in &drifted {
+            let path = &row.row.path;
+            if index.root.join(path).is_file() {
+                ids.extend(ingest_path(
+                    tx,
+                    &index.engine,
+                    &index.root,
+                    path,
+                    Recorded::Keep,
+                )?);
+                continue;
+            }
+            // Gone: moved by hand (found by its id's file name) or deleted.
+            let moved = if crate::model::parse_full_id(&row.row.id).is_ok() {
+                layout::resolve(&index.root, &row.row.id).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            for new in &moved {
+                ids.extend(ingest_path(
+                    tx,
+                    &index.engine,
+                    &index.root,
+                    &rel_string(new),
+                    Recorded::Keep,
+                )?);
+            }
+            ids.extend(ingest_path(
+                tx,
+                &index.engine,
+                &index.root,
+                path,
+                Recorded::Keep,
+            )?);
+        }
+        for row in &verify {
+            let rel = Path::new(&row.row.path);
+            let recorded = index
+                .engine
+                .recorded_text(rel)?
+                .map(|text| scan::hash(text.as_bytes()));
+            tx.execute(
+                "UPDATE runes SET recorded = ?1 WHERE rowid = ?2 AND recorded = '?'",
+                params![recorded.unwrap_or_default(), row.rowid],
+            )?;
+            tx.execute(
+                &format!("UPDATE runes SET {TOUCHED_SQL} WHERE rowid = ?1"),
+                [row.rowid],
+            )?;
+        }
+        update_blocked(tx, &ids)
+    })?;
+    Ok(true)
+}
+
+/// Stat every file of the scope (one project or the store) and re-ingest
+/// what was created, changed, moved or deleted outside Runes.
+fn fresh_scan(index: &Index, project: Option<&str>) -> Result<()> {
+    let on_disk = scan::walk(&index.root, project);
+    let mut known: HashMap<String, (i64, i64)> = HashMap::new();
+    {
+        let (sql, arg) = match project {
+            Some(p) => (
+                "SELECT path, size, mtime_ns FROM runes WHERE project = ?1",
+                p.to_string(),
+            ),
+            None => (
+                "SELECT path, size, mtime_ns FROM runes WHERE ?1 = ?1",
+                String::new(),
+            ),
+        };
+        let mut stmt = index.conn.prepare(sql)?;
+        for row in stmt.query_map([arg], |r| {
+            Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?)))
+        })? {
+            let (path, st) = row?;
+            known.insert(path, st);
+        }
+    }
+    let mut changed: Vec<String> = Vec::new();
+    for rel in &on_disk {
+        let st = scan::stat(&index.root.join(rel));
+        match (known.remove(rel), st) {
+            (Some((size, mtime)), Some(st)) if st.size == size && st.mtime_ns == mtime => {}
+            (_, Some(_)) => changed.push(rel.clone()),
+            (_, None) => {}
+        }
+    }
+    // Rows whose file is gone (new paths of moved files come first, so
+    // their row is found by id while the old file is missing).
+    let gone: Vec<String> = known.into_keys().collect();
+    if changed.is_empty() && gone.is_empty() {
+        return Ok(());
+    }
+    index.write(|tx| {
+        let mut ids = Vec::new();
+        for rel in changed.iter().chain(gone.iter()) {
+            ids.extend(ingest_path(
+                tx,
+                &index.engine,
+                &index.root,
+                rel,
+                Recorded::Keep,
+            )?);
+        }
+        update_blocked(tx, &ids)
+    })
+}
+
+/// A cold rebuild, now (what `store doctor` does).
+pub fn rebuild_cache(store: &Store) -> Result<()> {
+    let db_path = cache_path(store)?;
+    OPEN.with(|m| m.borrow_mut().remove(&store.path));
+    let _guard = write_guard(&db_path)?;
+    let engine = engine::shared(&store.path)?;
+    let conn = match connect(&db_path) {
+        Ok(conn) => conn,
+        Err(_) => {
+            remove_db_files(&db_path);
+            connect(&db_path)?
+        }
+    };
+    if rebuild(&conn, &engine, &store.path).is_err() {
+        drop(conn);
+        remove_db_files(&db_path);
+        let conn = connect(&db_path)?;
+        rebuild(&conn, &engine, &store.path)?;
+    }
+    Ok(())
+}
+
+/// SQL fragments for a `CacheFilter`. Bindings are positional, so `params` must
+/// follow any param appearing earlier in the composed statement.
+struct FilterSql {
+    joins: Vec<String>,
+    conditions: Vec<String>,
+    params: Vec<Box<dyn rusqlite::types::ToSql>>,
+}
+
+/// Escape LIKE wildcards so a filter value matches literally (`ESCAPE '\'`).
+fn escape_like(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+fn filter_sql(filter: &CacheFilter) -> FilterSql {
+    let mut conditions = Vec::new();
+    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+    let mut joins = Vec::new();
+
+    if let Some(ref project) = filter.project {
+        conditions.push("runes.project = ?".to_string());
+        param_values.push(Box::new(project.clone()));
+    }
+
+    // A conflicted row matches any status and kind: it stays visible
+    // (rn-2ki).
+    if !filter.statuses.is_empty() {
+        // A bare core state also matches its substates: `closed` covers `closed:canceled`.
+        let clauses: Vec<String> = filter
+            .statuses
+            .iter()
+            .map(|status| {
+                param_values.push(Box::new(status.clone()));
+                if status.contains(':') {
+                    "runes.status = ?".to_string()
+                } else {
+                    "runes.state = ?".to_string()
+                }
+            })
+            .collect();
+        conditions.push(format!("({} OR runes.conflict != 0)", clauses.join(" OR ")));
+    }
+
+    if let Some(ref kind) = filter.kind {
+        conditions.push("(runes.kind = ? OR runes.conflict != 0)".to_string());
+        param_values.push(Box::new(kind.clone()));
+    }
+
+    if let Some(ref assignee) = filter.assignee {
+        conditions.push("runes.assignee = ?".to_string());
+        param_values.push(Box::new(assignee.clone()));
+    }
+
+    // Label matching: comma-separated field, check exact or boundary matches
+    for label in &filter.labels {
+        conditions.push("(',' || runes.labels || ',') LIKE ? ESCAPE '\\'".to_string());
+        param_values.push(Box::new(format!("%,{},%", escape_like(label))));
+    }
+
+    match filter.archived {
+        Some(ArchivedMode::Exclude) => conditions.push("runes.archived = 0".to_string()),
+        Some(ArchivedMode::Only) => conditions.push("runes.archived = 1".to_string()),
+        Some(ArchivedMode::Include) | None => {}
+    }
+
+    if let Some(blocked) = filter.blocked {
+        conditions.push(format!("runes.blocked = {}", if blocked { 1 } else { 0 }));
+    }
+
+    // --blocked-by X: runes that depend on X
+    if let Some(ref blocked_by_id) = filter.blocked_by {
+        joins.push("JOIN rune_deps bd ON bd.rune = runes.rowid".to_string());
+        conditions.push("bd.dep_id = ?".to_string());
+        param_values.push(Box::new(blocked_by_id.clone()));
+    }
+
+    // --blocks X: runes that are a dep OF X (i.e. X depends on this rune)
+    if let Some(ref blocks_id) = filter.blocks {
+        joins.push(
+            "JOIN rune_deps bl ON bl.dep_id = runes.id JOIN runes bx ON bx.rowid = bl.rune"
+                .to_string(),
+        );
+        conditions.push("bx.id = ?".to_string());
+        param_values.push(Box::new(blocks_id.clone()));
+    }
+
+    FilterSql {
+        joins,
+        conditions,
+        params: param_values,
+    }
+}
+
+const ROW_COLUMNS: &str = "runes.id, runes.project, runes.kind, runes.status, runes.assignee, runes.title, runes.path, runes.labels, runes.updated, runes.blocked, runes.archived, runes.created, runes.vertex IS NULL, (runes.recorded IS NOT NULL AND runes.recorded != '?' AND runes.recorded != runes.hash), runes.conflict, runes.rowid, runes.size, runes.mtime_ns, runes.recorded";
+
+/// A row with what drift checks need.
+struct RawRow {
+    row: CacheRow,
+    rowid: i64,
+    size: i64,
+    mtime_ns: i64,
+    recorded: Option<String>,
+}
+
+fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
+    let labels_str: String = row.get(7)?;
+    let labels = if labels_str.is_empty() {
+        Vec::new()
+    } else {
+        labels_str.split(',').map(|s| s.to_string()).collect()
+    };
+    Ok(RawRow {
+        row: CacheRow {
+            id: row.get(0)?,
+            project: row.get(1)?,
+            kind: row.get(2)?,
+            status: row.get(3)?,
+            assignee: row.get(4)?,
+            title: row.get(5)?,
+            path: row.get(6)?,
+            labels,
+            updated: row.get(8)?,
+            blocked: row.get::<_, i32>(9)? != 0,
+            archived: row.get::<_, i32>(10)? != 0,
+            created: row.get(11)?,
+            draft: row.get(12)?,
+            modified: row.get(13)?,
+            conflict: row.get(14)?,
+        },
+        rowid: row.get(15)?,
+        size: row.get(16)?,
+        mtime_ns: row.get(17)?,
+        recorded: row.get(18)?,
+    })
+}
+
+fn query(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::types::ToSql],
+) -> Result<Vec<RawRow>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map(params, map_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn where_clause(conditions: &[String]) -> String {
+    if conditions.is_empty() {
+        "1=1".to_string()
+    } else {
+        conditions.join(" AND ")
+    }
+}
+
+fn limit_sql(page: &Page) -> String {
+    match page.limit {
+        Some(n) => format!(" LIMIT {n} OFFSET {}", page.offset),
+        None if page.offset > 0 => format!(" LIMIT -1 OFFSET {}", page.offset),
+        None => String::new(),
+    }
+}
+
+/// Run a listing query until the rows it returns no longer drift (at most
+/// a few rounds: each re-ingests what the previous one returned).
+fn settled_rows(
+    index: &Index,
+    sql: &str,
+    params: &[Box<dyn rusqlite::types::ToSql>],
+    check_stat: bool,
+) -> Result<Vec<CacheRow>> {
+    let refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+    let mut rows = query(&index.conn, sql, &refs)?;
+    for _ in 0..4 {
+        let changed = if check_stat {
+            settle(index, &rows)?
+        } else {
+            let unknown: Vec<RawRow> = rows
+                .iter()
+                .filter(|r| r.recorded.as_deref() == Some(UNKNOWN))
+                .map(|r| RawRow {
+                    row: r.row.clone(),
+                    rowid: r.rowid,
+                    size: r.size,
+                    mtime_ns: r.mtime_ns,
+                    recorded: r.recorded.clone(),
+                })
+                .collect();
+            settle(index, &unknown)?
+        };
+        if !changed {
+            break;
+        }
+        rows = query(&index.conn, sql, &refs)?;
+    }
+    Ok(rows.into_iter().map(|r| r.row).collect())
+}
+
+/// One page of runes matching `filter`.
+pub fn list(store: &Store, filter: &CacheFilter, page: &Page) -> Result<Listing> {
+    let index = get(store)?;
+    let fresh = page.fresh || page.limit.is_none();
+    if fresh {
+        fresh_scan(&index, filter.project.as_deref())?;
+    }
+    let parts = filter_sql(filter);
+    let from = format!(
+        "FROM runes {} WHERE {}",
+        parts.joins.join(" "),
+        where_clause(&parts.conditions)
+    );
+    let sort = page.sort.unwrap_or_default();
+    let sql = format!(
+        "SELECT {ROW_COLUMNS} {from} ORDER BY {}{}",
+        sort.order_sql(),
+        limit_sql(page)
+    );
+    let rows = settled_rows(&index, &sql, &parts.params, !fresh)?;
+    let total = if page.limit.is_none() && page.offset == 0 {
+        rows.len()
+    } else {
+        count(
+            &index.conn,
+            &format!("SELECT count(*) {from}"),
+            &parts.params,
+        )?
+    };
+    Ok(Listing { rows, total })
+}
+
+fn count(
+    conn: &Connection,
+    sql: &str,
+    params: &[Box<dyn rusqlite::types::ToSql>],
+) -> Result<usize> {
+    let refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+    let n: i64 = conn
+        .prepare_cached(sql)?
+        .query_row(refs.as_slice(), |r| r.get(0))?;
+    Ok(n as usize)
+}
+
+/// Every rune matching `filter`, newest first (no page, no fresh scan).
+pub fn query_cache(store: &Store, filter: &CacheFilter) -> Result<Vec<CacheRow>> {
+    Ok(list(
+        store,
+        filter,
+        &Page {
+            limit: Some(usize::MAX >> 2),
+            ..Page::default()
+        },
+    )?
+    .rows)
+}
+
+/// Build an FTS5 MATCH expression from a user term. Each token becomes a quoted
+/// prefix phrase so punctuation and FTS operators are matched literally rather
+/// than changing the query. `None` when the term has no searchable token.
+fn fts_match_expr(term: &str) -> Option<String> {
+    let tokens: Vec<String> = term
+        .split_whitespace()
+        .filter(|token| token.chars().any(|c| c.is_alphanumeric()))
+        .map(|token| format!("\"{}\"*", token.replace('"', "\"\"")))
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    Some(tokens.join(" AND "))
+}
+
+/// Full-text search over titles and bodies (comments included). Every
+/// status is searched unless `filter` narrows it. The default order is
+/// relevance, title matches weighted above body matches.
+pub fn search(store: &Store, term: &str, filter: &CacheFilter, page: &Page) -> Result<Listing> {
+    let Some(match_expr) = fts_match_expr(term) else {
+        return Ok(Listing {
+            rows: Vec::new(),
+            total: 0,
+        });
+    };
+    let index = get(store)?;
+    let fresh = page.fresh || page.limit.is_none();
+    if fresh {
+        fresh_scan(&index, filter.project.as_deref())?;
+    }
+    let parts = filter_sql(filter);
+    let from = format!(
+        "FROM rune_fts JOIN runes ON runes.rowid = rune_fts.rowid {} WHERE rune_fts MATCH ? AND {}",
+        parts.joins.join(" "),
+        where_clause(&parts.conditions)
+    );
+    let order = match page.sort {
+        Some(sort) => sort.order_sql(),
+        None => "bm25(rune_fts, 10.0, 1.0), runes.touched DESC, runes.id ASC".to_string(),
+    };
+    let sql = format!(
+        "SELECT {ROW_COLUMNS} {from} ORDER BY {order}{}",
+        limit_sql(page)
+    );
+    let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(match_expr)];
+    params.extend(parts.params);
+    let rows = settled_rows(&index, &sql, &params, !fresh)?;
+    let total = if page.limit.is_none() && page.offset == 0 {
+        rows.len()
+    } else {
+        count(&index.conn, &format!("SELECT count(*) {from}"), &params)?
+    };
+    Ok(Listing { rows, total })
+}
+
+/// Full-text search, every match (kept for callers without paging).
+pub fn search_cache(store: &Store, term: &str, filter: &CacheFilter) -> Result<Vec<CacheRow>> {
+    Ok(search(
+        store,
+        term,
+        filter,
+        &Page {
+            limit: Some(usize::MAX >> 2),
+            ..Page::default()
+        },
+    )?
+    .rows)
+}
+
+/// Where the index last saw rune `id`, store-relative. Never rebuilds: no
+/// usable index is `None`, and the caller checks the file still holds `id`.
+pub fn lookup_path(store: &Store, id: &str) -> Result<Option<PathBuf>> {
+    let Some(index) = peek(store) else {
+        return Ok(None);
+    };
+    let path: Option<String> = index
+        .conn
+        .prepare_cached("SELECT path FROM runes WHERE id = ?1 ORDER BY conflict, path LIMIT 1")?
+        .query_row([id], |r| r.get(0))
+        .optional()?;
+    Ok(path.map(PathBuf::from))
+}
+
+/// Every (id, path) the index holds for a bare short id, across projects.
+/// Never rebuilds: no usable index is `None`.
+pub fn lookup_short(store: &Store, short: &str) -> Result<Option<Vec<(String, PathBuf)>>> {
+    let Some(index) = peek(store) else {
+        return Ok(None);
+    };
+    let mut stmt = index
+        .conn
+        .prepare_cached("SELECT id, path FROM runes WHERE short_id = ?1")?;
+    let rows = stmt.query_map([short], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            PathBuf::from(r.get::<_, String>(1)?),
+        ))
+    })?;
+    Ok(Some(rows.collect::<rusqlite::Result<Vec<_>>>()?))
+}
+
+/// How many runes the index holds for `project`. Never rebuilds: no
+/// usable index is `None`.
+pub fn project_count(store: &Store, project: &str) -> Result<Option<usize>> {
+    let Some(index) = peek(store) else {
+        return Ok(None);
+    };
+    let n: i64 = index.conn.query_row(
+        "SELECT count(*) FROM runes WHERE project = ?1",
+        [project],
+        |r| r.get(0),
+    )?;
+    Ok(Some(n as usize))
+}
+
+pub fn lookup_status(store: &Store, id: &str) -> Result<Option<String>> {
+    let index = get(store)?;
+    let status = index
+        .conn
+        .prepare_cached("SELECT status FROM runes WHERE id = ?1 ORDER BY conflict LIMIT 1")?
+        .query_row([id], |r| r.get(0))
+        .optional()?;
+    Ok(status)
+}
+
+/// What an old id is now called, and where: from the identity table
+/// (renames and project moves the index has ingested).
+pub fn renamed(store: &Store, old_id: &str) -> Result<Option<(String, PathBuf)>> {
+    let index = get(store)?;
+    let mut id = old_id.to_string();
+    let mut seen = HashSet::new();
+    while let Some(next) = index
+        .conn
+        .prepare_cached("SELECT new_id FROM identities WHERE old_id = ?1")?
+        .query_row([&id], |r| r.get::<_, String>(0))
+        .optional()?
+    {
+        if !seen.insert(next.clone()) {
+            break;
+        }
+        id = next;
+    }
+    if id == old_id {
+        return Ok(None);
+    }
+    let path: Option<String> = index
+        .conn
+        .prepare_cached("SELECT path FROM runes WHERE id = ?1 LIMIT 1")?
+        .query_row([&id], |r| r.get(0))
+        .optional()?;
+    Ok(path.map(|p| (id, PathBuf::from(p))))
+}
+
+/// The changes of the file at `rel`, newest first, from the history index
+/// (the file's key, so moves are followed). Empty for an untracked file.
+pub fn file_history(store: &Store, rel: &Path, limit: usize) -> Result<Vec<HistoryEntry>> {
+    let index = get(store)?;
+    let Some(key) = index.engine.file_key(rel)? else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = index.conn.prepare_cached(
+        "SELECT c.hash, c.timestamp, c.authors, c.message, c.batch FROM history h
+         JOIN changes c ON c.seq = h.seq WHERE h.vertex = ?1 ORDER BY h.seq DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![key, limit.min(i64::MAX as usize) as i64], |r| {
+        Ok(HistoryEntry {
+            hash: r.get(0)?,
+            timestamp: r.get(1)?,
+            authors: authors_from(&r.get::<_, String>(2)?),
+            message: r.get(3)?,
+            batch: r.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// One change from the history index, by hash.
+pub fn change(store: &Store, hash: &str) -> Result<Option<HistoryEntry>> {
+    let index = get(store)?;
+    let entry = index
+        .conn
+        .prepare_cached(
+            "SELECT hash, timestamp, authors, message, batch FROM changes WHERE hash = ?1",
+        )?
+        .query_row([hash], |r| {
+            Ok(HistoryEntry {
+                hash: r.get(0)?,
+                timestamp: r.get(1)?,
+                authors: authors_from(&r.get::<_, String>(2)?),
+                message: r.get(3)?,
+                batch: r.get(4)?,
+            })
+        })
+        .optional()?;
+    Ok(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_filter_matches_substates_of_a_core_state() {
+        let filter = CacheFilter {
+            statuses: vec!["closed".to_string(), "wip:review".to_string()],
+            ..CacheFilter::default()
+        };
+        let parts = filter_sql(&filter);
+        assert_eq!(
+            parts.conditions,
+            vec!["(runes.state = ? OR runes.status = ? OR runes.conflict != 0)".to_string()]
+        );
+        assert_eq!(parts.params.len(), 2);
+    }
+
+    #[test]
+    fn fts_expr_quotes_and_ands_tokens() {
+        assert_eq!(fts_match_expr("login"), Some("\"login\"*".to_string()));
+        assert_eq!(
+            fts_match_expr("login  flow"),
+            Some("\"login\"* AND \"flow\"*".to_string())
+        );
+    }
+
+    #[test]
+    fn fts_expr_neutralizes_operators() {
+        assert_eq!(
+            fts_match_expr("OR rn-bpp"),
+            Some("\"OR\"* AND \"rn-bpp\"*".to_string())
+        );
+        assert_eq!(
+            fts_match_expr("say \"hi\""),
+            Some("\"say\"* AND \"\"\"hi\"\"\"*".to_string())
+        );
+        assert_eq!(fts_match_expr("  -- "), None);
+    }
+
+    #[test]
+    fn sort_parses_keys_and_directions() {
+        assert_eq!(Sort::parse("updated").unwrap(), Sort::default());
+        assert_eq!(
+            Sort::parse("title").unwrap(),
+            Sort {
+                key: SortKey::Title,
+                desc: false
+            }
+        );
+        assert!(Sort::parse("id:desc").unwrap().desc);
+        assert!(Sort::parse("size").is_err());
+        assert!(Sort::parse("id:up").is_err());
+    }
+}
