@@ -500,3 +500,59 @@ printed, not gated; 2026-11-13, one run): a push of 2,002 one-rune changes
 took 3.0 s and a pull of them 2.5 s, against a store of a few runes; a
 retried push of 502 changes 0.9 s. Not a benchmark: no gate, no tier, no
 network latency.
+
+## Embedding the exchange server
+
+A host that serves stores to many people (a hub) runs the same server as
+`runes serve --stdio`, from the library, with its own policy. Nothing here
+changes the protocol: the bytes on the wire and the merge rules are v1's.
+
+- **Session.** `exchange::Server::with_options(root, ServeOptions { init,
+  read_only, pusher, policy })`, then `exchange::wire::serve(&mut server,
+  reader, writer)` on the connection. `pusher` is the host's name for who
+  connected; Runes passes it to the policy and nowhere else.
+- **Receive policy** (`exchange::ReceivePolicy`, a trait, or any
+  `Fn(&PushContext, &[ReceivedChange]) -> Result<(), Refusal>`). Called once
+  per `put` with the whole batch, after every change file is parsed with the
+  checked reader and the change checked (bounds, hashes, safe paths and
+  names), before anything is written, and with no store lock held. Each
+  `ReceivedChange` gives the hash, the author entries, the message, the
+  signature's own state (`SignatureState`: none, valid by a key, invalid),
+  whether it is genuine Runes bookkeeping, whether the store holds it
+  (`held`), and whether the amend rule leaves it out (`amended`);
+  `verdict(known)` is what `Engine::verify` would say with the host's keys.
+  A merge resolution counts as bookkeeping only if it rebuilds to its own
+  hash from the changes it names, read from the store and from the batch
+  (served from memory, in any order): a resolution and its inputs can
+  arrive in one push. A `Refusal { code, message }` refuses the whole push;
+  the peer reads `remote: push refused (<code>): <message>; nothing of this
+  push was applied` and nothing of the push is left (no change file, no
+  replaced signature, no file). The rules that need the batch applied (the
+  store allow-rule) still run during the apply and refuse it whole too. No
+  policy is today's behaviour: accept, report signature problems in the
+  reply. Shown by `core/tests/embed.rs` (an in-test hub that accepts only
+  held changes, changes signed by the pusher's registered keys, and
+  genuine bookkeeping).
+- **Read-only.** `read_only` refuses `put` (its frames are read and dropped
+  within the usual bounds, so the client gets the reason, not a broken
+  pipe) and `init` (at `hello`, before anything is created). The CLI exposes
+  it as `runes serve --stdio --read-only <path>` for a forced ssh command; a
+  push then fails with exit 1, code `error`, message `remote: push refused
+  (read-only): …` (`cli/tests/real_ssh.rs::read_only_forced_command_refuses_pushes`).
+- **No server paths.** Messages sent to the peer never name the store's path
+  on the server: a missing store is `no runes store at the path served`,
+  and every error is passed through `Server::public_message`, which replaces
+  the store's path (as given and resolved) with `<store>`
+  (`core/tests/embed.rs::no_server_path_reaches_the_peer`).
+- **Bytes.** `engine::verify_change_bytes(bytes, hash, known, epoch_year)`
+  judges a change file before it has a path; a resolution is
+  `NotBookkeeping` there (judging it needs its inputs), so a host judges
+  pushes through the policy. `merge::is_genuine_resolution(engine, hash)`
+  judges a change the store holds.
+- **Reading.** `runes_core::view` builds the `--json` shapes
+  (docs/schema.md), with `Paths::Omit` to leave out absolute paths;
+  `config::Store::with_index(path)` puts a store's index where the host
+  wants it (no `RUNES_HOME`), and `index::Index::open(&store)` is a handle a
+  thread owns (`Send`; open one per request or pool them), with
+  `recent(limit)` for the store's latest commits and the runes they touched
+  (`core/tests/view.rs`).
