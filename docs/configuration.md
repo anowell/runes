@@ -186,8 +186,9 @@ Defines a named store:
 
 - `path` — absolute path to the store
 - `backend` — no longer used: `"pijul"` is accepted and ignored; any other
-  value (a jj store from an older runes) is refused with the
-  `runes store doctor <store> --from-jj` hint
+  value (a jj store from an older runes) is refused, for that store only,
+  as not convertible with this build (rn-uf6): use the previous runes
+  binary for it. `sync --all` skips it and reports it.
 
 ### `new`
 

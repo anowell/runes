@@ -432,7 +432,7 @@ fn stores_share_a_root_change_only_with_the_same_id() {
 }
 
 #[test]
-fn opening_jj_store_points_to_doctor() {
+fn opening_jj_store_is_refused() {
     let s = TempStore::new("jj");
     fs::create_dir_all(s.root.join(".jj")).unwrap();
     let err = Engine::open(&s.root)
@@ -440,6 +440,5 @@ fn opening_jj_store_points_to_doctor() {
         .expect("a jj store must not open")
         .to_string();
     assert!(err.contains("This store uses jj"), "{err}");
-    assert!(err.contains("runes store doctor"), "{err}");
-    assert!(err.contains("--from-jj"), "{err}");
+    assert!(err.contains("not convertible with this build"), "{err}");
 }

@@ -236,11 +236,11 @@ fn dot_dir(root: &Path) -> PathBuf {
     root.join(DOT_DIR)
 }
 
-/// The message for a store that still uses jj (rn-uf6 migrates it).
-pub fn jj_store_message(store: &Path) -> String {
+/// The message for a store that still uses jj, named as the config names it
+/// (or by its path). Converting it is rn-uf6, not in this build.
+pub fn jj_store_message(store: &str) -> String {
     format!(
-        "This store uses jj. Convert it once with `runes store doctor {} --from-jj`.",
-        store.display()
+        "This store uses jj: `{store}` is not convertible with this build (rn-uf6); use the previous runes binary for it."
     )
 }
 
@@ -575,7 +575,7 @@ impl Engine {
         let dot = dot_dir(root);
         if !dot.join("pristine").is_dir() {
             if root.join(".jj").is_dir() {
-                return Err(Error::new(jj_store_message(root)));
+                return Err(Error::new(jj_store_message(&root.display().to_string())));
             }
             return Err(Error::new(format!(
                 "Not a runes store: {} (create one with `runes store init`)",
@@ -1839,7 +1839,8 @@ fn crash_point(step: &str) {
 /// Test hook: with `RUNES_TEST_PAUSE_AT=<step>` and
 /// `RUNES_TEST_PAUSE_DIR=<dir>`, the process creates `<dir>/paused` at that
 /// step and waits (at most 30 s) for `<dir>/go`, holding whatever it holds.
-fn pause_point(step: &str) {
+#[doc(hidden)]
+pub fn pause_point(step: &str) {
     if std::env::var("RUNES_TEST_PAUSE_AT").as_deref() != Ok(step) {
         return;
     }

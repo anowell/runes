@@ -15,6 +15,7 @@ use runes_core::model::{
 use runes_core::paths::{runes_home, user_home};
 use runes_core::schema::{find_kind_template_path, load_kind_template, load_schema};
 use runes_core::state::{self, StateConfig};
+use runes_core::write_atomic;
 use runes_core::{Error, Result};
 use std::fs;
 use std::io::{self, Read};
@@ -738,8 +739,71 @@ fn draft_path(store_name: &str, rune_id: &str, title: &str, content: &str) -> Re
     Ok(drafts_dir.join(filename))
 }
 
+/// A draft open in an editor, for as long as this lives: an exclusive
+/// `flock` on `.<draft name>.open` beside it, which the kernel drops if the
+/// process dies. Pruning leaves a draft alone while another process holds
+/// its marker.
+struct DraftSession {
+    marker: PathBuf,
+    _file: fs::File,
+}
+
+fn draft_marker(draft: &Path) -> PathBuf {
+    let name = draft
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    draft.with_file_name(format!(".{name}.open"))
+}
+
+/// `flock` with `LOCK_NB`: whether this call took the lock.
+fn try_flock(file: &fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: flock on a descriptor the caller owns.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        true
+    }
+}
+
+impl DraftSession {
+    fn open(draft: &Path) -> Result<Self> {
+        let marker = draft_marker(draft);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&marker)?;
+        try_flock(&file);
+        Ok(Self {
+            marker,
+            _file: file,
+        })
+    }
+}
+
+impl Drop for DraftSession {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.marker);
+    }
+}
+
+/// Whether another process has `draft` open in an editor.
+fn draft_in_use(draft: &Path) -> bool {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(draft_marker(draft))
+        .is_ok_and(|file| !try_flock(&file))
+}
+
 /// Drop drafts for a rune whose edits just landed: what is left over comes from an
-/// aborted or failed editor session and is no longer recoverable state.
+/// aborted or failed editor session and is no longer recoverable state. A
+/// draft another process has open in an editor is left alone.
 fn prune_drafts_for_rune(store_name: &str, rune_id: &str) {
     let (Ok(parsed), Ok(root)) = (parse_full_id(rune_id), drafts_root(store_name)) else {
         return;
@@ -749,7 +813,8 @@ fn prune_drafts_for_rune(store_name: &str, rune_id: &str) {
     };
     let prefix = format!("{rune_id}--");
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) && !draft_in_use(&entry.path())
+        {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -774,7 +839,7 @@ fn prune_aged_drafts(store_name: &str, max_age: std::time::Duration) -> Result<u
                 .ok()
                 .and_then(|modified| now.duration_since(modified).ok())
                 .is_some_and(|age| age >= max_age);
-            if aged && fs::remove_file(entry.path()).is_ok() {
+            if aged && !draft_in_use(&entry.path()) && fs::remove_file(entry.path()).is_ok() {
                 removed += 1;
             }
         }
@@ -834,13 +899,19 @@ fn resolve_store_with_context(
     store_hint: Option<&str>,
 ) -> Result<Store> {
     let store = pick_store(stores, user_config, cwd, store_hint)?;
-    // A jj store is listed but not opened; converting it is rn-uf6.
+    refuse_jj_store(user_config, &store)?;
+    Ok(store)
+}
+
+/// A jj store is listed but never opened or written; converting it is
+/// rn-uf6.
+fn refuse_jj_store(user_config: &UserConfig, store: &Store) -> Result<()> {
     if !engine::is_store(&store.path)
         && (store.path.join(".jj").is_dir() || is_jj_backend(user_config, &store.name))
     {
-        return Err(Error::new(engine::jj_store_message(&store.path)));
+        return Err(Error::new(engine::jj_store_message(&store.name)));
     }
-    Ok(store)
+    Ok(())
 }
 
 /// Whether the config still names `store`'s backend as jj.
@@ -968,6 +1039,21 @@ fn resolve_rune_id(
 /// A full id's file, found without parsing a document (rn-6at): where the
 /// cache last saw it, if a file of that id's name is still there, else from
 /// the project's directory listings.
+/// Resolve a rune, take its store's write lock, then resolve it again (a
+/// move that landed while this waited is seen). Every read-modify-record of
+/// a rune starts here, so its read and its write happen under one lock.
+fn resolve_rune_locked(
+    stores: &[Store],
+    user_config: &UserConfig,
+    cwd: &Path,
+    id_spec: &str,
+) -> Result<(Store, PathBuf, engine::WriteLock)> {
+    let (store, _) = resolve_rune_id(stores, user_config, cwd, id_spec)?;
+    let lock = engine_for(&store)?.lock_write()?;
+    let (store, path) = resolve_rune_id(stores, user_config, cwd, id_spec)?;
+    Ok((store, path, lock))
+}
+
 fn resolve_full_id(store: &Store, full_id: &str) -> Result<PathBuf> {
     if let Ok(Some(rel)) = cache::lookup_path(store, full_id) {
         if layout::path_matches(&rel, full_id) && store.path.join(&rel).is_file() {
@@ -1939,7 +2025,7 @@ fn create_rune(
     if let Some(assignee_value) = assignee {
         doc.assignee = Some(assignee_value.to_string());
     }
-    fs::write(&path, render_doc(&doc))?;
+    write_atomic(&path, render_doc(&doc))?;
     Ok((full_id, path))
 }
 
@@ -1965,7 +2051,7 @@ fn create_milestone(
     if !labels.is_empty() {
         doc.labels = labels.to_vec();
     }
-    fs::write(&path, render_doc(&doc))?;
+    write_atomic(&path, render_doc(&doc))?;
     Ok((full_id, path))
 }
 
@@ -2095,9 +2181,9 @@ fn run_new(args: NewArgs) -> Result<()> {
 
     // Allocating the id, checking it is free, writing the file and recording
     // it happen under the store's write lock, so two `new` processes never
-    // take the same id. It is released before an editor opens.
-    let engine = engine_for(&store)?;
-    let mut write_lock = Some(engine.lock_write()?);
+    // take the same id. An editor session (`-e`) drops it while the editor
+    // is open.
+    let mut lock = Some(engine_for(&store)?.lock_write()?);
     let (identifier, doc_path) = if kind == "milestone" {
         create_milestone(
             &store,
@@ -2138,14 +2224,17 @@ fn run_new(args: NewArgs) -> Result<()> {
         let (body, effective_title) = ensure_title(&doc.body, &title);
         doc.body = body;
         doc.title = effective_title;
-        fs::write(&doc_path, render_doc(&doc))?;
+        write_atomic(&doc_path, render_doc(&doc))?;
     } else if edit {
         // Use a draft file so the original stays clean until validation passes
         let original_content = fs::read_to_string(&doc_path)?;
         let tmp_path = draft_path(&store.name, &identifier, &title, &original_content)?;
         fs::copy(&doc_path, &tmp_path)?;
-        write_lock = None;
+        let session = DraftSession::open(&tmp_path)?;
+        drop(lock.take());
         open_editor(&tmp_path)?;
+        lock = Some(engine_for(&store)?.lock_write()?);
+        drop(session);
         let mut edited_doc = parse_doc(&tmp_path)?;
         // Validate after editor changes
         if let Err(e) = normalize_status(&mut edited_doc, &states) {
@@ -2175,7 +2264,7 @@ fn run_new(args: NewArgs) -> Result<()> {
         let (body, effective_title) = ensure_title(&doc.body, &title);
         doc.body = body;
         doc.title = effective_title;
-        fs::write(&doc_path, render_doc(&doc))?;
+        write_atomic(&doc_path, render_doc(&doc))?;
         let _ = fs::remove_file(&tmp_path);
     }
     let final_path = reconcile_filename(&store, &doc_path, &identifier)?;
@@ -2198,7 +2287,7 @@ fn run_new(args: NewArgs) -> Result<()> {
             None,
         )?;
     }
-    drop(write_lock);
+    drop(lock);
     let abs_path = absolute_path(&final_path, &cwd);
     if json {
         let out = serde_json::json!({
@@ -3694,15 +3783,19 @@ fn run_edit(args: EditArgs) -> Result<()> {
         message,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
-    let (store, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)?;
     // Flag and file edits read, rewrite and record under the write lock; an
-    // editor session must not hold it.
-    let _lock = if edit {
-        None
+    // editor session must not hold it, and takes it to save (below).
+    let (store, path, mut lock) = if edit {
+        let (store, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)?;
+        (store, path, None)
     } else {
-        Some(engine_for(&store)?.lock_write()?)
+        let (store, path, lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
+        (store, path, Some(lock))
     };
-    let mut doc = parse_doc(&path)?;
+    // The text the edit starts from: an editor session refuses to save
+    // over anything else.
+    let original_text = fs::read_to_string(&path)?;
+    let mut doc = parse_doc_text(&original_text, &path)?;
     let original_doc = doc.clone();
     let original_title = doc.title.clone();
     let has_field_edits = title.is_some()
@@ -3816,12 +3909,13 @@ fn run_edit(args: EditArgs) -> Result<()> {
     }
 
     if has_field_edits || has_file {
-        fs::write(&path, render_doc(&doc))?;
+        write_atomic(&path, render_doc(&doc))?;
     } else if edit || editor_available() {
         // Use a draft file for editor-based edits so we can validate before writing
         let original_content = render_doc(&original_doc);
         let tmp_path = draft_path(&store.name, &doc.id, &original_title, &original_content)?;
-        fs::copy(&path, &tmp_path)?;
+        fs::write(&tmp_path, &original_text)?;
+        let session = DraftSession::open(&tmp_path)?;
         open_editor(&tmp_path)?;
         let mut edited_doc = parse_doc(&tmp_path)?;
         // Validate status after editor changes
@@ -3852,12 +3946,31 @@ fn run_edit(args: EditArgs) -> Result<()> {
         let (body, effective_title) = ensure_title(&doc.body, &original_title);
         doc.body = body;
         doc.title = effective_title;
-        fs::write(&path, render_doc(&doc))?;
+        // Save under the lock, and only over the text the editor started
+        // from: a change recorded or written meanwhile is never reverted.
+        // Merging it in is rn-ghj; until then the edit is refused and kept.
+        lock = Some(engine_for(&store)?.lock_write()?);
+        let current = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)
+            .ok()
+            .filter(|(_, current)| *current == path)
+            .and_then(|(_, current)| fs::read_to_string(current).ok());
+        if current.as_deref() != Some(original_text.as_str()) {
+            eprintln!("error: {id} changed while the editor was open; your edits were not applied");
+            eprintln!("Your edits are saved in: {}", tmp_path.display());
+            eprintln!(
+                "Compare with `runes show {id}`, bring its changes into the draft, then apply with: runes edit {id} -f {}",
+                tmp_path.display()
+            );
+            return Err(Error::new("Rune changed while the editor was open"));
+        }
+        write_atomic(&path, render_doc(&doc))?;
         // Clean up tmp file on success
+        drop(session);
         let _ = fs::remove_file(&tmp_path);
     } else {
         return Err(Error::new("No edits specified and no editor available"));
     }
+    let _lock = lock;
     let final_path = reconcile_filename(&store, &path, &doc.id)?;
     prune_drafts_for_rune(&store.name, &doc.id);
     let snippets = edit_change_snippets(&original_doc, &doc);
@@ -3882,7 +3995,6 @@ fn run_comment(args: CommentArgs) -> Result<()> {
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
     let (store, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)?;
-    let doc = parse_doc(&path)?;
 
     // Get comment text from -m, -f, or editor
     let comment_text = if let Some(msg) = message {
@@ -3894,10 +4006,14 @@ fn run_comment(args: CommentArgs) -> Result<()> {
             fs::read_to_string(&file_path)?
         }
     } else if editor_available() {
+        // Only to name the draft; the rune is read again under the lock.
+        let doc = parse_doc(&path)?;
         let tmp_path = draft_path(&store.name, &doc.id, &format!("comment {}", doc.title), "")?;
         fs::write(&tmp_path, "")?;
+        let session = DraftSession::open(&tmp_path)?;
         open_editor(&tmp_path)?;
         let text = fs::read_to_string(&tmp_path)?;
+        drop(session);
         let _ = fs::remove_file(&tmp_path);
         if text.trim().is_empty() {
             return Err(Error::new("Empty comment, aborting"));
@@ -3913,7 +4029,7 @@ fn run_comment(args: CommentArgs) -> Result<()> {
 
     // Read, rewrite and record the rune under the write lock (never across
     // the editor above), so a concurrent writer's comment is not lost.
-    let _lock = engine_for(&store)?.lock_write()?;
+    let (store, path, _lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
     let mut doc = parse_doc(&path)?;
 
     // Find or create the Comments section in the body
@@ -3998,7 +4114,7 @@ fn run_comment(args: CommentArgs) -> Result<()> {
     }
 
     doc.body = new_body;
-    fs::write(&path, render_doc(&doc))?;
+    write_atomic(&path, render_doc(&doc))?;
     prune_drafts_for_rune(&store.name, &doc.id);
     let default_msg = build_commit_message("Comment on", &doc.id, &[]);
     maybe_commit(
@@ -4108,6 +4224,7 @@ fn move_rune(
     to_parent: Option<&str>,
 ) -> Result<PathBuf> {
     let source_doc = parse_doc(source_path)?;
+    engine::pause_point("move-read");
     let parsed = parse_full_id(&source_doc.id)?;
     let file_name = source_path
         .file_name()
@@ -4145,9 +4262,9 @@ fn move_rune(
         if source_path != target_path {
             move_in_store(from_store, source_path, &target_path)?;
         }
-        fs::write(&target_path, render_doc(&target_doc))?;
+        write_atomic(&target_path, render_doc(&target_doc))?;
     } else {
-        fs::write(&target_path, render_doc(&target_doc))?;
+        write_atomic(&target_path, render_doc(&target_doc))?;
         fs::remove_file(source_path)?;
     }
     println!("Moved {}", target_doc.id);
@@ -4162,10 +4279,20 @@ fn run_move(args: MoveArgs) -> Result<()> {
         message,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
-    let (from_store, source_path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)?;
-    let source_doc = parse_doc(&source_path)?;
     let (to_store, project) =
         resolve_store_and_project_required(&cfg, &user_cfg, &cwd, None, &target_project)?;
+    // Both stores' locks, in path order, so two moves in opposite
+    // directions cannot deadlock.
+    let (from_store, _) = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)?;
+    let mut roots = vec![from_store.clone(), to_store.clone()];
+    roots.sort_by(|a, b| a.path.cmp(&b.path));
+    roots.dedup_by(|a, b| a.path == b.path);
+    let _locks = roots
+        .iter()
+        .map(|store| engine_for(store)?.lock_write())
+        .collect::<Result<Vec<_>>>()?;
+    let (from_store, source_path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)?;
+    let source_doc = parse_doc(&source_path)?;
     let target_path = move_rune(
         &from_store,
         &to_store,
@@ -4213,7 +4340,7 @@ fn run_archive(args: ArchiveArgs) -> Result<()> {
         message,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
-    let (store, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)?;
+    let (store, path, _lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
     let (doc, paths) = archive_rune(&path)?;
     let default_msg = format!("Archive {}", doc.id);
     maybe_commit(
@@ -4248,7 +4375,7 @@ fn archive_rune(source_path: &Path) -> Result<(RuneDoc, Vec<PathBuf>)> {
         let mut each = parse_doc(path)?;
         if !each.archived {
             each.archived = true;
-            fs::write(path, render_doc(&each))?;
+            write_atomic(path, render_doc(&each))?;
         }
     }
     Ok((doc, paths))
@@ -4261,7 +4388,7 @@ fn run_delete(args: DeleteArgs) -> Result<()> {
         message,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
-    let (store, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)?;
+    let (store, path, _lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
     let rel_path = path
         .strip_prefix(&store.path)
         .map_err(|e| Error::new(e.to_string()))?;
@@ -4807,7 +4934,7 @@ fn run_restore(args: RestoreArgs) -> Result<()> {
         message,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
-    let (store, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)?;
+    let (store, path, _lock) = resolve_rune_locked(&cfg, &user_cfg, &cwd, &id)?;
     let rel_path = path
         .strip_prefix(&store.path)
         .map_err(|e| Error::new(e.to_string()))?;
@@ -4820,7 +4947,7 @@ fn run_restore(args: RestoreArgs) -> Result<()> {
                 rel_path.display()
             ))
         })?;
-    fs::write(&path, &contents)?;
+    write_atomic(&path, &contents)?;
     let doc = parse_doc(&path)?;
     let final_path = reconcile_filename(&store, &path, &doc.id)?;
     let short_rev = &revision[..revision.len().min(12)];
@@ -4853,7 +4980,11 @@ fn run_sync(args: SyncArgs) -> Result<()> {
         )?]
     };
     for store in &stores {
-        engine_for(store)?;
+        // A jj store blocks only itself.
+        if let Err(err) = refuse_jj_store(&user_cfg, store).and_then(|_| engine_for(store)) {
+            eprintln!("{}: skipped: {err}", store.name);
+            continue;
+        }
         println!("{}: no remote configured", store.name);
     }
     Ok(())
@@ -4894,7 +5025,7 @@ fn store_init(name: String, path: Option<PathBuf>, set_default: bool) -> Result<
 fn create_store(name: &str, path: &Path, set_default: bool) -> Result<()> {
     enforce_store_guard(path);
     if path.join(".jj").is_dir() && !engine::is_store(path) {
-        return Err(Error::new(engine::jj_store_message(path)));
+        return Err(Error::new(engine::jj_store_message(name)));
     }
     Engine::init(path)?;
     let global_path = user_config::global_config_path()?;
@@ -4932,10 +5063,11 @@ fn store_info(name: Option<String>) -> Result<()> {
     } else {
         resolve_store_with_context(&stores, &user_cfg, &cwd, None)?
     };
+    refuse_jj_store(&user_cfg, &store)?;
+    let engine = engine_for(&store)?;
     println!("store \"{}\" {{", store.name);
     println!("  engine=\"{}\"", engine::ENGINE_VERSION);
     println!("  path=\"{}\"", store.path.display());
-    let engine = engine_for(&store)?;
     let position = engine.channel_position()?;
     println!("  status {{");
     println!("    changes={}", position.changes);
@@ -5006,7 +5138,7 @@ fn migrate_store_statuses(store: &Store) -> Result<Vec<PathBuf>> {
             let Some(updated) = migrate_status_line(&fs::read_to_string(&path)?) else {
                 continue;
             };
-            fs::write(&path, updated)?;
+            write_atomic(&path, updated)?;
             let rel = path.strip_prefix(&store.path).unwrap_or(&path);
             migrated.push(rel.to_path_buf());
         }
@@ -5015,10 +5147,14 @@ fn migrate_store_statuses(store: &Store) -> Result<Vec<PathBuf>> {
 }
 
 fn store_doctor(store_name: String) -> Result<()> {
-    let store = load_store(&store_name)?;
+    let (stores, user_cfg, _) = load_context()?;
+    let store = get_store(&stores, &store_name)?;
+    // A jj store is refused before anything is written or cached for it.
+    refuse_jj_store(&user_cfg, &store)?;
+    // The migration rewrites runes: read, rewrite and record under the lock.
+    let lock = engine_for(&store)?.lock_write()?;
     let migrated = migrate_store_statuses(&store)?;
     if !migrated.is_empty() {
-        let (_, user_cfg, _) = load_context()?;
         let (author_name, author_email) = resolve_commit_author(&user_cfg, None)?;
         commit_store_changes(
             &store,
@@ -5032,6 +5168,7 @@ fn store_doctor(store_name: String) -> Result<()> {
             migrated.len()
         );
     }
+    drop(lock);
     cache::rebuild_cache(&store)?;
     println!("Cache rebuilt for {}", store.name);
     let max_age = std::time::Duration::from_secs(DRAFT_MAX_AGE_DAYS * 24 * 60 * 60);
@@ -5040,11 +5177,6 @@ fn store_doctor(store_name: String) -> Result<()> {
         println!("Pruned {pruned} draft(s) older than {DRAFT_MAX_AGE_DAYS} days");
     }
     Ok(())
-}
-
-fn load_store(name: &str) -> Result<Store> {
-    let (stores, _, _) = load_context()?;
-    get_store(&stores, name)
 }
 
 fn run_config(cmd: ConfigCommand) -> Result<()> {

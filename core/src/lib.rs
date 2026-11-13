@@ -51,3 +51,42 @@ impl From<rusqlite::Error> for Error {
         Self::new(value.to_string())
     }
 }
+
+/// Replace `path` with `contents` atomically: write a temporary file in the
+/// same directory, fsync it, then rename it over `path`. A reader sees the
+/// old file or the new one, never a partial one; a crash leaves one of the
+/// two (plus at most a stray `.<name>.<pid>.tmp`).
+///
+/// Durability: the file's data is flushed with plain `fsync(2)` before the
+/// rename (on macOS that orders the write but does not flush the drive's
+/// cache, unlike `F_FULLFSYNC`); the directory is not fsynced, so a power
+/// loss may undo the rename and leave the previous complete version.
+pub fn write_atomic(path: &std::path::Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .ok_or_else(|| Error::new(format!("{} has no directory", path.display())))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let written = (|| -> io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(contents.as_ref())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: fsync on a descriptor this closure owns.
+            if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::new(format!("write {}: {err}", path.display())));
+    }
+    Ok(())
+}

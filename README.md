@@ -196,7 +196,7 @@ See [docs/configuration.md](docs/configuration.md) for the full configuration re
 
 ### Stores
 
-A store is a version-controlled directory that holds your runes. Runes records history itself, in process, with the Pijul engine (`pijul-core`): no `pijul` or `jj` binary is needed. A store made by an older runes on jj reports `This store uses jj` and is converted once with `runes store doctor <store> --from-jj` (rn-uf6; not in this build yet).
+A store is a version-controlled directory that holds your runes. Runes records history itself, in process, with the Pijul engine (`pijul-core`): no `pijul` or `jj` binary is needed. A store made by an older runes on jj reports `This store uses jj` and is not convertible with this build: keep using the previous runes binary for it until rn-uf6 lands.
 
 `runes init` creates the first store for you, so `store init` is only needed for a second one.
 

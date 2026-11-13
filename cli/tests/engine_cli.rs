@@ -348,7 +348,7 @@ fn restore_roundtrip() {
 }
 
 #[test]
-fn opening_jj_store_points_to_doctor() {
+fn opening_jj_store_is_refused() {
     let env = TestEnv::new("jj-store");
     let path = env.home().join(".runes").join("stores").join("old");
     fs::create_dir_all(path.join(".jj")).unwrap();
@@ -359,7 +359,7 @@ fn opening_jj_store_points_to_doctor() {
         .unwrap();
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("This store uses jj. Convert it once with `runes store doctor"),
+        stderr(&out).contains("This store uses jj: `old` is not convertible with this build"),
         "{}",
         stderr(&out)
     );
@@ -387,4 +387,25 @@ fn a_jj_store_in_the_config_blocks_only_itself() {
     );
     s.new_rune("Still works");
     s.ok(&["list"]);
+    // `sync --all` reports it and goes on to the other stores.
+    let out = s.run(&["sync", "--all"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("test: no remote configured"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stderr(&out).contains("old: skipped"), "{}", stderr(&out));
+    // Neither `store info` nor `store doctor` reads or writes anything of it.
+    let out = s.run(&["store", "info", "old"]);
+    assert!(!out.status.success());
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    let out = s.run(&["store", "doctor", "old"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("`old` is not convertible"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!s.env.runes_home().join("cache").join("old.sqlite").exists());
 }
