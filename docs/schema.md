@@ -3,7 +3,7 @@
 ## Core Concepts
 
 - **Store**: an independent version-controlled directory (e.g. `proj`, `work`), recorded with the Pijul engine. Each rune change is one Pijul change.
-- **Project**: a directory inside a store. Creating a directory creates a project.
+- **Project**: a directory inside a store. Creating a directory creates a project. Its name is 1 to 64 characters from `a`-`z`, `0`-`9` and `_`, starting with a letter or digit: what a store may hold and exchange (`engine::store_paths::is_project`); `new` and `move` refuse other names.
 - **Rune doc**: a markdown file with KDL frontmatter, of one kind (`task`, `bug`, `milestone`, `doc`, `decision`, or a project's own; see [Kinds](#kinds)).
 - **Ref**: canonical identifier using `<store>:<project-id>` syntax (e.g. `proj:runes-cx3`).
 
@@ -137,7 +137,11 @@ Task files:
 <short-id>--<slug>.md
 ```
 
-- The ID is canonical; the slug is for readability.
+- The ID is canonical; the slug is for readability, cut to 100 bytes
+  (`layout::SLUG_MAX`) so a long title still names a file every file system
+  and every replica accepts.
+- A custom short ID (`new --id`) is 1 to 32 characters from `a`-`z` and
+  `0`-`9`.
 - The CLI auto-renames the slug on title changes, in the same directory.
 - Resolution works even if the slug is stale: only the `<short-id>--` prefix
   is matched.

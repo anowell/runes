@@ -812,3 +812,184 @@ fn pulled_changes_reach_the_index_without_fresh() {
         "{shown}"
     );
 }
+
+/// Everything the CLI makes, a store's allow-rule accepts: a store with
+/// two projects, a full bucket and its overflow (`.1`), a milestone with a
+/// child, an archived rune, the built-in non-task kinds, a custom kind with
+/// its template, a long title and an odd one, a moved rune, comments and
+/// the mailmap clones through the exchange whole (rn-esd store rules).
+#[test]
+fn a_store_with_every_kind_of_object_clones_whole() {
+    use runes_core::engine::{Author, ChangeMeta};
+    let hub = Machine::new("every-object", "Ana <ana@example.com>");
+    hub.init();
+    let first = hub.new_rune("Seed");
+    // Fill the seed's bucket with recorded runes, so the next `new` starts
+    // its overflow bucket.
+    let seed: serde_json::Value =
+        serde_json::from_str(&hub.ok(&["show", &format!("s:{first}"), "--json"])).unwrap();
+    let bucket_rel = PathBuf::from(seed["relPath"].as_str().unwrap())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    {
+        let mut batch = Vec::new();
+        for i in 1..runes_core::layout::BUCKET_CAPACITY {
+            let rel = bucket_rel.join(format!("f{i:04}--filler.md"));
+            fs::write(
+                hub.store().join(&rel),
+                format!("---\ntask \"proj-f{i:04}\" {{\n  status \"todo\"\n}}\n---\n\n# F\n"),
+            )
+            .unwrap();
+            batch.push(rel);
+        }
+        let e = hub.engine();
+        let lock = e.lock_write().unwrap();
+        e.record(
+            &lock,
+            &batch,
+            &ChangeMeta::new("fill", Author::new("f", "f@example.com")),
+        )
+        .unwrap();
+    }
+    let overflow = hub.new_rune("Overflow");
+    let overflow_rel: serde_json::Value =
+        serde_json::from_str(&hub.ok(&["show", &format!("s:{overflow}"), "--json"])).unwrap();
+    assert!(
+        overflow_rel["relPath"].as_str().unwrap().contains(".1/"),
+        "{overflow_rel}"
+    );
+    let milestone = {
+        let out = hub.ok(&[
+            "new",
+            "--project",
+            "s:proj",
+            "Release one",
+            "--kind",
+            "milestone",
+            "--commit",
+            "--json",
+        ]);
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    hub.ok(&[
+        "new",
+        "--project",
+        "s:proj",
+        "Child",
+        "--parent",
+        &milestone,
+        "--commit",
+    ]);
+    let archived = hub.new_rune("Old news");
+    hub.ok(&["archive", &format!("s:{archived}")]);
+    hub.ok(&[
+        "new",
+        "--project",
+        "s:proj",
+        "A doc",
+        "--kind",
+        "doc",
+        "--commit",
+    ]);
+    hub.ok(&[
+        "new",
+        "--project",
+        "s:proj",
+        "A decision",
+        "--kind",
+        "decision",
+        "--commit",
+    ]);
+    // A custom kind: declared, with its template, then a rune of it.
+    let kinds = hub.store().join("proj").join(".kinds");
+    fs::create_dir_all(&kinds).unwrap();
+    fs::write(kinds.join("schema.kdl"), "kind \"spike\"\n").unwrap();
+    fs::write(kinds.join("spike.md"), "## Question\n\n## Answer\n").unwrap();
+    hub.ok(&[
+        "new",
+        "--project",
+        "s:proj",
+        "A spike",
+        "--kind",
+        "spike",
+        "--commit",
+    ]);
+    // `commit` records runes only; the kind files are recorded directly.
+    {
+        let e = hub.engine();
+        let lock = e.lock_write().unwrap();
+        let rels: Vec<PathBuf> = ["proj/.kinds/schema.kdl", "proj/.kinds/spike.md"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        e.record(
+            &lock,
+            &rels,
+            &ChangeMeta::new("kinds", Author::new("Ana", "ana@example.com")),
+        )
+        .unwrap()
+        .unwrap();
+    }
+    hub.ok(&[
+        "new",
+        "--project",
+        "s:proj",
+        &"Long title ".repeat(40),
+        "--commit",
+    ]);
+    hub.ok(&[
+        "new",
+        "--project",
+        "s:proj",
+        "¿Qué? -- Ünïcode & <tags> !!",
+        "--commit",
+    ]);
+    let moved = hub.new_rune("Moving");
+    hub.ok(&["new", "--project", "s:other", "Elsewhere", "--commit"]);
+    hub.ok(&["move", &format!("s:{moved}"), "--project", "other"]);
+    hub.ok(&["comment", &format!("s:{first}"), "-m", "a comment"]);
+    hub.ok(&["commit", "--store", "s"]);
+
+    // Names the allow-rule refuses are refused when made, never at a pull.
+    for args in [
+        vec!["new", "--project", "s:BadProj", "Upper", "--commit"],
+        vec!["new", "--project", "s:a.b", "Dotted", "--commit"],
+        vec![
+            "new",
+            "--project",
+            "s:proj",
+            "Upper id",
+            "--id",
+            "ABC",
+            "--commit",
+        ],
+    ] {
+        let out = hub.run(&args);
+        assert!(!out.status.success(), "{args:?}");
+    }
+
+    let m = Machine::new("every-object-clone", "Bo <bo@example.com>");
+    m.ok(&[
+        "store",
+        "clone",
+        &hub.store_s(),
+        "--name",
+        "s",
+        "--path",
+        &m.store_s(),
+    ]);
+    assert_eq!(m.changes(), hub.changes());
+    assert_eq!(m.checkout(), hub.checkout());
+    let files = hub.checkout();
+    assert!(
+        files.keys().any(|p| p.ends_with("/_milestone.md")),
+        "{:?}",
+        files.keys()
+    );
+    assert!(files.keys().any(|p| p.starts_with("proj/.kinds/")));
+    assert!(files.keys().any(|p| p.starts_with("other/")));
+}

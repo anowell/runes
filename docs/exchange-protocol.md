@@ -172,10 +172,16 @@ excepted, uppercase base32), so no two differ only in case or Unicode
 normalisation and none ends in a dot or space: `.PIJUL`, an NFD `.pijul`,
 `rn.` and `RN/` next to `rn/` are all refused. Runes directly in a project
 or `_archive` (the layout before buckets) stay allowed for migrated stores.
-The rule applies to what is received, not to what a person records locally.
-Shown: `received_paths_follow_the_store_allow_rule` (21 hostile names),
-`a_move_out_of_the_allowed_layout_is_refused`, the unit tests in
-`store_paths.rs`.
+The rule applies to what is received, not to what a person records locally;
+the CLI makes nothing it refuses: `new` and `move` refuse a project name or a
+custom `--id` outside the grammar, and a rune's slug is cut to 100 bytes
+(`layout::SLUG_MAX`). Shown: `received_paths_follow_the_store_allow_rule`
+(21 hostile names), `a_move_out_of_the_allowed_layout_is_refused`, the unit
+tests in `store_paths.rs`, and
+`cli/tests/remotes.rs::a_store_with_every_kind_of_object_clones_whole` (two
+projects, a full bucket and its `.1` overflow, a milestone with a child, an
+archived rune, doc and decision kinds, a custom kind with its files, a long
+and an odd title, a moved rune, comments, the mailmap).
 
 ### Bookkeeping (Decided)
 

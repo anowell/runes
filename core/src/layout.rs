@@ -172,14 +172,31 @@ pub fn place(store: &Path, project: &str, epoch_year: i16, today: Date) -> Resul
     Ok(Path::new(project).join(bucket.name(epoch_year)))
 }
 
+/// The longest slug in a rune's file or container name, in bytes: a long
+/// title still gives a name every file system takes (255 bytes) and a
+/// store's allow-rule accepts (`engine::store_paths`, stem at most 240).
+pub const SLUG_MAX: usize = 100;
+
+/// The title's slug, cut to [`SLUG_MAX`] (slugs are ASCII).
+fn file_slug(title: &str) -> String {
+    let mut slug = crate::model::slugify(title);
+    if slug.len() > SLUG_MAX {
+        slug.truncate(SLUG_MAX);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+    }
+    slug
+}
+
 /// File name of a rune: `<short>--<slug>.md`.
 pub fn rune_file_name(short: &str, title: &str) -> String {
-    format!("{short}--{}.md", crate::model::slugify(title))
+    format!("{short}--{}.md", file_slug(title))
 }
 
 /// Directory name of a milestone container: `<short>--<slug>`.
 pub fn container_name(short: &str, title: &str) -> String {
-    format!("{short}--{}", crate::model::slugify(title))
+    format!("{short}--{}", file_slug(title))
 }
 
 fn components(path: &Path) -> Vec<String> {
@@ -416,6 +433,17 @@ fn contains_dashes(bytes: &[u8]) -> bool {
 mod tests {
     use super::*;
     use jiff::civil::date;
+
+    #[test]
+    fn long_titles_give_bounded_names() {
+        let name = rune_file_name("abcde", &"Long title ".repeat(40));
+        assert!(name.len() <= 5 + 2 + SLUG_MAX + 3, "{name}");
+        assert!(name.starts_with("abcde--long-title-") && name.ends_with(".md"));
+        assert!(crate::engine::store_paths::allowed(
+            &format!("proj/{name}"),
+            2026
+        ));
+    }
 
     #[test]
     fn bucket_name_from_date() {

@@ -1461,6 +1461,12 @@ fn new_short_id(store: &Store, project: &str, dir: &Path) -> Result<String> {
 /// The directory a new rune of `project` goes in (absolute): its latest
 /// bucket, or a new one (rn-ypb).
 fn placement_dir(store: &Store, project: &str) -> Result<PathBuf> {
+    // A project directory the exchange would refuse is never made.
+    if !engine::store_paths::is_project(project) {
+        return Err(Error::new(format!(
+            "project name '{project}' must be 1 to 64 characters from a-z, 0-9 and _, starting with a letter or digit (docs/schema.md)"
+        )));
+    }
     let epoch_year = engine_for(store)?.store_id()?.epoch_year;
     let rel = layout::place(&store.path, project, epoch_year, layout::today_utc())?;
     Ok(store.path.join(rel))
@@ -2419,10 +2425,17 @@ fn custom_or_new_short_id(
     let Some(short) = short_override else {
         return new_short_id(store, project, dir);
     };
-    if short.is_empty() || short.contains('-') || short.contains('/') {
-        return Err(Error::new(
-            "Custom short ids may not be empty or contain '-' or '/'",
-        ));
+    // What a store may hold (engine::store_paths): a short id of 1 to 32
+    // characters from a-z and 0-9, so the rune can be pulled and cloned.
+    if short.is_empty()
+        || short.len() > 32
+        || !short
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return Err(Error::new(format!(
+            "custom short id '{short}' must be 1 to 32 characters from a-z and 0-9"
+        )));
     }
     let full_id = format!("{project}-{short}");
     if id_exists(store, &full_id)? {
