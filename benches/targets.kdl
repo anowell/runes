@@ -18,14 +18,15 @@ target "list.all" tier="small" p95-ms=51 gate=#true owner="rn-roa"
 target "search.one-match" tier="small" p95-ms=17 gate=#true owner="rn-roa"
 target "log.one" tier="small" p95-ms=45 gate=#true owner="rn-roa"
 
-// standard. rn-cjn rows: measured + 50% within the rn-cjn caps (commit.one
-// stays at its 50ms cap; measured 46.7ms). Steady state: cache built, runes aged.
-target "startup" tier="standard" p95-ms=6.5 gate=#true owner="rn-cjn"
+// standard. rn-cjn rows: the worse of two runs + 50%, within the rn-cjn caps (commit.one
+// stays at its 50ms cap; measured 42-52ms; startup ranged 3.8-7.2ms). Steady
+// state: cache built, runes aged.
+target "startup" tier="standard" p95-ms=11 gate=#true owner="rn-cjn"
 target "engine.open" tier="standard" p95-ms=0.15 gate=#true owner="rn-cjn"
-target "restore.one" tier="standard" p95-ms=81 gate=#true owner="rn-cjn"
-target "diff.revision" tier="standard" p95-ms=27 gate=#true owner="rn-cjn"
-target "show.revision" tier="standard" p95-ms=45 gate=#true owner="rn-cjn"
-target "diff.one" tier="standard" p95-ms=9 gate=#true owner="rn-cjn"
+target "restore.one" tier="standard" p95-ms=95 gate=#true owner="rn-cjn"
+target "diff.revision" tier="standard" p95-ms=37 gate=#true owner="rn-cjn"
+target "show.revision" tier="standard" p95-ms=54 gate=#true owner="rn-cjn"
+target "diff.one" tier="standard" p95-ms=21 gate=#true owner="rn-cjn"
 target "list.fresh" tier="standard" p95-ms=500 gate=#false owner="rn-xzr"
 
 target "list.page" tier="standard" p95-ms=20 gate=#false owner="rn-xzr"
