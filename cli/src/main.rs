@@ -3134,14 +3134,19 @@ fn print_issue_table(
             _ => text.to_string(),
         }
     };
-    for line in table::render(
+    let style: Option<table::Style> = color::is_color_enabled().then_some(&style);
+    let lines = table::render(
         &cols,
         &cells,
         table::output_width(),
         columns.is_some(),
-        &style,
-    ) {
-        println!("{line}");
+        style,
+    );
+    // One locked, buffered writer: `list --all` prints every row.
+    use std::io::Write;
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    for line in lines {
+        let _ = writeln!(out, "{line}");
     }
 }
 

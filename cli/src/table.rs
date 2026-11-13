@@ -191,62 +191,66 @@ pub fn fit(
     kept
 }
 
+/// Colors a cell already padded to its width: `(column, row, text)`.
+pub type Style<'a> = &'a dyn Fn(Col, usize, &str) -> String;
+
 /// Render the table: a header, a rule, then one line per row. `style`
-/// colors a cell already padded to its width (`(column, row, text)`).
+/// colors a cell already padded to its width (`(column, row, text)`);
+/// `None` prints plain text.
 pub fn render(
     cols: &[Col],
     rows: &[Vec<String>],
     width: Option<usize>,
     explicit: bool,
-    style: &dyn Fn(Col, usize, &str) -> String,
+    style: Option<Style>,
 ) -> Vec<String> {
+    use std::borrow::Cow;
     let kept = fit(cols, rows, width, explicit);
     let last = kept.len().saturating_sub(1);
-    let line = |cells: Vec<String>| -> String {
-        let mut out = String::new();
-        for (n, cell) in cells.into_iter().enumerate() {
-            if n > 0 {
-                out.push_str("  ");
-            }
-            out.push_str(&cell);
-        }
-        out
-    };
     let mut out = Vec::with_capacity(rows.len() + 2);
-    let header: Vec<String> = kept
-        .iter()
-        .enumerate()
-        .map(|(n, (i, w))| {
-            let name = truncate(cols[*i].name(), *w);
-            if n == last {
-                name
-            } else {
-                pad(&name, *w)
-            }
-        })
-        .collect();
-    let rule: Vec<String> = kept.iter().map(|(_, w)| "-".repeat(*w)).collect();
-    out.push(clip(&line(header), width));
-    out.push(clip(&line(rule), width));
+    let mut header = String::new();
+    let mut rule = String::new();
+    for (n, (i, w)) in kept.iter().enumerate() {
+        if n > 0 {
+            header.push_str("  ");
+            rule.push_str("  ");
+        }
+        let name = truncate(cols[*i].name(), *w);
+        header.push_str(&if n == last { name } else { pad(&name, *w) });
+        rule.push_str(&"-".repeat(*w));
+    }
+    out.push(clip(&header, width));
+    out.push(clip(&rule, width));
     for (r, row) in rows.iter().enumerate() {
         // Plain text decides the cut; color goes on afterwards.
-        let plain: Vec<(Col, String)> = kept
-            .iter()
-            .enumerate()
-            .map(|(n, (i, w))| {
-                let cell = truncate(&row[*i], *w);
-                let cell = if n == last { cell } else { pad(&cell, *w) };
-                (cols[*i], cell)
-            })
-            .collect();
-        let plain_line = line(plain.iter().map(|(_, c)| c.clone()).collect());
-        if width.is_some_and(|w| plain_line.width() > w) {
-            out.push(clip(&plain_line, width));
-        } else {
-            out.push(line(
-                plain.iter().map(|(col, c)| style(*col, r, c)).collect(),
-            ));
+        let mut plain = String::new();
+        let mut styled = String::new();
+        for (n, (i, w)) in kept.iter().enumerate() {
+            if n > 0 {
+                plain.push_str("  ");
+                styled.push_str("  ");
+            }
+            // Without a width every cell already fits its column.
+            let cell: Cow<str> = match width {
+                Some(_) => Cow::Owned(truncate(&row[*i], *w)),
+                None => Cow::Borrowed(&row[*i]),
+            };
+            let cell = if n == last {
+                cell
+            } else {
+                Cow::Owned(pad(&cell, *w))
+            };
+            if let Some(style) = style {
+                styled.push_str(&style(cols[*i], r, &cell));
+            }
+            plain.push_str(&cell);
         }
+        let over = width.is_some_and(|w| plain.width() > w);
+        out.push(if over || style.is_none() {
+            clip(&plain, width)
+        } else {
+            styled
+        });
     }
     out
 }
@@ -292,7 +296,7 @@ mod tests {
     #[test]
     fn lines_fit_and_titles_stay_readable() {
         for width in [60, 80, 100, 120, 200] {
-            let lines = render(&DEFAULT, &rows(), Some(width), false, &plain);
+            let lines = render(&DEFAULT, &rows(), Some(width), false, Some(&plain));
             for line in &lines {
                 assert!(line.width() <= width, "{width}: {line:?}");
             }
@@ -301,13 +305,13 @@ mod tests {
             // The title keeps at least TITLE_MIN cells (its first words).
             assert!(first.contains("Fix the login bug that"), "{width}: {first}");
         }
-        let wide = render(&DEFAULT, &rows(), Some(200), false, &plain);
+        let wide = render(&DEFAULT, &rows(), Some(200), false, Some(&plain));
         assert!(wide[2].ends_with("overnight"), "{}", wide[2]);
     }
 
     #[test]
     fn no_width_means_no_cut() {
-        let lines = render(&DEFAULT, &rows(), None, false, &plain);
+        let lines = render(&DEFAULT, &rows(), None, false, None);
         assert!(lines[2].ends_with("expires overnight"));
         assert!(!lines.iter().any(|l| l.contains('…')));
     }
@@ -332,7 +336,7 @@ mod tests {
             .into_iter()
             .map(|r| vec![r[1].clone(), r[4].clone(), r[5].clone(), r[6].clone()])
             .collect();
-        let lines = render(&cols, &cells, Some(60), true, &plain);
+        let lines = render(&cols, &cells, Some(60), true, Some(&plain));
         assert!(lines[0].starts_with("id"));
         assert!(lines[0].contains("labels"));
         for line in &lines {
