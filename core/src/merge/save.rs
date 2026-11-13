@@ -143,10 +143,10 @@ pub fn save(engine: &Engine, lock: &WriteLock, edit: &Edit) -> Result<Saved> {
     // while the plan is computed is seen just before the write and folded
     // as a draft, never overwritten (review H2).
     let mut expect: Option<Vec<u8>> = std::fs::read(&full).ok();
-    let draft_base = match edit.draft {
-        Some((_, base)) => Some(base.clone()),
-        None => Base::of(engine, edit.path)?,
-    };
+    // A draft found only at write time was made from the recorded state:
+    // read lazily, as the common save has none.
+    let mut draft_base: Option<Base> = edit.draft.map(|(_, base)| base.clone());
+
     let mut draft_text: Option<String> = edit.draft.map(|(t, _)| t.to_string());
     let mut temporary_all: Vec<Hash> = Vec::new();
     let mut tries = 0;
@@ -189,6 +189,11 @@ pub fn save(engine: &Engine, lock: &WriteLock, edit: &Edit) -> Result<Saved> {
             ))
         })?);
         expect = Some(now);
+        if draft_base.is_none() {
+            // Nothing of this save is on the channel yet: this is the
+            // recorded state the new draft was made from.
+            draft_base = Base::of(engine, edit.path)?;
+        }
     };
     raw::raw_crash_point("save-after-write");
     let mut report = Report::default();
