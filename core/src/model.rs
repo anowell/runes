@@ -163,7 +163,16 @@ fn collect_block_lines(fm_lines: &[String], root_idx: usize) -> Vec<String> {
         if trimmed == "}" && depth <= 1 {
             break;
         }
-        block_lines.push(trimmed.to_string());
+        // A line inside a child's block keeps its depth below the root's
+        // children, so a rewrite does not flatten a nested node (CLI fuzz
+        // 0xf9019: `comment` reindented a person's `    k "v"`).
+        let level = if trimmed.starts_with('}') {
+            depth - 1
+        } else {
+            depth
+        };
+        let indent = "  ".repeat((level - 1).max(0) as usize);
+        block_lines.push(format!("{indent}{trimmed}"));
         depth += opens;
         depth -= closes;
     }
@@ -178,7 +187,7 @@ fn parse_block_lines(block_lines: &[String], doc: &mut RuneDoc) {
                 in_relations = false;
                 continue;
             }
-            parse_relation_line(doc, line);
+            parse_relation_line(doc, line.trim());
             continue;
         }
         if line == "relations {" {

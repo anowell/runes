@@ -284,3 +284,31 @@ fn edit_of_a_relabelled_conflict_records_no_marker_text() {
     };
     assert_eq!(lines(ms[0].read(&id)), lines(ms[1].read(&id)));
 }
+
+/// Fuzz 0xf9019 (DraftLost): a command that rewrites the frontmatter
+/// flattened a nested custom node a person recorded (`    k "v"` became
+/// `  k "v"`). Lines inside a child's block keep their depth.
+#[test]
+fn a_rewrite_keeps_a_nested_custom_node_as_written() {
+    let (_hub, ms) = network("div-nested", 1);
+    let id = ms[0].json(&["new", "--project", "s:other", "Other", "--commit"])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sid = format!("s:{id}");
+    let path = ms[0].store().join(ms[0].rel(&id));
+    let text = fs::read_to_string(&path).unwrap().replacen(
+        "  status \"todo\"\n",
+        "  status \"todo\"\n  meta {\n    k \"v\"\n    inner {\n      deep 1\n    }\n  }\n",
+        1,
+    );
+    fs::write(&path, &text).unwrap();
+    ms[0].ok(&["commit", &sid, "-m", "nested"]);
+    ms[0].ok(&["comment", &sid, "-m", "hello"]);
+    ms[0].ok(&["edit", &sid, "-m", "s", "--status", "wip"]);
+    let after = ms[0].read(&id);
+    assert!(
+        after.contains("  meta {\n    k \"v\"\n    inner {\n      deep 1\n    }\n  }\n"),
+        "{after}"
+    );
+}

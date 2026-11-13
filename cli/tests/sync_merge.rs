@@ -1122,11 +1122,22 @@ fn sync_trial_full_pinned(seed: u64, rounds: usize, log: &mut Vec<String>) -> Re
                         ""
                     }
                 ));
-                if !m.read(&id).lines().any(|l| l == line) {
+                // A refused session's text is in the file the refusal
+                // names, not in the rune.
+                let kept = match stderr
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Your edits are saved in: "))
+                {
+                    Some(saved) if !out.status.success() => {
+                        fs::read_to_string(saved.trim()).unwrap_or_default()
+                    }
+                    _ => m.read(&id),
+                };
+                if !kept.lines().any(|l| l == line) {
                     return Err(full_failure(
                         FailureKind::DraftLost,
                         BTreeSet::from([id.clone()]),
-                        format!("editor line {line:?} lost:\n{}", m.read(&id)),
+                        format!("editor line {line:?} lost:\n{kept}"),
                     ));
                 }
             }
