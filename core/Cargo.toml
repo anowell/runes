@@ -3,21 +3,16 @@ name = "runes-core"
 version = "0.1.0"
 edition = "2021"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
 [dependencies]
 rusqlite = { version = "0.35", features = ["bundled"] }
-jj-lib = "0.38.0"
-libpijul = "1.0.0-beta.11"
-anyhow = "1.0.102"
-pollster = "0.4.0"
-pijul-config = "1.0.0-beta.10"
-pijul-identity = "1.0.0-beta.11"
-pijul-interaction = "1.0.0-beta.10"
-pijul-macros = "1.0.0-beta.11"
-pijul-remote = "1.0.0-beta.11"
-pijul-repository = "1.0.0-beta.10"
-tokio = { version = "1.50.0", features = ["rt-multi-thread", "sync"] }
+# The only Pijul crate Runes links (rn-j5m, rn-4wp Licence). beta.26 does not
+# build without `git2` (record.rs, pristine/mod.rs), so all three are named.
+pijul-core = { version = "=1.0.0-beta.26", default-features = false, features = ["ondisk-repos", "text-changes", "git2"] }
+jiff = "0.2"
+similar = "2.7.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+serde_json = "1.0"

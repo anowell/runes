@@ -1,0 +1,396 @@
+//! Contract tests for the engine layer on pijul-core beta.26 (rn-cjn).
+//! Library only: no `pijul` or `jj` binary, no home directory.
+
+use runes_core::engine::{Author, ChangeMeta, Engine};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct TempStore {
+    root: PathBuf,
+}
+
+impl TempStore {
+    fn new(name: &str) -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "runes-engine-{name}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        Self { root }
+    }
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fn read(&self, rel: &str) -> String {
+        fs::read_to_string(self.root.join(rel)).unwrap()
+    }
+}
+
+impl Drop for TempStore {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+fn meta(message: &str) -> ChangeMeta {
+    ChangeMeta::new(message, Author::new("Test User", "test@runes.dev"))
+}
+
+fn p(rel: &str) -> PathBuf {
+    PathBuf::from(rel)
+}
+
+fn rune(id: &str, body: &str) -> String {
+    format!("---\ntask \"{id}\" {{\n  status \"todo\"\n}}\n---\n\n# {id}\n\n{body}\n")
+}
+
+fn id_of(text: &str) -> Option<String> {
+    text.lines()
+        .find(|l| l.starts_with("task \""))
+        .and_then(|l| l.split('"').nth(1))
+        .map(str::to_string)
+}
+
+/// Every `.md` file under the store, as the working copy holds it.
+fn disk_files(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string();
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn record_scoped_ignores_other_drafts() {
+    let s = TempStore::new("scoped");
+    let e = Engine::init(&s.root).unwrap();
+    s.write("rn/a.md", &rune("rn-a", "one"));
+    s.write("rn/b.md", &rune("rn-b", "one"));
+    let lock = e.lock_write().unwrap();
+    e.record(&lock, &[p("rn/a.md"), p("rn/b.md")], &meta("both"))
+        .unwrap();
+    s.write("rn/a.md", &rune("rn-a", "two"));
+    s.write("rn/b.md", &rune("rn-b", "draft"));
+    let h = e.record(&lock, &[p("rn/a.md")], &meta("a only")).unwrap();
+    assert!(h.is_some());
+    assert!(!e.is_modified(&p("rn/a.md")).unwrap());
+    assert!(
+        e.is_modified(&p("rn/b.md")).unwrap(),
+        "b's draft must stay unrecorded"
+    );
+    assert_eq!(
+        e.recorded_text(&p("rn/b.md")).unwrap().unwrap(),
+        rune("rn-b", "one")
+    );
+    // Nothing to record is not a change.
+    assert!(e
+        .record(&lock, &[p("rn/a.md")], &meta("again"))
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn move_is_native_and_keeps_history() {
+    let s = TempStore::new("move");
+    let e = Engine::init(&s.root).unwrap();
+    s.write("rn/a--old.md", &rune("rn-a", "one"));
+    let lock = e.lock_write().unwrap();
+    let created = e
+        .record(&lock, &[p("rn/a--old.md")], &meta("new"))
+        .unwrap()
+        .unwrap();
+    s.write("rn/a--old.md", &rune("rn-a", "two"));
+    e.record(&lock, &[p("rn/a--old.md")], &meta("edit"))
+        .unwrap();
+    e.move_path(&lock, &p("rn/a--old.md"), &p("rn/_archive/a--new.md"))
+        .unwrap();
+    assert!(!s.root.join("rn/a--old.md").exists());
+    let moved = e
+        .record(&lock, &[p("rn/_archive/a--new.md")], &meta("move"))
+        .unwrap()
+        .unwrap();
+    let history = e.history(&p("rn/_archive/a--new.md"), 10).unwrap();
+    let hashes: Vec<_> = history.iter().map(|c| c.hash).collect();
+    assert_eq!(hashes.first(), Some(&moved), "{history:?}");
+    assert_eq!(hashes.last(), Some(&created), "{history:?}");
+    assert_eq!(history.len(), 3, "{history:?}");
+    assert!(!e.is_tracked(&p("rn/a--old.md")).unwrap());
+    assert_eq!(e.checkout().unwrap(), disk_files(&s.root));
+}
+
+#[test]
+fn concurrent_edit_follows_native_move() {
+    let a = TempStore::new("p2-a");
+    let b = TempStore::new("p2-b");
+    let id = [7u8; 32];
+    let ea = Engine::init_with_id(&a.root, &id).unwrap();
+    let eb = Engine::init_with_id(&b.root, &id).unwrap();
+    a.write("rn/x--old.md", &rune("rn-x", "line one\nline two"));
+    let la = ea.lock_write().unwrap();
+    ea.record(&la, &[p("rn/x--old.md")], &meta("new")).unwrap();
+    let lb = eb.lock_write().unwrap();
+    eb.apply_from(&lb, &ea).unwrap();
+    assert_eq!(b.read("rn/x--old.md"), rune("rn-x", "line one\nline two"));
+
+    // a renames; b edits at the old path.
+    ea.move_path(&la, &p("rn/x--old.md"), &p("rn/x--new.md"))
+        .unwrap();
+    ea.record(&la, &[p("rn/x--new.md")], &meta("rename"))
+        .unwrap();
+    b.write(
+        "rn/x--old.md",
+        &rune("rn-x", "line one\nline two\nline three"),
+    );
+    eb.record(&lb, &[p("rn/x--old.md")], &meta("edit")).unwrap();
+
+    ea.apply_from(&la, &eb).unwrap();
+    assert!(!a.root.join("rn/x--old.md").exists());
+    assert_eq!(
+        a.read("rn/x--new.md"),
+        rune("rn-x", "line one\nline two\nline three")
+    );
+}
+
+#[test]
+fn delete_is_recorded_with_ignore_missing() {
+    let s = TempStore::new("delete");
+    let e = Engine::init(&s.root).unwrap();
+    s.write("rn/a.md", &rune("rn-a", "one"));
+    s.write("rn/b.md", &rune("rn-b", "one"));
+    let lock = e.lock_write().unwrap();
+    e.record(&lock, &[p("rn/a.md"), p("rn/b.md")], &meta("both"))
+        .unwrap();
+    s.write("rn/b.md", &rune("rn-b", "draft"));
+    let h = e
+        .delete_path(&lock, &p("rn/a.md"), &meta("delete a"))
+        .unwrap();
+    assert!(h.is_some());
+    assert!(!e.is_tracked(&p("rn/a.md")).unwrap());
+    let files = e.checkout().unwrap();
+    assert!(!files.contains_key("rn/a.md"), "{:?}", files.keys());
+    // The deletion recorded nothing of b's draft.
+    assert_eq!(files["rn/b.md"], rune("rn-b", "one").into_bytes());
+}
+
+#[test]
+fn force_rediff_sees_same_second_edits() {
+    let s = TempStore::new("rediff");
+    let e = Engine::init(&s.root).unwrap();
+    let lock = e.lock_write().unwrap();
+    s.write("rn/a.md", &rune("rn-a", "aaaa"));
+    let path = s.root.join("rn/a.md");
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    e.record(&lock, &[p("rn/a.md")], &meta("one")).unwrap();
+    // Same size, same mtime: only a content diff can see it.
+    s.write("rn/a.md", &rune("rn-a", "bbbb"));
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert!(e
+        .record(&lock, &[p("rn/a.md")], &meta("two"))
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        e.recorded_text(&p("rn/a.md")).unwrap().unwrap(),
+        rune("rn-a", "bbbb")
+    );
+}
+
+#[test]
+fn move_inferred_from_frontmatter_id() {
+    let s = TempStore::new("infer");
+    let e = Engine::init(&s.root).unwrap();
+    let lock = e.lock_write().unwrap();
+    s.write("rn/a--old.md", &rune("rn-a", "one"));
+    s.write("rn/b.md", &rune("rn-b", "one"));
+    let created = e
+        .record(&lock, &[p("rn/a--old.md"), p("rn/b.md")], &meta("new"))
+        .unwrap()
+        .unwrap();
+    // A shell `mv`, then a commit naming the new path.
+    fs::rename(s.root.join("rn/a--old.md"), s.root.join("rn/a--new.md")).unwrap();
+    let moves = e.infer_moves(&lock, &[p("rn")], &id_of).unwrap();
+    assert_eq!(moves.len(), 1, "{moves:?}");
+    assert_eq!(moves[0].from, p("rn/a--old.md"));
+    let moved = e
+        .record(&lock, &[p("rn/a--new.md")], &meta("move"))
+        .unwrap()
+        .unwrap();
+    let history = e.history(&p("rn/a--new.md"), 10).unwrap();
+    assert_eq!(
+        history.iter().map(|c| c.hash).collect::<Vec<_>>(),
+        vec![moved, created]
+    );
+    assert_eq!(e.checkout().unwrap(), disk_files(&s.root));
+}
+
+#[test]
+fn contract_scoped_output_matches_full_output() {
+    let s = TempStore::new("contract");
+    let e = Engine::init(&s.root).unwrap();
+    let lock = e.lock_write().unwrap();
+    for i in 0..6 {
+        s.write(&format!("rn/r{i}.md"), &rune(&format!("rn-r{i}"), "base"));
+    }
+    let all: Vec<PathBuf> = (0..6).map(|i| p(&format!("rn/r{i}.md"))).collect();
+    e.record(&lock, &all, &meta("import")).unwrap();
+    for round in 0..3 {
+        for i in 0..6 {
+            if (i + round) % 2 == 0 {
+                s.write(
+                    &format!("rn/r{i}.md"),
+                    &rune(&format!("rn-r{i}"), &format!("round {round}")),
+                );
+                e.record(&lock, &[p(&format!("rn/r{i}.md"))], &meta("edit"))
+                    .unwrap();
+            }
+        }
+    }
+    e.move_path(&lock, &p("rn/r1.md"), &p("rn/_archive/r1.md"))
+        .unwrap();
+    e.record(&lock, &[p("rn/_archive/r1.md")], &meta("archive"))
+        .unwrap();
+    e.move_path(&lock, &p("rn/r2.md"), &p("rn/r2--renamed.md"))
+        .unwrap();
+    e.record(&lock, &[p("rn/r2--renamed.md")], &meta("rename"))
+        .unwrap();
+    e.delete_path(&lock, &p("rn/r3.md"), &meta("delete"))
+        .unwrap();
+    assert_eq!(e.checkout().unwrap(), disk_files(&s.root));
+}
+
+#[test]
+fn restore_roundtrip_and_diff_between_changes() {
+    let s = TempStore::new("revisions");
+    let e = Engine::init(&s.root).unwrap();
+    let lock = e.lock_write().unwrap();
+    s.write("rn/a.md", &rune("rn-a", "v1"));
+    let c1 = e
+        .record(&lock, &[p("rn/a.md")], &meta("v1"))
+        .unwrap()
+        .unwrap();
+    s.write("rn/b.md", &rune("rn-b", "other"));
+    e.record(&lock, &[p("rn/b.md")], &meta("b")).unwrap();
+    s.write("rn/a.md", &rune("rn-a", "v2"));
+    let c2 = e
+        .record(&lock, &[p("rn/a.md")], &meta("v2"))
+        .unwrap()
+        .unwrap();
+    s.write("rn/a.md", &rune("rn-a", "v3"));
+    e.record(&lock, &[p("rn/a.md")], &meta("v3")).unwrap();
+
+    assert_eq!(
+        e.file_at(&p("rn/a.md"), c1, true).unwrap().unwrap(),
+        rune("rn-a", "v1")
+    );
+    assert_eq!(
+        e.file_at(&p("rn/a.md"), c2, true).unwrap().unwrap(),
+        rune("rn-a", "v2")
+    );
+    assert_eq!(
+        e.file_at(&p("rn/a.md"), c2, false).unwrap().unwrap(),
+        rune("rn-a", "v1")
+    );
+    assert_eq!(e.file_at(&p("rn/a.md"), c1, false).unwrap(), None);
+    // The rewind is never committed.
+    assert_eq!(
+        e.recorded_text(&p("rn/a.md")).unwrap().unwrap(),
+        rune("rn-a", "v3")
+    );
+
+    let versions = e.file_versions(&p("rn/a.md"), 10).unwrap();
+    let texts: Vec<_> = versions.iter().map(|(_, t)| t.clone().unwrap()).collect();
+    assert_eq!(
+        texts,
+        vec![rune("rn-a", "v3"), rune("rn-a", "v2"), rune("rn-a", "v1")]
+    );
+
+    // Restore = file_at + scoped record.
+    let old = e.file_at(&p("rn/a.md"), c1, true).unwrap().unwrap();
+    s.write("rn/a.md", &old);
+    e.record(&lock, &[p("rn/a.md")], &meta("restore"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        e.recorded_text(&p("rn/a.md")).unwrap().unwrap(),
+        rune("rn-a", "v1")
+    );
+    let prefix = &c2.to_string()[..10];
+    assert_eq!(e.resolve_change(prefix).unwrap(), c2);
+}
+
+#[test]
+fn credit_names_the_change_of_each_line() {
+    let s = TempStore::new("credit");
+    let e = Engine::init(&s.root).unwrap();
+    let lock = e.lock_write().unwrap();
+    s.write("rn/a.md", "one\ntwo\n");
+    let c1 = e
+        .record(&lock, &[p("rn/a.md")], &meta("one"))
+        .unwrap()
+        .unwrap();
+    s.write("rn/a.md", "one\ntwo\nthree\nfour\n");
+    let c2 = e
+        .record(&lock, &[p("rn/a.md")], &meta("two"))
+        .unwrap()
+        .unwrap();
+    let credit = e.credit(&p("rn/a.md")).unwrap();
+    let flat: Vec<_> = credit.iter().map(|c| (c.lines.clone(), c.change)).collect();
+    assert_eq!(flat, vec![(0..2, c1), (2..4, c2)]);
+}
+
+#[test]
+fn stores_share_a_root_change_only_with_the_same_id() {
+    let a = TempStore::new("root-a");
+    let b = TempStore::new("root-b");
+    let c = TempStore::new("root-c");
+    let ea = Engine::init_with_id(&a.root, &[1; 32]).unwrap();
+    let eb = Engine::init_with_id(&b.root, &[1; 32]).unwrap();
+    let ec = Engine::init_with_id(&c.root, &[2; 32]).unwrap();
+    let state = |e: &Engine| e.channel_position().unwrap();
+    assert_eq!(state(&ea), state(&eb));
+    assert_ne!(state(&ea), state(&ec));
+    assert_eq!(state(&ea).changes, 1);
+    // The root change is bookkeeping, not part of the log runes shows.
+    assert!(ea.log(10, false).unwrap().is_empty());
+}
+
+#[test]
+fn opening_jj_store_points_to_doctor() {
+    let s = TempStore::new("jj");
+    fs::create_dir_all(s.root.join(".jj")).unwrap();
+    let err = Engine::open(&s.root)
+        .err()
+        .expect("a jj store must not open")
+        .to_string();
+    assert!(err.contains("This store uses jj"), "{err}");
+    assert!(err.contains("runes store doctor"), "{err}");
+    assert!(err.contains("--from-jj"), "{err}");
+}

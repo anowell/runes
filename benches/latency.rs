@@ -193,7 +193,7 @@ fn write_results(
     let report = serde_json::json!({
         "tier": args.tier.name(),
         "binary": binary.display().to_string(),
-        "engine": runes_core::backend::ENGINE_VERSION,
+        "engine": runes_core::engine::ENGINE_VERSION,
         "fixture": {
             "key": built.key,
             "runes": spec.runes,

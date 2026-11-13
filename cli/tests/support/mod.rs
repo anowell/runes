@@ -1,8 +1,8 @@
 //! Isolated environment for integration tests.
 //!
-//! Every process a test spawns (runes, jj, git, pijul) goes through
+//! Every process a test spawns goes through
 //! [`TestEnv::apply`], so it sees a temporary `HOME` and `RUNES_HOME`, no
-//! global or system Git config, a pijul config dir inside the home, no agent
+//! global or system Git config, no agent
 //! markers, and `RUNES_TEST_GUARD=1`:
 //! a runes binary that would still resolve to the real user's home exits 70
 //! before touching anything.
@@ -122,7 +122,6 @@ impl TestEnv {
         cmd.env("HOME", &self.home)
             .env("RUNES_HOME", self.runes_home())
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
-            .env("PIJUL_CONFIG_DIR", self.pijul_config_dir())
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("RUNES_TEST_GUARD", "1")
@@ -142,41 +141,5 @@ impl TestEnv {
         let mut cmd = self.command(env!("CARGO_BIN_EXE_runes"));
         cmd.env("RUNES_USER", "Test User <test@runes.dev>");
         cmd
-    }
-}
-
-impl TestEnv {
-    /// pijul's config dir for this home (`PIJUL_CONFIG_DIR`).
-    pub fn pijul_config_dir(&self) -> PathBuf {
-        self.home.join(".config").join("pijul")
-    }
-
-    /// Write a freshly generated, unencrypted pijul identity named `default`.
-    pub fn write_pijul_identity(&self) {
-        let secret = libpijul::key::SKey::generate(None);
-        let author = pijul_config::Author {
-            username: "test".to_string(),
-            display_name: "Test User".to_string(),
-            email: "test@runes.dev".to_string(),
-            ..Default::default()
-        };
-        let identity = pijul_identity::Complete::new(
-            "default".to_string(),
-            pijul_identity::Config::from(author),
-            secret.public_key(),
-            None,
-        );
-        let dir = self.pijul_config_dir().join("identities").join("default");
-        fs::create_dir_all(&dir).expect("create pijul identity dir");
-        fs::write(
-            dir.join("identity.toml"),
-            toml::to_string_pretty(&identity).expect("serialize identity"),
-        )
-        .expect("write identity.toml");
-        fs::write(
-            dir.join("secret_key.json"),
-            serde_json::to_string_pretty(&secret.save(None)).expect("serialize key"),
-        )
-        .expect("write secret_key.json");
     }
 }

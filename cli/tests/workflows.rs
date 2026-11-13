@@ -5,6 +5,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
 
 mod support;
+use runes_core::engine::{ChangeInfo, Engine};
 use support::TestEnv;
 
 /// A temp home, removed when the test passes.
@@ -138,12 +139,27 @@ fn initable_home(test_name: &str) -> (TestEnv, PathBuf) {
     (home, work)
 }
 
-/// A store directory `detect_backend` accepts, so tests about what init writes
-/// never need the jj binary.
+/// An empty store at the default location, made the default.
 fn seed_store_fixture(home: &Path, name: &str) {
     let path = home.join(".runes").join("stores").join(name);
-    fs::create_dir_all(path.join(".jj")).expect("create store fixture");
+    Engine::init(&path).expect("create store fixture");
     runes_ok(home, &["config", "set", "defaults.store", name, "--global"]);
+}
+
+/// The store's changes, newest first, with the paths each touched.
+fn store_log(store: &Path) -> Vec<ChangeInfo> {
+    Engine::open(store)
+        .expect("open store")
+        .log(100, true)
+        .expect("read store log")
+}
+
+/// The newest change in the store.
+fn head_change(store: &Path) -> ChangeInfo {
+    store_log(store)
+        .into_iter()
+        .next()
+        .expect("store has a change")
 }
 
 const SKILL_RELPATHS: [&str; 2] = [
@@ -215,26 +231,8 @@ fn init_installs_skill_generated_from_quickstart() {
 /// happened.
 #[test]
 fn installed_skill_describes_no_particular_machine() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-
     let (home, work) = initable_home("init-skill-neutral");
     let store_path = home.join(".runes").join("stores").join("proj");
-    runes_ok(
-        &home,
-        &[
-            "store",
-            "init",
-            "proj",
-            "--backend",
-            "jj",
-            "--path",
-            &store_path.to_string_lossy(),
-            "--default",
-        ],
-    );
 
     runes_in(&home, &work, &["init", "--project", "demo"]);
 
@@ -502,30 +500,19 @@ fn config_list_reports_provenance() {
     );
 }
 
+/// Stores need no external binary: an empty PATH still makes one.
 #[test]
-fn store_init_names_the_missing_backend() {
-    let home = unique_tmp_home("store-init-missing-backend");
-    // An empty PATH makes every backend binary missing, whatever the machine has.
+fn store_init_needs_no_binary_on_path() {
+    let home = unique_tmp_home("store-init-no-path");
     let output = runes_output_with_env(&home, &[("PATH", "")], &["store", "init", "proj"]);
-
-    assert!(!output.status.success(), "store init should fail");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("`jj` was not found on PATH"),
-        "the missing backend should be named: {stderr}"
-    );
-    assert!(
-        !home.join(".runes").join("stores").join("proj").exists(),
-        "a failed store init left a half-made store behind"
-    );
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let store = home.join(".runes").join("stores").join("proj");
+    assert!(store.join(".pijul").is_dir(), "no store at {store:?}");
+    assert!(store_log(&store).is_empty(), "a new store has no changes");
 }
 
 #[test]
-fn store_init_defaults_to_jj_and_records_the_store() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
+fn store_init_records_the_store() {
     let home = unique_tmp_home("store-init-defaults");
     // Off the default location, so only the config record can find it.
     let path = home.join("elsewhere").join("store");
@@ -533,8 +520,8 @@ fn store_init_defaults_to_jj_and_records_the_store() {
 
     let stdout = runes_ok(&home, &["store", "init", "work", "--path", &path_s]);
     assert!(
-        stdout.contains("jj store 'work'"),
-        "store init should report the backend it chose: {stdout}"
+        stdout.contains("Initialized store 'work'"),
+        "store init should report the store: {stdout}"
     );
 
     let listed = runes_ok(&home, &["store", "list"]);
@@ -551,10 +538,6 @@ fn store_init_defaults_to_jj_and_records_the_store() {
 
 #[test]
 fn init_creates_the_first_store() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
     let home = unique_tmp_home("init-first-store");
     let work = home.join("work");
     fs::create_dir_all(&work).expect("create work dir");
@@ -579,10 +562,6 @@ fn init_creates_the_first_store() {
 /// The cold start an agent hits: no global config, no store, no terminal.
 #[test]
 fn init_bootstraps_a_machine_with_no_config_at_all() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
     let home = unique_tmp_home("init-cold-machine");
     let work = home.join("work");
     fs::create_dir_all(&work).expect("create work dir");
@@ -692,13 +671,8 @@ fn init_help_lists_the_stores() {
 }
 
 #[test]
-fn jj_issue_lifecycle_and_cache_query() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-
-    let home = unique_tmp_home("jj-lifecycle");
+fn issue_lifecycle_and_cache_query() {
+    let home = unique_tmp_home("lifecycle");
     let store_path = home.join(".runes").join("stores").join("test");
     let store_path_s = store_path.to_string_lossy().to_string();
 
@@ -708,8 +682,6 @@ fn jj_issue_lifecycle_and_cache_query() {
             "store",
             "init",
             "test",
-            "--backend",
-            "jj",
             "--path",
             &store_path_s,
             "--default",
@@ -786,12 +758,7 @@ fn jj_issue_lifecycle_and_cache_query() {
 
 #[test]
 fn new_default_project_from_env_var() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-
-    let home = unique_tmp_home("jj-env-project");
+    let home = unique_tmp_home("env-project");
     let store_path = home.join(".runes").join("stores").join("test");
     let store_path_s = store_path.to_string_lossy().to_string();
 
@@ -801,8 +768,6 @@ fn new_default_project_from_env_var() {
             "store",
             "init",
             "test",
-            "--backend",
-            "jj",
             "--path",
             &store_path_s,
             "--default",
@@ -823,12 +788,7 @@ fn new_default_project_from_env_var() {
 
 #[test]
 fn store_doctor_rebuilds_cache() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-
-    let home = unique_tmp_home("jj-store-doctor");
+    let home = unique_tmp_home("store-doctor");
     let store_path = home.join(".runes").join("stores").join("test");
     let store_path_s = store_path.to_string_lossy().to_string();
 
@@ -838,8 +798,6 @@ fn store_doctor_rebuilds_cache() {
             "store",
             "init",
             "test",
-            "--backend",
-            "jj",
             "--path",
             &store_path_s,
             "--default",
@@ -854,13 +812,8 @@ fn store_doctor_rebuilds_cache() {
 }
 
 #[test]
-fn jj_milestone_hierarchy_and_progress() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-
-    let home = unique_tmp_home("jj-milestones");
+fn milestone_hierarchy_and_progress() {
+    let home = unique_tmp_home("milestones");
     let store_path = home.join(".runes").join("stores").join("test");
     let store_path_s = store_path.to_string_lossy().to_string();
 
@@ -870,8 +823,6 @@ fn jj_milestone_hierarchy_and_progress() {
             "store",
             "init",
             "test",
-            "--backend",
-            "jj",
             "--path",
             &store_path_s,
             "--default",
@@ -936,12 +887,7 @@ fn jj_milestone_hierarchy_and_progress() {
 
 #[test]
 fn milestone_list_and_project_progress() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-
-    let home = unique_tmp_home("jj-milestone-list");
+    let home = unique_tmp_home("milestone-list");
     let store_path = home.join(".runes").join("stores").join("test");
     let store_path_s = store_path.to_string_lossy().to_string();
 
@@ -951,8 +897,6 @@ fn milestone_list_and_project_progress() {
             "store",
             "init",
             "test",
-            "--backend",
-            "jj",
             "--path",
             &store_path_s,
             "--default",
@@ -994,7 +938,7 @@ fn milestone_list_and_project_progress() {
 
 // --- runes-ph7: robust and predictable history tests ---
 
-fn setup_jj_store(test_name: &str) -> (TestEnv, String) {
+fn setup_store(test_name: &str) -> (TestEnv, String) {
     let home = unique_tmp_home(test_name);
     let store_path = home.join(".runes").join("stores").join("test");
     let store_path_s = store_path.to_string_lossy().to_string();
@@ -1004,8 +948,6 @@ fn setup_jj_store(test_name: &str) -> (TestEnv, String) {
             "store",
             "init",
             "test",
-            "--backend",
-            "jj",
             "--path",
             &store_path_s,
             "--default",
@@ -1033,36 +975,10 @@ fn runes_no_user(home: &Path, envs: &[(&str, &str)], args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("stdout utf8")
 }
 
-fn setup_pijul_store(test_name: &str) -> Option<(TestEnv, String)> {
-    let home = TestEnv::new(test_name);
-    // A key generated for this test, never the user's identity.
-    home.write_pijul_identity();
-    let store_path = home.join(".runes").join("stores").join("test");
-    let store_path_s = store_path.to_string_lossy().to_string();
-    runes_ok(
-        &home,
-        &[
-            "store",
-            "init",
-            "test",
-            "--backend",
-            "pijul",
-            "--path",
-            &store_path_s,
-            "--default",
-        ],
-    );
-    Some((home, store_path_s))
-}
-
 /// Test: new rune → show has created_at/created_by, no extra annotations
 #[test]
-fn jj_show_new_rune_has_created_metadata() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("jj-show-new");
+fn show_new_rune_has_created_metadata() {
+    let (home, _) = setup_store("show-new");
     let id = rune_id(&runes_ok(
         &home,
         &["new", "--project", "test:proj", "Test rune", "--commit"],
@@ -1085,12 +1001,8 @@ fn jj_show_new_rune_has_created_metadata() {
 
 /// Test: new + comment → log shows 2 entries, comment has attribution
 #[test]
-fn jj_show_comment_attribution() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("jj-comment-attr");
+fn show_comment_attribution() {
+    let (home, _) = setup_store("comment-attr");
     let id = rune_id(&runes_ok(
         &home,
         &["new", "--project", "test:proj", "Comment test", "--commit"],
@@ -1119,12 +1031,8 @@ fn jj_show_comment_attribution() {
 /// Test: with RUNES_USER unset, an agent shell is attributed to the agent
 /// identity, on behalf of the configured human; the detect knob turns it off.
 #[test]
-fn jj_agent_attribution() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-agent-attr");
+fn agent_attribution() {
+    let (home, store_path) = setup_store("agent-attr");
     runes_ok(
         &home,
         &[
@@ -1158,22 +1066,13 @@ fn jj_agent_attribution() {
         shown.contains("created_by \"claude (on behalf of human@example.com)\""),
         "missing agent attribution: {shown}"
     );
-    let authors = command_ok(
-        &home,
-        "jj",
-        &[
-            "log",
-            "--no-graph",
-            "-r",
-            "all()",
-            "-T",
-            r#"author.email() ++ "\n""#,
-        ],
-        Some(Path::new(&store_path)),
-    );
+    let authors: Vec<String> = store_log(Path::new(&store_path))
+        .iter()
+        .flat_map(|c| c.authors.iter().map(|a| a.email.clone()))
+        .collect();
     assert!(
-        authors.contains("claude@agents.localhost"),
-        "commit not authored by the agent: {authors}"
+        authors.iter().any(|a| a == "claude@agents.localhost"),
+        "commit not authored by the agent: {authors:?}"
     );
 
     runes_no_user(
@@ -1213,12 +1112,8 @@ fn jj_agent_attribution() {
 
 /// Test: new + edit description → section annotation appears
 #[test]
-fn jj_show_section_edit_annotation() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-section-edit");
+fn show_section_edit_annotation() {
+    let (home, store_path) = setup_store("section-edit");
     let id = rune_id(&runes_ok(
         &home,
         &["new", "--project", "test:proj", "Section test", "--commit"],
@@ -1247,12 +1142,8 @@ fn jj_show_section_edit_annotation() {
 /// Test: the canonical agent lifecycle — `new` leaves an editable draft on
 /// disk, direct edits land, and `commit <id>` is what puts it into history.
 #[test]
-fn jj_new_leaves_draft_until_commit() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-new-draft");
+fn new_leaves_draft_until_commit() {
+    let (home, store_path) = setup_store("new-draft");
     let created = runes_agent_ok(&home, &["new", "--project", "test:proj", "Draft me"]);
     let id = rune_id(&created).to_string();
     let printed_path = find_rune_file(Path::new(&store_path), &id);
@@ -1295,12 +1186,8 @@ fn jj_new_leaves_draft_until_commit() {
 
 /// Test: content supplied up front commits; --no-commit and --commit override.
 #[test]
-fn jj_new_commits_when_content_is_supplied() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("jj-new-commit-flags");
+fn new_commits_when_content_is_supplied() {
+    let (home, _) = setup_store("new-commit-flags");
     let body = home.join("body.md");
     fs::write(&body, "# From file\n\nProvided up front.\n").expect("write body");
     let body_s = body.to_string_lossy().to_string();
@@ -1349,12 +1236,8 @@ fn jj_new_commits_when_content_is_supplied() {
 /// Test: a bare `new` splits by audience — a human's rune is recorded, an
 /// agent's is left as a draft to fill in — and --no-commit opts out either way.
 #[test]
-fn jj_new_commits_for_a_human_and_drafts_for_an_agent() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("jj-new-audience");
+fn new_commits_for_a_human_and_drafts_for_an_agent() {
+    let (home, _) = setup_store("new-audience");
 
     let human = runes_ok(&home, &["new", "--project", "test:proj", "Human made"]);
     assert!(
@@ -1401,12 +1284,8 @@ fn jj_new_commits_for_a_human_and_drafts_for_an_agent() {
 /// so a rune that never reached history still carries the core state on disk,
 /// in the listing, and once it is finally recorded.
 #[test]
-fn jj_new_draft_normalizes_a_legacy_status() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-new-draft-legacy");
+fn new_draft_normalizes_a_legacy_status() {
+    let (home, store_path) = setup_store("new-draft-legacy");
     let store = Path::new(&store_path);
     let created = runes_agent_ok(
         &home,
@@ -1477,12 +1356,8 @@ fn jj_new_draft_normalizes_a_legacy_status() {
 /// Test: discarding a never-committed rune leaves no trace, and needs no
 /// --force; a committed rune still does.
 #[test]
-fn jj_delete_discards_draft_without_force() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-delete-draft");
+fn delete_discards_draft_without_force() {
+    let (home, store_path) = setup_store("delete-draft");
     let draft = rune_id(&runes_agent_ok(
         &home,
         &["new", "--project", "test:proj", "Discard me"],
@@ -1522,12 +1397,8 @@ fn jj_delete_discards_draft_without_force() {
 /// Test: deleting a committed rune records only that rune. Drafts are the norm
 /// now, so a sweeping commit would bury every pending one under "Delete <id>".
 #[test]
-fn jj_delete_commits_only_the_deleted_rune() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-delete-scope");
+fn delete_commits_only_the_deleted_rune() {
+    let (home, store_path) = setup_store("delete-scope");
     let store = Path::new(&store_path);
     let draft = rune_id(&runes_agent_ok(
         &home,
@@ -1560,7 +1431,7 @@ fn jj_delete_commits_only_the_deleted_rune() {
         .unwrap()
         .to_string_lossy()
         .to_string();
-    let summary = command_ok(&home, "jj", &["diff", "-r", "@-", "--summary"], Some(store));
+    let summary = head_change(store).paths.join("\n");
     assert!(
         summary.contains(&name_doomed),
         "delete did not record its own rune ({name_doomed}): {summary}"
@@ -1588,12 +1459,8 @@ fn jj_delete_commits_only_the_deleted_rune() {
 /// Test: the pending-changes hint fires for a rune that is already in history
 /// and has drifted, and stays quiet about the drafts `new` leaves behind.
 #[test]
-fn jj_hint_names_the_modified_rune_only() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-modified-hint");
+fn hint_names_the_modified_rune_only() {
+    let (home, store_path) = setup_store("modified-hint");
     let store = Path::new(&store_path);
     let draft = rune_id(&runes_ok(
         &home,
@@ -1642,12 +1509,8 @@ fn jj_hint_names_the_modified_rune_only() {
 
 /// Test: `new --json` is a stable {id, path, committed} contract.
 #[test]
-fn jj_new_json_reports_id_path_and_commit_state() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-new-json");
+fn new_json_reports_id_path_and_commit_state() {
+    let (home, store_path) = setup_store("new-json");
     let drafted = runes_agent_ok(
         &home,
         &[
@@ -1694,18 +1557,14 @@ fn jj_new_json_reports_id_path_and_commit_state() {
 /// Test: the working copy is not history — `log --section` must not report a
 /// pending draft as a change.
 #[test]
-fn jj_log_section_skips_the_working_copy() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("jj-section-draft");
+fn log_section_skips_the_working_copy() {
+    let (home, _) = setup_store("section-draft");
     let draft = rune_id(&runes_ok(
         &home,
-        &["new", "--project", "test:proj", "Draft body"],
+        &["new", "--project", "test:proj", "Draft body", "--no-commit"],
     ))
     .to_string();
-    // Committing another rune snapshots the draft into the working copy commit.
+    // Committing another rune leaves the draft out of history.
     runes_ok(
         &home,
         &["new", "--project", "test:proj", "Recorded", "--commit"],
@@ -1733,12 +1592,8 @@ fn jj_log_section_skips_the_working_copy() {
 
 /// Test: show uncommitted rune has red "<not committed>"
 #[test]
-fn jj_show_uncommitted_rune() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("jj-uncommitted");
+fn show_uncommitted_rune() {
+    let (home, _) = setup_store("uncommitted");
     let id = rune_id(&runes_ok(
         &home,
         &[
@@ -1759,12 +1614,8 @@ fn jj_show_uncommitted_rune() {
 
 /// Test: show pending changes on a section
 #[test]
-fn jj_show_pending_section_changes() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-pending");
+fn show_pending_section_changes() {
+    let (home, store_path) = setup_store("pending");
     let id = rune_id(&runes_ok(
         &home,
         &["new", "--project", "test:proj", "Pending test", "--commit"],
@@ -1788,12 +1639,8 @@ fn jj_show_pending_section_changes() {
 
 /// Test: log associates runes via changed_files, not description
 #[test]
-fn jj_log_uses_changed_files_not_description() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("jj-log-files");
+fn log_uses_changed_files_not_description() {
+    let (home, _) = setup_store("log-files");
     // Create two runes with --no-commit, then commit together
     let id1 = rune_id(&runes_ok(
         &home,
@@ -1894,24 +1741,10 @@ fn assert_log_filters_before_limit(home: &Path) {
     assert_eq!(empty_json.trim(), "[]", "empty json log: {empty_json}");
 }
 
-/// Test: jj - rune older than the default limit still shows its history
+/// Test: rune older than the default limit still shows its history
 #[test]
-fn jj_log_filters_before_limit() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("jj-log-filter-limit");
-    assert_log_filters_before_limit(&home);
-}
-
-/// Test: pijul - rune older than the default limit still shows its history
-#[test]
-fn pijul_log_filters_before_limit() {
-    let (home, _) = match setup_pijul_store("pijul-log-filter-limit") {
-        Some(v) => v,
-        None => return,
-    };
+fn log_filters_before_limit() {
+    let (home, _) = setup_store("log-filter-limit");
     assert_log_filters_before_limit(&home);
 }
 
@@ -1988,72 +1821,17 @@ fn assert_log_limit_counts_commits(home: &Path) {
     assert!(text2.contains(&solo), "older commit missing: {text2}");
 }
 
-/// Test: jj - --limit counts commits, not rune rows
+/// Test: --limit counts commits, not rune rows
 #[test]
-fn jj_log_limit_counts_commits() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("jj-log-limit-commits");
+fn log_limit_counts_commits() {
+    let (home, _) = setup_store("log-limit-commits");
     assert_log_limit_counts_commits(&home);
-}
-
-/// Test: pijul - --limit counts commits, not rune rows
-#[test]
-fn pijul_log_limit_counts_commits() {
-    let (home, _) = match setup_pijul_store("pijul-log-limit-commits") {
-        Some(v) => v,
-        None => return,
-    };
-    assert_log_limit_counts_commits(&home);
-}
-
-/// Test: pijul - new rune show has created metadata
-#[test]
-fn pijul_show_new_rune_has_created_metadata() {
-    let (home, _) = match setup_pijul_store("pijul-show-new") {
-        Some(v) => v,
-        None => return,
-    };
-    let id = rune_id(&runes_ok(
-        &home,
-        &["new", "--project", "test:proj", "Pijul test"],
-    ))
-    .to_string();
-    let shown = runes_ok(&home, &["show", &format!("test:{id}")]);
-    assert!(shown.contains("created_by"), "missing created_by: {shown}");
-    assert!(shown.contains("created_at"), "missing created_at: {shown}");
-    assert!(
-        !shown.contains("updated_at"),
-        "unexpected updated_at: {shown}"
-    );
-}
-
-/// Test: pijul - log uses changed_files
-#[test]
-fn pijul_log_uses_changed_files() {
-    let (home, _) = match setup_pijul_store("pijul-log-files") {
-        Some(v) => v,
-        None => return,
-    };
-    let id = rune_id(&runes_ok(
-        &home,
-        &["new", "--project", "test:proj", "Pijul log test"],
-    ))
-    .to_string();
-    let log_json = runes_ok(&home, &["log", "--all", "--json"]);
-    assert!(log_json.contains(&id), "pijul log missing {id}: {log_json}");
 }
 
 /// Test: rename preserves basic show functionality (file is findable by ID after rename)
 #[test]
-fn jj_rename_preserves_history() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("jj-rename");
+fn rename_preserves_history() {
+    let (home, _) = setup_store("rename");
     let id = rune_id(&runes_ok(
         &home,
         &["new", "--project", "test:proj", "Original title"],
@@ -2127,11 +1905,7 @@ fn pty_runes(home: &Path, envs: &[(&str, &str)], args: &[&str]) -> Output {
 
 #[test]
 fn milestone_list_json_includes_child_rollup() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("jj-milestone-json");
+    let (home, _) = setup_store("milestone-json");
     let milestone = rune_id(&runes_ok(
         &home,
         &[
@@ -2234,11 +2008,7 @@ fn milestone_list_json_includes_child_rollup() {
 /// `-f` reapplies it, and a successful edit clears that rune's stale drafts.
 #[test]
 fn edit_draft_survives_failure_then_is_pruned_on_recovery() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-edit-drafts");
+    let (home, store_path) = setup_store("edit-drafts");
     let id = rune_id(&runes_ok(
         &home,
         &["new", "--project", "test:proj", "Draft me"],
@@ -2309,11 +2079,7 @@ fn edit_draft_survives_failure_then_is_pruned_on_recovery() {
 
 #[test]
 fn store_doctor_prunes_aged_drafts() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("jj-draft-prune");
+    let (home, _) = setup_store("draft-prune");
     let drafts = drafts_dir(&home, "test", "proj");
     fs::create_dir_all(&drafts).expect("create drafts dir");
     let aged = drafts.join("proj-old--1111111--ancient.md");
@@ -2335,15 +2101,11 @@ fn store_doctor_prunes_aged_drafts() {
 
 #[test]
 fn comment_editor_draft_lives_under_runes_drafts() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
     if !command_exists("script") {
         eprintln!("skipping: no script(1) to provide a pty");
         return;
     }
-    let (home, _) = setup_jj_store("jj-comment-draft");
+    let (home, _) = setup_store("comment-draft");
     let id = rune_id(&runes_ok(
         &home,
         &["new", "--project", "test:proj", "Comment target"],
@@ -2425,11 +2187,7 @@ fn rank_of(output: &str, id: &str) -> usize {
 /// ranks title hits first, and honours project/archive scoping.
 #[test]
 fn search_matches_body_and_closed_runes() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("search-fts");
+    let (home, _) = setup_store("search-fts");
 
     let body_match = rune_id(&runes_ok(
         &home,
@@ -2517,11 +2275,7 @@ fn search_matches_body_and_closed_runes() {
 /// on demand, and `store doctor` regenerates the index too.
 #[test]
 fn search_rebuilds_cache_without_index() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("search-reindex");
+    let (home, _) = setup_store("search-reindex");
     let id = rune_id(&runes_ok(
         &home,
         &["new", "--project", "test:proj", "Rune about telemetry"],
@@ -2549,11 +2303,7 @@ fn search_rebuilds_cache_without_index() {
 /// still works but warns that custom views are deprecated.
 #[test]
 fn builtin_views_need_no_config_and_custom_views_warn() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("builtin-views");
+    let (home, _) = setup_store("builtin-views");
     runes_ok(
         &home,
         &["config", "set", "user.email", "test@runes.dev", "--global"],
@@ -2824,26 +2574,8 @@ fn quickstart_human_variant_leads_with_the_editor() {
 /// config, then the store this repo writes to, local and remote.
 #[test]
 fn quickstart_human_variant_opens_with_the_init_status() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-
     let (home, work) = initable_home("quickstart-human-status");
     let store_path = home.join(".runes").join("stores").join("proj");
-    runes_ok(
-        &home,
-        &[
-            "store",
-            "init",
-            "proj",
-            "--backend",
-            "jj",
-            "--path",
-            &store_path.to_string_lossy(),
-            "--default",
-        ],
-    );
 
     // No local config yet: globally set up, repo is not.
     let before = runes_in(&home, &work, &["quickstart", "--human"]);
@@ -2857,7 +2589,7 @@ fn quickstart_human_variant_opens_with_the_init_status() {
     let after = runes_in(&home, &work, &["quickstart", "--human"]);
     for expected in [
         "\u{2713} runes is initialized globally".to_string(),
-        "\u{2713} repo is configured to use store \"proj\" (backend: jj)".to_string(),
+        "\u{2713} repo is configured to use store \"proj\"".to_string(),
         format!("\u{2713} local:  {}", store_path.display()),
         "\u{2717} remote: not configured".to_string(),
     ] {
@@ -2908,12 +2640,8 @@ fn quickstart_rejects_both_audience_flags() {
 
 /// Test: committing one rune leaves another dirty rune uncommitted
 #[test]
-fn jj_commit_is_scoped_to_requested_paths() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-commit-scope");
+fn commit_is_scoped_to_requested_paths() {
+    let (home, store_path) = setup_store("commit-scope");
     let store = Path::new(&store_path);
     let id_a = rune_id(&runes_ok(
         &home,
@@ -2944,7 +2672,8 @@ fn jj_commit_is_scoped_to_requested_paths() {
 
     let name_a = path_a.file_name().unwrap().to_string_lossy().to_string();
     let name_b = path_b.file_name().unwrap().to_string_lossy().to_string();
-    let summary = command_ok(&home, "jj", &["diff", "-r", "@-", "--summary"], Some(store));
+    let head = head_change(store);
+    let summary = head.paths.join("\n");
     assert!(
         summary.contains(&name_a),
         "commit missing rune A ({name_a}): {summary}"
@@ -2954,19 +2683,7 @@ fn jj_commit_is_scoped_to_requested_paths() {
         "commit swept in rune B ({name_b}): {summary}"
     );
 
-    let described = command_ok(
-        &home,
-        "jj",
-        &[
-            "log",
-            "--no-graph",
-            "-r",
-            "@-",
-            "-T",
-            r#"description ++ "|" ++ author.email()"#,
-        ],
-        Some(store),
-    );
+    let described = format!("{}|{}", head.message, head.author().email);
     assert!(
         described.contains("Scoped commit"),
         "unexpected description: {described}"
@@ -2988,12 +2705,7 @@ fn jj_commit_is_scoped_to_requested_paths() {
         &home,
         &["commit", &format!("test:{id_a}"), "-m", "Should be a no-op"],
     );
-    let head = command_ok(
-        &home,
-        "jj",
-        &["log", "--no-graph", "-r", "@-", "-T", "description"],
-        Some(store),
-    );
+    let head = head_change(store).message;
     assert!(
         head.contains("Scoped commit"),
         "no-op commit recorded rune B: {head}"
@@ -3011,12 +2723,8 @@ fn jj_commit_is_scoped_to_requested_paths() {
 /// Test: `edit -f` with a full doc (as printed by `show`) replaces metadata and
 /// body without duplicating frontmatter, and stays stable across round-trips
 #[test]
-fn jj_edit_file_accepts_full_doc() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-edit-full-doc");
+fn edit_file_accepts_full_doc() {
+    let (home, store_path) = setup_store("edit-full-doc");
     let store_path = PathBuf::from(store_path);
     let id = rune_id(&runes_ok(
         &home,
@@ -3093,12 +2801,8 @@ fn jj_edit_file_accepts_full_doc() {
 
 /// Test: `edit -f` full-doc input is validated against the target and the schema
 #[test]
-fn jj_edit_file_full_doc_validation() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("jj-edit-full-doc-invalid");
+fn edit_file_full_doc_validation() {
+    let (home, _) = setup_store("edit-full-doc-invalid");
     let id = rune_id(&runes_ok(
         &home,
         &["new", "--project", "test:proj", "Validate me"],
@@ -3147,12 +2851,8 @@ fn jj_edit_file_full_doc_validation() {
 
 /// Test: `new -f` with a full doc adopts its fields under a fresh id
 #[test]
-fn jj_new_file_accepts_full_doc() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-new-full-doc");
+fn new_file_accepts_full_doc() {
+    let (home, store_path) = setup_store("new-full-doc");
     let store_path = PathBuf::from(store_path);
     let id = rune_id(&runes_ok(
         &home,
@@ -3248,12 +2948,8 @@ fn jj_new_file_accepts_full_doc() {
 /// comment attributions; feeding that back through `edit -f` leaves the stored doc
 /// byte-identical, twice over, so nothing accumulates
 #[test]
-fn jj_edit_file_full_doc_round_trip_is_byte_stable() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-edit-full-doc-stable");
+fn edit_file_full_doc_round_trip_is_byte_stable() {
+    let (home, store_path) = setup_store("edit-full-doc-stable");
     let store_path = PathBuf::from(store_path);
     let dep = rune_id(&runes_ok(
         &home,
@@ -3304,12 +3000,8 @@ fn jj_edit_file_full_doc_round_trip_is_byte_stable() {
 
 /// Test: `edit -f` composes with field flags, and the flags win over the input
 #[test]
-fn jj_edit_file_with_field_flags() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-edit-file-flags");
+fn edit_file_with_field_flags() {
+    let (home, store_path) = setup_store("edit-file-flags");
     let store_path = PathBuf::from(store_path);
     let id = rune_id(&runes_ok(
         &home,
@@ -3388,11 +3080,7 @@ fn jj_edit_file_with_field_flags() {
 /// list, the substate allowlist is configurable, and legacy names are input sugar.
 #[test]
 fn states_accept_configured_substates_and_legacy_aliases() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("state-substates");
+    let (home, store_path) = setup_store("state-substates");
     let store = Path::new(&store_path);
 
     let reviewing = rune_id(&runes_ok(
@@ -3482,11 +3170,7 @@ fn states_accept_configured_substates_and_legacy_aliases() {
 /// own substates, and a `--kind` filter that selects it.
 #[test]
 fn docs_and_decisions_are_builtin_kinds() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("doc-decision-kinds");
+    let (home, store_path) = setup_store("doc-decision-kinds");
     let store = Path::new(&store_path);
 
     let doc_id = rune_id(&runes_ok(
@@ -3616,11 +3300,7 @@ fn docs_and_decisions_are_builtin_kinds() {
 /// applies only to that kind, and stops applying once unset.
 #[test]
 fn substates_are_configurable_per_kind() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("per-kind-substates");
+    let (home, _) = setup_store("per-kind-substates");
     let new_doc = |status: &str| {
         runes_output(
             &home,
@@ -3686,11 +3366,7 @@ fn substates_are_configurable_per_kind() {
 /// while an exact `state:substate` filter stays exact.
 #[test]
 fn closed_substates_are_terminal_and_filterable() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("closed-substates");
+    let (home, _) = setup_store("closed-substates");
     let blocker = rune_id(&runes_ok(
         &home,
         &["new", "--project", "test:proj", "Blocking work"],
@@ -3779,11 +3455,7 @@ fn closed_substates_are_terminal_and_filterable() {
 /// and commits the rewrite.
 #[test]
 fn store_doctor_migrates_legacy_statuses() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("doctor-migrate");
+    let (home, store_path) = setup_store("doctor-migrate");
     let store = Path::new(&store_path);
     let legacy = rune_id(&runes_ok(
         &home,
@@ -3836,11 +3508,7 @@ fn store_doctor_migrates_legacy_statuses() {
 /// Test: `store doctor` migrates archived runes too, not just live ones.
 #[test]
 fn store_doctor_migrates_archived_runes() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("doctor-migrate-archived");
+    let (home, store_path) = setup_store("doctor-migrate-archived");
     let store = Path::new(&store_path);
     let legacy = rune_id(&runes_ok(
         &home,
@@ -3883,11 +3551,7 @@ fn store_doctor_migrates_archived_runes() {
 /// dep resolution and coloring all see core states.
 #[test]
 fn legacy_statuses_on_disk_read_as_core_states_without_doctor() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("legacy-read-path");
+    let (home, store_path) = setup_store("legacy-read-path");
     let store = Path::new(&store_path);
 
     let started = rune_id(&runes_ok(
@@ -4022,12 +3686,8 @@ fn find_rune_file(store_path: &Path, rune_id: &str) -> PathBuf {
 /// The store keeps one canonical name per email in `.mailmap`, recorded from
 /// whoever commits, and the file rides along with the commit that produced it.
 #[test]
-fn jj_commit_records_the_author_in_the_mailmap() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("jj-mailmap-author");
+fn commit_records_the_author_in_the_mailmap() {
+    let (home, store_path) = setup_store("mailmap-author");
     runes_ok(
         &home,
         &["new", "--project", "test:proj", "Mailmap rune", "--commit"],
@@ -4037,15 +3697,11 @@ fn jj_commit_records_the_author_in_the_mailmap() {
         fs::read_to_string(Path::new(&store_path).join(".mailmap")).expect("read mailmap");
     assert_eq!(mailmap, "Test User <test@runes.dev>\n", "{mailmap}");
 
-    let committed = command_ok(
-        &home,
-        "jj",
-        &["-R", &store_path, "file", "list", "-r", "@-"],
-        None,
-    );
+    let engine = Engine::open(Path::new(&store_path)).expect("open store");
+    let mailmap_path = Path::new(".mailmap");
     assert!(
-        committed.contains(".mailmap"),
-        "mailmap left uncommitted: {committed}"
+        engine.is_tracked(mailmap_path).unwrap() && !engine.is_modified(mailmap_path).unwrap(),
+        "mailmap left uncommitted"
     );
 }
 
@@ -4053,11 +3709,7 @@ fn jj_commit_records_the_author_in_the_mailmap() {
 /// keeps the name, and `show` puts them back together.
 #[test]
 fn assignee_stores_the_email_and_shows_the_name() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, store_path) = setup_jj_store("assignee-canonical");
+    let (home, store_path) = setup_store("assignee-canonical");
     let id = rune_id(&runes_ok(
         &home,
         &[
@@ -4105,11 +3757,7 @@ fn assignee_stores_the_email_and_shows_the_name() {
 /// `user.format` picks which part of the identity human-facing output shows.
 #[test]
 fn user_format_config_selects_the_rendering() {
-    if !command_exists("jj") {
-        eprintln!("skipping: jj not installed");
-        return;
-    }
-    let (home, _) = setup_jj_store("user-format");
+    let (home, _) = setup_store("user-format");
     let id = rune_id(&runes_ok(
         &home,
         &[
@@ -4152,11 +3800,11 @@ fn user_format_config_selects_the_rendering() {
 /// config of the repo the runes config lives in.
 #[test]
 fn author_falls_back_to_git_config_of_the_repo() {
-    if !command_exists("jj") || !command_exists("git") {
-        eprintln!("skipping: jj or git not installed");
+    if !command_exists("git") {
+        eprintln!("skipping: git not installed");
         return;
     }
-    let (home, store_path) = setup_jj_store("git-config-author");
+    let (home, store_path) = setup_store("git-config-author");
     let work = home.join("work");
     fs::create_dir_all(&work).expect("create work dir");
     command_ok(&home, "git", &["init"], Some(&work));

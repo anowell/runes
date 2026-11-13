@@ -1,15 +1,14 @@
 //! Benchmark stores, generated through runes-core's own API.
 //!
 //! Placement (`model::rune_relpath`), rendering (`model::render_doc`) and
-//! recording (`BackendAdapter::commit_paths`) all come from runes-core, so a
+//! recording (`Engine::record`) all come from runes-core, so a
 //! fixture follows whatever layout and authorship rules the code has: when
 //! rn-6at moves runes into buckets, fixtures move with it.
 //!
 //! Fixtures are cached under `<target>/bench-fixtures/<tier>-<key>/`, where the
-//! key hashes the spec and `runes_core::backend::ENGINE_VERSION`.
+//! key hashes the spec and `runes_core::engine::ENGINE_VERSION`.
 
-use runes_core::backend::{BackendAdapter, CliBackend, ENGINE_VERSION};
-use runes_core::config::{BackendKind, Store};
+use runes_core::engine::{Author, ChangeMeta, Engine, ENGINE_VERSION};
 use runes_core::model::{new_rune_doc, parse_doc, render_doc, rune_relpath};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -193,16 +192,13 @@ pub fn ensure(tier: Tier, spec: &Spec, root: &Path) -> Result<Built, String> {
 
 /// Generate a store at `path` (which must not exist).
 pub fn build(spec: &Spec, path: &Path) -> Result<(), String> {
-    let backend = CliBackend::new(BackendKind::Pijul);
-    backend.init_store(path).map_err(|e| e.to_string())?;
-    let store = Store {
-        name: STORE_NAME.to_string(),
-        backend: BackendKind::Pijul,
-        path: path.to_path_buf(),
-    };
+    let engine = Engine::init(path).map_err(|e| e.to_string())?;
+    let lock = engine.lock_write().map_err(|e| e.to_string())?;
+    let author = Author::new("Bench", "bench@runes.dev");
     let commit = |paths: &[PathBuf], message: &str| {
-        backend
-            .commit_paths(&store, paths, message, "Bench", "bench@runes.dev")
+        engine
+            .record(&lock, paths, &ChangeMeta::new(message, author.clone()))
+            .map(|_| ())
             .map_err(|e| format!("{message}: {e}"))
     };
 

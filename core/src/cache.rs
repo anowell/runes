@@ -1,4 +1,3 @@
-use crate::backend;
 use crate::config::Store;
 use crate::model::{discover_project_docs, parse_doc};
 use crate::state;
@@ -35,6 +34,10 @@ pub fn cache_path(store: &Store) -> Result<PathBuf> {
     std::fs::create_dir_all(&root)?;
     Ok(root.join(format!("{}.sqlite", store.name)))
 }
+
+/// Bumped when the table layout changes; an older cache is rebuilt. v2: the
+/// search index shares `runes.rowid`, so one rune's rows update in place.
+const SCHEMA_VERSION: i64 = 2;
 
 fn open_db(store: &Store) -> Result<Connection> {
     let db_path = cache_path(store)?;
@@ -98,8 +101,9 @@ pub fn rebuild_cache(store: &Store) -> Result<()> {
         )?;
         let mut dep_stmt =
             tx.prepare("INSERT OR IGNORE INTO rune_deps (rune_id, dep_id) VALUES (?1, ?2)")?;
-        let mut fts_stmt =
-            tx.prepare("INSERT INTO rune_fts (id, title, body) VALUES (?1, ?2, ?3)")?;
+        let mut fts_stmt = tx.prepare(
+            "INSERT OR REPLACE INTO rune_fts (rowid, id, title, body) VALUES (?1, ?2, ?3, ?4)",
+        )?;
 
         for entry in std::fs::read_dir(&store.path)? {
             let entry = entry?;
@@ -131,7 +135,8 @@ pub fn rebuild_cache(store: &Store) -> Result<()> {
                     labels,
                 ])?;
                 // Comments live in the body, so indexing it covers them too.
-                fts_stmt.execute(params![doc.id, doc.title, doc.body])?;
+                let rowid = tx.last_insert_rowid();
+                fts_stmt.execute(params![rowid, doc.id, doc.title, doc.body])?;
                 for dep in &doc.deps {
                     dep_stmt.execute(params![doc.id, dep])?;
                 }
@@ -146,11 +151,12 @@ pub fn rebuild_cache(store: &Store) -> Result<()> {
     }
     tx.commit()?;
 
-    // Populate updated timestamps from VCS log
-    if let Ok(entries) = backend::rich_log(store, 10000) {
+    // Populate updated timestamps from the store's log
+    let entries = crate::engine::shared(&store.path).and_then(|engine| engine.log(10000, true));
+    if let Ok(entries) = entries {
         let mut ts_map: HashMap<String, i64> = HashMap::new();
         for entry in &entries {
-            for file in &entry.changed_files {
+            for file in &entry.paths {
                 ts_map.entry(file.clone()).or_insert(entry.timestamp);
             }
         }
@@ -159,6 +165,7 @@ pub fn rebuild_cache(store: &Store) -> Result<()> {
             stmt.execute(params![ts, path])?;
         }
     }
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
 
     // A rune is blocked if any of its deps is not closed.
     let mut status_map: HashMap<String, String> = HashMap::new();
@@ -194,6 +201,134 @@ pub fn rebuild_cache(store: &Store) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Bring the cache up to date for these store-relative paths only: each one
+/// that exists is (re)indexed, each one that is gone is dropped. `updated`
+/// is the time of the change that recorded them (`None` for a draft, which
+/// keeps any earlier time). Falls back to a full rebuild when there is no
+/// usable cache.
+pub fn refresh(store: &Store, paths: &[PathBuf], updated: Option<i64>) -> Result<()> {
+    if !is_current(store)? {
+        return rebuild_cache(store);
+    }
+    let mut conn = open_db(store)?;
+    let tx = conn.transaction()?;
+    let mut touched_ids = Vec::new();
+    for rel in paths {
+        let rel_str = rel.display().to_string();
+        // Rows at this path, and the row of the doc's id wherever it was.
+        let doc = parse_doc(&store.path.join(rel)).ok();
+        let mut stale: Vec<(i64, String)> = Vec::new();
+        {
+            let mut by_path = tx.prepare("SELECT rowid, id FROM runes WHERE path = ?1")?;
+            for row in by_path.query_map(params![rel_str], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                stale.push(row?);
+            }
+            if let Some(doc) = &doc {
+                let mut by_id = tx.prepare("SELECT rowid, id FROM runes WHERE id = ?1")?;
+                for row in by_id.query_map(params![doc.id], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                    stale.push(row?);
+                }
+            }
+        }
+        // A rune that has not moved is found by both lookups.
+        stale.sort();
+        stale.dedup();
+        let mut previous_updated: Option<i64> = None;
+        for (rowid, id) in &stale {
+            let old: Option<i64> = tx.query_row(
+                "SELECT updated FROM runes WHERE rowid = ?1",
+                params![rowid],
+                |r| r.get(0),
+            )?;
+            previous_updated = previous_updated.or(old);
+            tx.execute("DELETE FROM rune_fts WHERE rowid = ?1", params![rowid])?;
+            tx.execute("DELETE FROM runes WHERE rowid = ?1", params![rowid])?;
+            tx.execute("DELETE FROM rune_deps WHERE rune_id = ?1", params![id])?;
+            touched_ids.push(id.clone());
+        }
+        let Some(doc) = doc else { continue };
+        let short_id = doc.id.split('-').nth(1).unwrap_or("").to_string();
+        let project = doc.id.split('-').next().unwrap_or("").to_string();
+        tx.execute(
+            "INSERT INTO runes (id, short_id, project, kind, status, assignee, title, path, labels, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                doc.id,
+                short_id,
+                project,
+                doc.kind,
+                doc.status,
+                doc.assignee.as_deref().unwrap_or(""),
+                doc.title,
+                rel_str,
+                doc.labels.join(","),
+                updated.or(previous_updated),
+            ],
+        )?;
+        let rowid = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO rune_fts (rowid, id, title, body) VALUES (?1, ?2, ?3, ?4)",
+            params![rowid, doc.id, doc.title, doc.body],
+        )?;
+        for dep in &doc.deps {
+            tx.execute(
+                "INSERT OR IGNORE INTO rune_deps (rune_id, dep_id) VALUES (?1, ?2)",
+                params![doc.id, dep],
+            )?;
+        }
+        touched_ids.push(doc.id.clone());
+    }
+    // The blocked flag of each touched rune and of every rune depending on one.
+    let mut ids: Vec<String> = touched_ids.clone();
+    for id in &touched_ids {
+        let mut stmt = tx.prepare("SELECT rune_id FROM rune_deps WHERE dep_id = ?1")?;
+        for row in stmt.query_map(params![id], |r| r.get::<_, String>(0))? {
+            ids.push(row?);
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    for id in &ids {
+        update_blocked(&tx, id)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// A rune is blocked when one of its deps is unknown or not closed.
+fn update_blocked(conn: &Connection, id: &str) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT r.status FROM rune_deps d LEFT JOIN runes r ON r.id = d.dep_id WHERE d.rune_id = ?1",
+    )?;
+    let mut blocked = false;
+    for status in stmt.query_map(params![id], |r| r.get::<_, Option<String>>(0))? {
+        if !status?.is_some_and(|s| state::is_terminal(&s)) {
+            blocked = true;
+            break;
+        }
+    }
+    conn.execute(
+        "UPDATE runes SET blocked = ?1 WHERE id = ?2",
+        params![blocked as i32, id],
+    )?;
+    Ok(())
+}
+
+/// Whether a cache exists in this binary's layout, with all its tables.
+fn is_current(store: &Store) -> Result<bool> {
+    if !cache_path(store)?.exists() {
+        return Ok(false);
+    }
+    let conn = open_db(store)?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let tables: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('runes', 'rune_fts', 'rune_deps')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(version == SCHEMA_VERSION && tables == 3)
 }
 
 #[derive(Debug, Clone)]
@@ -353,8 +488,7 @@ fn where_clause(conditions: &[String]) -> String {
 }
 
 pub fn query_cache(store: &Store, filter: &CacheFilter) -> Result<Vec<CacheRow>> {
-    let db_path = cache_path(store)?;
-    if !db_path.exists() {
+    if !is_current(store)? {
         rebuild_cache(store)?;
     }
     let conn = open_db(store)?;
@@ -414,26 +548,17 @@ pub fn search_cache(store: &Store, term: &str, filter: &CacheFilter) -> Result<V
     collect_rows(&conn, &sql, &params)
 }
 
-/// Rebuild caches that are missing or predate the search index (built by an
+/// Rebuild caches that are missing or predate this layout (built by an
 /// older binary).
 fn ensure_search_index(store: &Store) -> Result<()> {
-    if !cache_path(store)?.exists() {
-        return rebuild_cache(store);
-    }
-    let has_index: i64 = open_db(store)?.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'rune_fts'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_index == 0 {
+    if !is_current(store)? {
         rebuild_cache(store)?;
     }
     Ok(())
 }
 
 pub fn lookup_status(store: &Store, id: &str) -> Result<Option<String>> {
-    let db_path = cache_path(store)?;
-    if !db_path.exists() {
+    if !is_current(store)? {
         rebuild_cache(store)?;
     }
     let conn = open_db(store)?;

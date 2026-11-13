@@ -2,10 +2,9 @@ mod color;
 mod user_config;
 use atty::Stream;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use pijul_interaction::{set_context, InteractiveContext};
-use runes_core::backend::{self, LogEntry};
 use runes_core::cache;
-use runes_core::config::{discover_stores, ensure_dir, get_store, BackendKind, Store};
+use runes_core::config::{discover_stores, ensure_dir, get_store, Store};
+use runes_core::engine::{self, ChangeHash, ChangeInfo, ChangeMeta, Engine};
 use runes_core::identity::{Identity, Mailmap, UserDisplay, MAILMAP_FILE};
 use runes_core::model::{
     discover_project_docs, ensure_title, has_frontmatter, new_milestone_doc, new_rune_doc,
@@ -20,6 +19,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use user_config::UserConfig;
 
 #[derive(Debug, Parser)]
@@ -46,7 +46,7 @@ enum CliCommand {
     Show(ShowArgs),
     /// Edit metadata on an existing rune doc
     Edit(EditArgs),
-    /// Commit pending rune doc changes to the store backend
+    /// Record pending rune doc changes in the store
     Commit(CommitArgs),
     /// Move a rune doc to a different project
     Move(MoveArgs),
@@ -60,7 +60,7 @@ enum CliCommand {
     Diff(DiffArgs),
     /// Restore a rune doc to a previous revision
     Restore(RestoreArgs),
-    /// Sync store with its backend
+    /// Sync the store with its remotes
     Sync(SyncArgs),
     /// Manage stores
     #[command(subcommand)]
@@ -92,9 +92,6 @@ enum StoreCommand {
     Init {
         /// Store name
         name: String,
-        /// Backend type: jj or pijul (default jj)
-        #[arg(long)]
-        backend: Option<String>,
         /// Path to the store directory (default <runes home>/stores/<name>; the runes home is $RUNES_HOME or ~/.runes)
         #[arg(long)]
         path: Option<PathBuf>,
@@ -118,6 +115,9 @@ enum StoreCommand {
     Doctor {
         /// Store name
         store: String,
+        /// Convert a jj store to the Pijul engine (not in this build yet)
+        #[arg(long = "from-jj")]
+        from_jj: bool,
     },
 }
 
@@ -537,10 +537,13 @@ fn main() {
         std::process::exit(runes_core::paths::TEST_GUARD_EXIT);
     }
     restore_default_sigpipe();
-    set_context(InteractiveContext::Terminal);
     let cli = parse_cli();
     let command = cli.command.unwrap_or(CliCommand::List(ListArgs::default()));
-    if let Err(err) = handle_command(command) {
+    let result = handle_command(command);
+    if std::env::var_os("RUNES_TEST_COUNT_OPENS").is_some() {
+        eprintln!("engine-opens={}", engine::opens());
+    }
+    if let Err(err) = result {
         eprintln!("error: {err}");
         std::process::exit(1);
     }
@@ -596,7 +599,117 @@ fn default_store_path(name: &str) -> Result<PathBuf> {
     Ok(runes_home()?.join("stores").join(name))
 }
 
-const DEFAULT_BACKEND: &str = "jj";
+/// A change as the CLI renders it.
+#[derive(Clone, Debug)]
+struct LogEntry {
+    revision: String,
+    timestamp: i64,
+    /// Author display name, falling back to the email when the change has none.
+    author: String,
+    /// Author email, the key identities are recorded under. May be empty.
+    author_email: String,
+    description: String,
+    changed_files: Vec<String>,
+}
+
+impl LogEntry {
+    fn identity(&self) -> Identity {
+        Identity::from_parts(&self.author, &self.author_email)
+    }
+
+    fn from_info(info: ChangeInfo) -> Self {
+        let author = info.author();
+        Self {
+            revision: info.hash.to_string(),
+            timestamp: info.timestamp,
+            author: author.name,
+            author_email: author.email,
+            description: info.message,
+            changed_files: info.paths,
+        }
+    }
+}
+
+/// The store's engine, opened once per process and shared by every step.
+fn engine_for(store: &Store) -> Result<Rc<Engine>> {
+    engine::shared(&store.path)
+}
+
+/// The store's commits, newest first. The changes of one multi-rune commit
+/// (one per rune, sharing a batch tag) read as one entry, so `limit` counts
+/// commits.
+fn rich_log(store: &Store, limit: usize) -> Result<Vec<LogEntry>> {
+    let engine = engine_for(store)?;
+    let mut walk = limit.max(1);
+    loop {
+        let changes = engine.log(walk, true)?;
+        let exhausted = changes.len() < walk;
+        let mut entries: Vec<(Option<String>, LogEntry)> = Vec::new();
+        for info in changes {
+            let batch = info.batch.clone();
+            match entries.last_mut() {
+                Some((Some(tag), entry)) if batch.as_ref() == Some(tag) => {
+                    entry.changed_files.extend(info.paths);
+                }
+                _ => entries.push((batch, LogEntry::from_info(info))),
+            }
+        }
+        // The last group may continue past the walk unless it is beyond the
+        // limit or the log ended.
+        if exhausted || entries.len() > limit {
+            entries.truncate(limit);
+            return Ok(entries.into_iter().map(|(_, entry)| entry).collect());
+        }
+        walk = walk.saturating_mul(2);
+    }
+}
+
+/// The rune's own history, newest first (its path stands in for the files).
+fn file_rich_log(store: &Store, rel_path: &Path, limit: usize) -> Result<Vec<LogEntry>> {
+    let entries = engine_for(store)?.history(rel_path, limit)?;
+    let path = rel_path.display().to_string();
+    Ok(entries
+        .into_iter()
+        .map(|info| {
+            let mut entry = LogEntry::from_info(info);
+            entry.changed_files = vec![path.clone()];
+            entry
+        })
+        .collect())
+}
+
+fn resolve_revision(store: &Store, revision: &str) -> Result<ChangeHash> {
+    engine_for(store)?.resolve_change(revision)
+}
+
+/// The file's text as of `revision` (inclusive), empty if it did not exist.
+fn file_at_revision(store: &Store, rel_path: &Path, revision: &str) -> Result<String> {
+    let hash = resolve_revision(store, revision)?;
+    Ok(engine_for(store)?
+        .file_at(rel_path, hash, true)?
+        .unwrap_or_default())
+}
+
+/// The file's text just before `revision`, empty if it did not exist.
+fn file_before_revision(store: &Store, rel_path: &Path, revision: &str) -> Result<String> {
+    let hash = resolve_revision(store, revision)?;
+    Ok(engine_for(store)?
+        .file_at(rel_path, hash, false)?
+        .unwrap_or_default())
+}
+
+/// Move a rune file or container on disk and in the engine, so the next
+/// record keeps its history (a native move).
+fn move_in_store(store: &Store, from: &Path, to: &Path) -> Result<()> {
+    let rel = |p: &Path| -> Result<PathBuf> {
+        p.strip_prefix(&store.path)
+            .map(Path::to_path_buf)
+            .map_err(|e| Error::new(e.to_string()))
+    };
+    let engine = engine_for(store)?;
+    let lock = engine.lock_write()?;
+    engine.move_path(&lock, &rel(from)?, &rel(to)?)
+}
 const DEFAULT_STORE_NAME: &str = "proj";
 
 const DRAFT_MAX_AGE_DAYS: u64 = 30;
@@ -680,19 +793,24 @@ fn load_context() -> Result<(Vec<Store>, UserConfig, PathBuf)> {
     let user_cfg = UserConfig::load_from_dir(&cwd)?;
     // Merge store definitions from KDL config (overrides discovered stores)
     for store_def in &user_cfg.stores {
-        if !store_def.backend.is_empty() && !store_def.path.is_empty() {
-            if let Ok(backend) = BackendKind::parse(&store_def.backend) {
-                let store = Store {
-                    name: store_def.name.clone(),
-                    backend,
-                    path: PathBuf::from(&store_def.path),
-                };
-                if let Some(existing) = stores.iter_mut().find(|s| s.name == store.name) {
-                    *existing = store;
-                } else {
-                    stores.push(store);
-                }
-            }
+        if store_def.path.is_empty() {
+            continue;
+        }
+        // Stores are Pijul-only; a `backend` other than pijul is a jj store
+        // that needs converting first (rn-uf6).
+        if !store_def.backend.is_empty() && store_def.backend != "pijul" {
+            return Err(Error::new(engine::jj_store_message(Path::new(
+                &store_def.path,
+            ))));
+        }
+        let store = Store {
+            name: store_def.name.clone(),
+            path: PathBuf::from(&store_def.path),
+        };
+        if let Some(existing) = stores.iter_mut().find(|s| s.name == store.name) {
+            *existing = store;
+        } else {
+            stores.push(store);
         }
     }
     for store in &stores {
@@ -1079,6 +1197,9 @@ fn resolve_commit_author_env(
     ))
 }
 
+/// Record `paths` (store-relative), one change per rune, under the store's
+/// write lock. An empty list records every changed path in the store. Moves
+/// made outside Runes are inferred in the named runes' directories first.
 fn commit_store_changes(
     store: &Store,
     paths: &[PathBuf],
@@ -1086,17 +1207,89 @@ fn commit_store_changes(
     author_name: &str,
     author_email: &str,
 ) -> Result<()> {
+    commit_scope(store, paths, None, message, author_name, author_email)
+}
+
+fn commit_scope(
+    store: &Store,
+    paths: &[PathBuf],
+    under: Option<&Path>,
+    message: &str,
+    author_name: &str,
+    author_email: &str,
+) -> Result<()> {
+    let engine = engine_for(store)?;
+    let lock = engine.lock_write()?;
     record_identity(store, &Identity::from_parts(author_name, author_email))?;
-    // An empty path list already means "commit everything"; otherwise the
-    // mailmap rides along, so a rename never lands without it.
-    let mut paths = paths.to_vec();
+    let mut paths: Vec<PathBuf> = if paths.is_empty() {
+        engine
+            .changed_paths()?
+            .into_iter()
+            .filter(|p| under.is_none_or(|dir| p.starts_with(dir)))
+            .collect()
+    } else {
+        paths.to_vec()
+    };
     let mailmap_path = PathBuf::from(MAILMAP_FILE);
-    if !paths.is_empty() && Mailmap::path(&store.path).exists() && !paths.contains(&mailmap_path) {
-        paths.push(mailmap_path);
+    paths.retain(|p| p != &mailmap_path);
+    // A shell `mv` shows as a missing tracked file plus an untracked one.
+    let mut dirs: Vec<PathBuf> = paths
+        .iter()
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    let id_of = |text: &str| {
+        parse_doc_text(text, Path::new("inferred.md"))
+            .ok()
+            .map(|doc| doc.id)
+    };
+    for mv in engine.infer_moves(&lock, &dirs, &id_of)? {
+        if !paths.contains(&mv.to) {
+            paths.push(mv.to);
+        }
+        paths.retain(|p| p != &mv.from);
     }
-    backend::commit_paths(store, &paths, message, author_name, author_email)?;
-    cache::rebuild_cache(store)?;
+    let author = engine::Author::new(author_name, author_email);
+    let batch = (paths.len() > 1).then(|| format!("{:x}", now_epoch_nanos()));
+    // One change per rune; the mailmap rides with the first so a rename never
+    // lands without it.
+    let mut groups: Vec<(Vec<PathBuf>, ChangeMeta)> = paths
+        .iter()
+        .map(|p| {
+            let mut meta = ChangeMeta::new(message, author.clone());
+            meta.batch = batch.clone();
+            (vec![p.clone()], meta)
+        })
+        .collect();
+    let mailmap_changed =
+        Mailmap::path(&store.path).exists() && engine.is_modified(&mailmap_path).unwrap_or(true);
+    if mailmap_changed {
+        match groups.first_mut() {
+            Some(group) => group.0.push(mailmap_path),
+            None => groups.push((vec![mailmap_path], ChangeMeta::new(message, author))),
+        }
+    }
+    let recorded = engine.record_each(&lock, &groups)?;
+    drop(lock);
+    let when = (recorded.iter().any(Option::is_some)).then(now_epoch_secs);
+    cache::refresh(store, &paths, when)?;
     Ok(())
+}
+
+fn now_epoch_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_epoch_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
 }
 
 /// Record a name↔email pairing in the store's `.mailmap`, so later commands can
@@ -1287,7 +1480,7 @@ fn build_commit_message(verb: &str, id: &str, snippets: &[String]) -> String {
     msg
 }
 
-fn reconcile_filename(path: &Path, full_id: &str) -> Result<PathBuf> {
+fn reconcile_filename(store: &Store, path: &Path, full_id: &str) -> Result<PathBuf> {
     let doc = parse_doc(path)?;
     let parsed = parse_full_id(full_id)?;
     let expected_name = rune_file_name(&parsed.short, &doc.title);
@@ -1299,7 +1492,7 @@ fn reconcile_filename(path: &Path, full_id: &str) -> Result<PathBuf> {
         .parent()
         .ok_or_else(|| Error::new("Invalid issue path"))?
         .join(&expected_name);
-    fs::rename(path, &new_path)?;
+    move_in_store(store, path, &new_path)?;
     Ok(new_path)
 }
 
@@ -1313,7 +1506,7 @@ fn maybe_commit(
 ) -> Result<()> {
     if no_commit && user_message.is_none() {
         // list/search read the cache, not the store files, so it tracks drafts too.
-        cache::rebuild_cache(store)?;
+        cache::refresh(store, &store_relative(store, rune_paths), None)?;
         eprintln!(
             "hint: uncommitted changes pending. Will be included in next commit or `runes commit`."
         );
@@ -1321,11 +1514,20 @@ fn maybe_commit(
     }
     let msg = user_message.unwrap_or(default_message);
     let (author_name, author_email) = resolve_commit_author(user_cfg, None)?;
-    let paths: Vec<PathBuf> = rune_paths
+    commit_store_changes(
+        store,
+        &store_relative(store, rune_paths),
+        msg,
+        &author_name,
+        &author_email,
+    )
+}
+
+fn store_relative(store: &Store, paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
         .iter()
         .map(|p| p.strip_prefix(&store.path).unwrap_or(p).to_path_buf())
-        .collect();
-    commit_store_changes(store, &paths, msg, &author_name, &author_email)
+        .collect()
 }
 
 /// Accept legacy status names on any input path, then validate.
@@ -1334,16 +1536,18 @@ fn normalize_status(doc: &mut RuneDoc, states: &StateConfig) -> Result<()> {
     states.validate(&doc.kind, &doc.status)
 }
 
-/// Whether the file on disk differs from what `revision` recorded.
-/// Unreadable either way counts as unchanged: a hint is not worth an error.
-fn has_drifted_from(store: &Store, rel_path: &Path, revision: &str) -> bool {
-    let Ok(recorded) = backend::file_at_revision(store, rel_path, revision) else {
+/// Whether the file on disk differs from its recorded text. Unreadable
+/// counts as unchanged: a hint is not worth an error.
+fn has_drifted(store: &Store, rel_path: &Path) -> bool {
+    let Ok(engine) = engine_for(store) else {
         return false;
     };
-    let Ok(current) = fs::read_to_string(store.path.join(rel_path)) else {
-        return false;
-    };
-    current != recorded
+    match engine.recorded_text(rel_path) {
+        Ok(Some(recorded)) => {
+            fs::read_to_string(store.path.join(rel_path)).is_ok_and(|current| current != recorded)
+        }
+        _ => false,
+    }
 }
 
 /// Whether the file was touched at or after `epoch_secs`.
@@ -1894,7 +2098,7 @@ fn run_new(args: NewArgs) -> Result<()> {
         fs::write(&doc_path, render_doc(&doc))?;
         let _ = fs::remove_file(&tmp_path);
     }
-    let final_path = reconcile_filename(&doc_path, &identifier)?;
+    let final_path = reconcile_filename(&store, &doc_path, &identifier)?;
     let has_content = edit || file.is_some() || message.is_some();
     let should_commit = should_commit_new(commit, no_commit, has_content, &system_env);
     if should_commit {
@@ -1908,7 +2112,11 @@ fn run_new(args: NewArgs) -> Result<()> {
             std::slice::from_ref(&final_path),
         )?;
     } else {
-        cache::rebuild_cache(&store)?;
+        cache::refresh(
+            &store,
+            &store_relative(&store, std::slice::from_ref(&final_path)),
+            None,
+        )?;
     }
     let abs_path = absolute_path(&final_path, &cwd);
     if json {
@@ -2266,10 +2474,7 @@ fn has_unrecorded_edits(store: &Store, row: &cache::CacheRow) -> bool {
     let rel_path = Path::new(&row.path);
     row.updated
         .is_some_and(|ts| touched_since(store, rel_path, ts))
-        && backend::file_rich_log(store, rel_path, 1)
-            .ok()
-            .and_then(|log| log.first().map(|entry| entry.revision.clone()))
-            .is_some_and(|revision| has_drifted_from(store, rel_path, &revision))
+        && has_drifted(store, rel_path)
 }
 
 /// Render rune rows in the shared list/search shape, in the order given.
@@ -2729,7 +2934,7 @@ fn run_show(args: ShowArgs) -> Result<()> {
         let rel_path = path
             .strip_prefix(&store.path)
             .map_err(|e| Error::new(e.to_string()))?;
-        let contents = backend::file_at_revision(&store, rel_path, revision)?;
+        let contents = file_at_revision(&store, rel_path, revision)?;
         if !args.json {
             println!("revision={}", &revision[..revision.len().min(12)]);
         }
@@ -2780,7 +2985,7 @@ fn run_show(args: ShowArgs) -> Result<()> {
     let rel_path = path
         .strip_prefix(&store.path)
         .map_err(|e| Error::new(e.to_string()))?;
-    let history = backend::file_rich_log(&store, rel_path, 50).unwrap_or_default();
+    let history = file_rich_log(&store, rel_path, 50).unwrap_or_default();
     let display = user_display(&user_cfg, &store)?;
     print_annotated_rune_doc(&content, &history, &store, rel_path, &display);
     let doc = parse_doc(&path)?;
@@ -2817,10 +3022,7 @@ fn run_show(args: ShowArgs) -> Result<()> {
     }
     // Only a rune that reached history can carry unrecorded modifications;
     // `show` already marks a draft as `<not committed>` in its frontmatter.
-    if history
-        .first()
-        .is_some_and(|entry| has_drifted_from(&store, rel_path, &entry.revision))
-    {
+    if !history.is_empty() && has_drifted(&store, rel_path) {
         warn_modified(&[&doc.id]);
     }
     Ok(())
@@ -2918,7 +3120,7 @@ fn print_annotated_rune_doc(
     }
 
     // Check if current disk content differs from latest committed version
-    let has_pending = has_pending_changes(store, rel_path, &updated.revision);
+    let has_pending = has_drifted(store, rel_path);
     if has_pending {
         injected.push_str("  pending_changes true\n");
     }
@@ -2964,19 +3166,6 @@ fn render_frontmatter_users(frontmatter: &str, display: &UserDisplay) -> String 
         out.push('\n');
     }
     out
-}
-
-/// Check if the current disk content of a rune file differs from the latest committed version.
-fn has_pending_changes(store: &Store, rel_path: &Path, latest_revision: &str) -> bool {
-    let disk_content = match fs::read_to_string(store.path.join(rel_path)) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let committed_content = match backend::file_at_revision(store, rel_path, latest_revision) {
-        Ok(c) => c,
-        Err(_) => return true,
-    };
-    disk_content != committed_content
 }
 
 /// Print KDL frontmatter with injected metadata lines before the closing `}`.
@@ -3057,10 +3246,18 @@ fn build_annotations(
         return (Vec::new(), Vec::new());
     }
 
-    // Get file content at each revision, oldest-to-newest for attribution
+    // File content after each revision, oldest-to-newest for attribution:
+    // one rewind of the rune's own history.
+    let versions = engine_for(store)
+        .and_then(|engine| engine.file_versions(rel_path, history.len()))
+        .unwrap_or_default();
     let mut revisions_content: Vec<(&LogEntry, String)> = Vec::new();
     for entry in history.iter().rev() {
-        if let Ok(content) = backend::file_at_revision(store, rel_path, &entry.revision) {
+        let text = versions
+            .iter()
+            .find(|(info, _)| info.hash.to_string() == entry.revision)
+            .and_then(|(_, text)| text.clone());
+        if let Some(content) = text {
             let (_, body) = split_rune_doc(&content);
             revisions_content.push((entry, body));
         }
@@ -3552,7 +3749,7 @@ fn run_edit(args: EditArgs) -> Result<()> {
     } else {
         return Err(Error::new("No edits specified and no editor available"));
     }
-    let final_path = reconcile_filename(&path, &doc.id)?;
+    let final_path = reconcile_filename(&store, &path, &doc.id)?;
     prune_drafts_for_rune(&store.name, &doc.id);
     let snippets = edit_change_snippets(&original_doc, &doc);
     let default_msg = build_commit_message("Update", &doc.id, &snippets);
@@ -3721,17 +3918,14 @@ fn run_commit(args: CommitArgs) -> Result<()> {
             .map_err(|e| Error::new(e.to_string()))?;
         (s, vec![rel.to_path_buf()], doc.id)
     } else if let Some(store_name) = &store_flag {
-        // `runes commit --store <name>` → commit all files in the entire store
+        // `runes commit --store <name>` → every changed rune in the store
         let s = resolve_store_with_context(&cfg, &user_cfg, &cwd, Some(store_name))?;
-        let paths = discover_store_paths(&s)?;
         let label = s.name.clone();
-        (s, paths, label)
+        (s, Vec::new(), label)
     } else if let Some(proj) = &project_flag {
-        // `runes commit --project <name>` → commit all runes in default_store/project
+        // `runes commit --project <name>` → every changed rune in the project
         let s = resolve_store_with_context(&cfg, &user_cfg, &cwd, None)?;
-        let project_root = s.path.join(proj);
-        let paths = discover_dir_paths(&s.path, &project_root)?;
-        (s, paths, proj.clone())
+        (s, vec![PathBuf::from(proj)], proj.clone())
     } else {
         // `runes commit` (no args) → commit default store's default project
         let s = resolve_store_with_context(&cfg, &user_cfg, &cwd, None)?;
@@ -3742,39 +3936,31 @@ fn run_commit(args: CommitArgs) -> Result<()> {
             } else {
                 default_spec
             };
-            let project_root = s.path.join(project_name);
-            let paths = discover_dir_paths(&s.path, &project_root)?;
-            (s, paths, project_name.to_string())
+            (
+                s,
+                vec![PathBuf::from(project_name)],
+                project_name.to_string(),
+            )
         } else {
-            // No default project — commit entire store
-            let paths = discover_store_paths(&s)?;
+            // No default project — every changed rune in the store
             let label = s.name.clone();
-            (s, paths, label)
+            (s, Vec::new(), label)
         }
     };
 
     let msg = message.unwrap_or_else(|| format!("Record changes for {scope_label}"));
     let (author_name, author_email) = resolve_commit_author(&user_cfg, author.as_deref())?;
-    commit_store_changes(&store, &paths, &msg, &author_name, &author_email)?;
+    // A single rune names its file; a project or store scope records what
+    // changed under it.
+    match (&target, paths.first()) {
+        (None, Some(dir)) => {
+            let dir = dir.clone();
+            commit_scope(&store, &[], Some(&dir), &msg, &author_name, &author_email)?
+        }
+        _ => commit_store_changes(&store, &paths, &msg, &author_name, &author_email)?,
+    }
     println!("Committed changes in {}", store.name);
     Ok(())
-}
-
-/// Discover all markdown files in a store, returning paths relative to the store root.
-fn discover_store_paths(store: &Store) -> Result<Vec<PathBuf>> {
-    discover_dir_paths(&store.path, &store.path)
-}
-
-/// Discover all markdown files under `dir`, returning paths relative to `base`.
-fn discover_dir_paths(base: &Path, dir: &Path) -> Result<Vec<PathBuf>> {
-    let docs = discover_project_docs(dir)?;
-    let mut rel_paths = Vec::new();
-    for doc in docs {
-        if let Ok(rel) = doc.strip_prefix(base) {
-            rel_paths.push(rel.to_path_buf());
-        }
-    }
-    Ok(rel_paths)
 }
 fn find_container_dir(project_root: &Path, full_id: &str) -> Result<PathBuf> {
     let parsed = parse_full_id(full_id)?;
@@ -3806,7 +3992,7 @@ fn move_rune(
     source_path: &Path,
     to_project: &str,
     to_parent: Option<&str>,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let source_doc = parse_doc(source_path)?;
     let parsed = parse_full_id(&source_doc.id)?;
     let file_name = source_path
@@ -3827,21 +4013,18 @@ fn move_rune(
         target_doc.id = format!("{to_project}-{}", parsed.short);
     }
 
-    fs::write(&target_path, render_doc(&target_doc))?;
-    if source_path != target_path {
-        if from_store.name == to_store.name {
-            fs::remove_file(source_path)?;
-        } else {
-            let from_rel = source_path
-                .strip_prefix(&from_store.path)
-                .map_err(|e| Error::new(e.to_string()))?
-                .to_path_buf();
-            backend::remove_path(from_store, &from_rel)?;
-            fs::remove_file(source_path)?;
+    if from_store.name == to_store.name {
+        // A native move keeps the rune's history; the id may change with it.
+        if source_path != target_path {
+            move_in_store(from_store, source_path, &target_path)?;
         }
+        fs::write(&target_path, render_doc(&target_doc))?;
+    } else {
+        fs::write(&target_path, render_doc(&target_doc))?;
+        fs::remove_file(source_path)?;
     }
     println!("Moved {}", target_doc.id);
-    Ok(())
+    Ok(target_path)
 }
 fn run_move(args: MoveArgs) -> Result<()> {
     let MoveArgs {
@@ -3856,7 +4039,7 @@ fn run_move(args: MoveArgs) -> Result<()> {
     let source_doc = parse_doc(&source_path)?;
     let (to_store, project) =
         resolve_store_and_project_required(&cfg, &user_cfg, &cwd, None, &target_project)?;
-    move_rune(
+    let target_path = move_rune(
         &from_store,
         &to_store,
         &source_path,
@@ -3871,7 +4054,7 @@ fn run_move(args: MoveArgs) -> Result<()> {
             message.as_deref(),
             &move_msg,
             &user_cfg,
-            &[],
+            &[target_path],
         )?;
     } else {
         let move_in_msg = format!("Move in {} from {}", source_doc.id, from_store.name);
@@ -3881,15 +4064,18 @@ fn run_move(args: MoveArgs) -> Result<()> {
             message.as_deref(),
             &move_in_msg,
             &user_cfg,
-            &[],
+            std::slice::from_ref(&target_path),
         )?;
-        // Commit the removal from the source store
-        if !no_commit || message.is_some() {
-            let default_from_msg = format!("Move out {} to {}", source_doc.id, to_store.name);
-            let from_msg = message.as_deref().unwrap_or(&default_from_msg);
-            let (author_name, author_email) = resolve_commit_author(&user_cfg, None)?;
-            commit_store_changes(&from_store, &[], from_msg, &author_name, &author_email)?;
-        }
+        // Record the removal from the source store
+        let default_from_msg = format!("Move out {} to {}", source_doc.id, to_store.name);
+        maybe_commit(
+            &from_store,
+            no_commit,
+            message.as_deref(),
+            &default_from_msg,
+            &user_cfg,
+            &[source_path],
+        )?;
     }
     Ok(())
 }
@@ -3901,7 +4087,7 @@ fn run_archive(args: ArchiveArgs) -> Result<()> {
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
     let (store, path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)?;
-    let doc = archive_rune(&store, &path)?;
+    let (doc, target) = archive_rune(&store, &path)?;
     let default_msg = format!("Archive {}", doc.id);
     maybe_commit(
         &store,
@@ -3909,12 +4095,14 @@ fn run_archive(args: ArchiveArgs) -> Result<()> {
         message.as_deref(),
         &default_msg,
         &user_cfg,
-        &[],
+        &[target],
     )?;
     Ok(())
 }
 
-fn archive_rune(store: &Store, source_path: &Path) -> Result<RuneDoc> {
+/// Move a rune (or a milestone's container) under `_archive/`, natively.
+/// Returns the doc and where it now lives.
+fn archive_rune(store: &Store, source_path: &Path) -> Result<(RuneDoc, PathBuf)> {
     let doc = parse_doc(source_path)?;
     let parsed = parse_full_id(&doc.id)?;
     let project_root = store.path.join(&parsed.project);
@@ -3939,11 +4127,11 @@ fn archive_rune(store: &Store, source_path: &Path) -> Result<RuneDoc> {
         let source_container = source_path
             .parent()
             .ok_or_else(|| Error::new("Invalid container path"))?;
-        fs::rename(source_container, &target_path)?;
+        move_in_store(store, source_container, &target_path)?;
     } else {
-        fs::rename(source_path, &target_path)?;
+        move_in_store(store, source_path, &target_path)?;
     }
-    Ok(doc)
+    Ok((doc, target_path))
 }
 fn run_delete(args: DeleteArgs) -> Result<()> {
     let DeleteArgs {
@@ -3959,13 +4147,13 @@ fn run_delete(args: DeleteArgs) -> Result<()> {
         .map_err(|e| Error::new(e.to_string()))?;
     // A never-committed rune is just a draft file: discarding it destroys no
     // history, so it needs neither --force nor a commit to record the removal.
-    let committed = backend::file_rich_log(&store, rel_path, 1).map_or(true, |log| !log.is_empty());
+    let committed = engine_for(&store)?.is_tracked(rel_path)?;
     if committed && !force {
         return Err(Error::new("Use --force to delete runes"));
     }
     let (doc, removed) = delete_rune(&store, &path)?;
     if !committed {
-        return cache::rebuild_cache(&store);
+        return cache::refresh(&store, &store_relative(&store, &removed), None);
     }
     let default_msg = format!("Delete {}", doc.id);
     // Scoped to what this delete removed: other pending drafts stay pending
@@ -3981,41 +4169,24 @@ fn run_delete(args: DeleteArgs) -> Result<()> {
     Ok(())
 }
 
-/// Delete a rune, returning its doc and every path removed — a milestone takes
-/// its whole container with it.
+/// Delete a rune, returning its doc and the path removed — a milestone takes
+/// its whole container with it. Recording a missing tracked path records its
+/// deletion.
 fn delete_rune(store: &Store, source_path: &Path) -> Result<(RuneDoc, Vec<PathBuf>)> {
     let doc = parse_doc(source_path)?;
-    let mut removed = Vec::new();
-    if doc.kind == "milestone" {
+    let removed = if doc.kind == "milestone" {
         let container = source_path
             .parent()
             .ok_or_else(|| Error::new("Invalid container path"))?;
-        collect_files(container, &mut removed)?;
         fs::remove_dir_all(container)?;
+        container.to_path_buf()
     } else {
-        removed.push(source_path.to_path_buf());
         fs::remove_file(source_path)?;
-    }
-    let rel_path = source_path
-        .strip_prefix(&store.path)
-        .map_err(|e| Error::new(e.to_string()))?
-        .to_path_buf();
-    backend::remove_path(store, &rel_path)?;
+        source_path.to_path_buf()
+    };
+    let _ = store;
     println!("Deleted {}", doc.id);
-    Ok((doc, removed))
-}
-
-/// Every file under `dir`, recursively.
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_files(&path, out)?;
-        } else {
-            out.push(path);
-        }
-    }
-    Ok(())
+    Ok((doc, vec![removed]))
 }
 fn format_log_timestamp(epoch_secs: i64) -> String {
     use std::time::{Duration, UNIX_EPOCH};
@@ -4205,7 +4376,7 @@ fn collect_log_entries(
     limit: usize,
 ) -> Result<Vec<MatchedEntry>> {
     collect_matching_entries(
-        |walk_limit| backend::rich_log(store, walk_limit),
+        |walk_limit| rich_log(store, walk_limit),
         rune_filter,
         project_filter,
         author_filter,
@@ -4270,6 +4441,31 @@ fn format_log_entries(
                 "{rev_colored}  {ts_colored}  {author_colored}  {id_colored}  {desc}"
             );
         }
+    }
+    out
+}
+
+/// The `## ` heading that holds 1-based line `line` of `text`.
+fn section_of_line(text: &str, line: usize) -> Option<&str> {
+    text.lines()
+        .take(line.max(1))
+        .filter(|l| l.starts_with("## "))
+        .last()
+        .map(str::trim_end)
+}
+
+/// A hunk as unified-diff lines.
+fn hunk_lines(hunk: &engine::DiffHunk) -> Vec<String> {
+    let mut out = vec![format!(
+        "@@ -{},{} +{},{} @@",
+        hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+    )];
+    for line in &hunk.lines {
+        out.push(match line {
+            engine::DiffLine::Context(t) => format!(" {t}"),
+            engine::DiffLine::Removed(t) => format!("-{t}"),
+            engine::DiffLine::Added(t) => format!("+{t}"),
+        });
     }
     out
 }
@@ -4344,17 +4540,22 @@ fn run_log(args: LogArgs) -> Result<()> {
         } else {
             format!("## {section_raw}")
         };
-        let change_ids = backend::file_change_ids(&store, rel_path, limit)?;
+        // Each change's diff of the rune; a change is listed when one of its
+        // hunks sits in the section.
+        let versions = engine_for(&store)?.file_versions(rel_path, limit)?;
         let mut printed = 0usize;
-        for change_id in change_ids {
-            let details = backend::show_change(&store, &change_id, rel_path)?;
-            let section_hit = details.lines().any(|line| {
-                line.contains(&marker)
-                    && (line.starts_with('+') || line.starts_with('-') || line.contains("Hunks"))
+        for (i, (info, after)) in versions.iter().enumerate() {
+            let before = versions.get(i + 1).and_then(|(_, text)| text.clone());
+            let diff = engine::FileDiff::new(rel_path, before, after.clone());
+            let after_text = after.clone().unwrap_or_default();
+            let hits = diff.hunks.iter().any(|hunk| {
+                section_of_line(&after_text, hunk.new_start) == Some(marker.as_str())
+                    || hunk_lines(hunk).iter().any(|l| l.contains(&marker))
             });
-            if section_hit {
-                println!("Change {change_id}");
-                for line in details.lines().take(30) {
+            if hits {
+                println!("Change {}", info.hash);
+                println!("{}", info.message.lines().next().unwrap_or(""));
+                for line in diff.hunks.iter().flat_map(hunk_lines).take(30) {
                     println!("{line}");
                 }
                 println!();
@@ -4409,72 +4610,32 @@ fn run_diff(args: DiffArgs) -> Result<()> {
         .strip_prefix(&store.path)
         .map_err(|e| Error::new(e.to_string()))?;
 
-    match store.backend {
-        BackendKind::Jj => run_diff_jj(&store, rel_path, revision, from, to),
-        BackendKind::Pijul => run_diff_sdk(&store, &path, rel_path, revision, from, to),
-    }
-}
-
-fn run_diff_jj(
-    store: &Store,
-    rel_path: &Path,
-    revision: Option<String>,
-    from: Option<String>,
-    to: Option<String>,
-) -> Result<()> {
-    let mut cmd = Command::new("jj");
-    cmd.arg("diff").current_dir(&store.path);
+    // In process: no `pijul` or `jj` binary is spawned.
     if let Some(rev) = revision {
-        cmd.arg("-r").arg(&rev);
-    } else if let Some(from_rev) = from {
-        cmd.arg("--from").arg(&from_rev);
-        if let Some(to_rev) = to {
-            cmd.arg("--to").arg(&to_rev);
-        }
-    }
-    cmd.arg("--").arg(rel_path);
-    let output = cmd.output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::new(format!("jj diff failed: {}", stderr.trim())));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    print!("{stdout}");
-    Ok(())
-}
-
-fn run_diff_sdk(
-    store: &Store,
-    abs_path: &Path,
-    rel_path: &Path,
-    revision: Option<String>,
-    from: Option<String>,
-    to: Option<String>,
-) -> Result<()> {
-    if let Some(rev) = revision {
-        // Single revision diff: state before vs state after
-        let before = backend::file_before_revision(store, rel_path, &rev)?;
-        let after = backend::file_at_revision(store, rel_path, &rev)?;
+        // One change: the rune just before it against just after it.
+        let before = file_before_revision(&store, rel_path, &rev)?;
+        let after = file_at_revision(&store, rel_path, &rev)?;
         print_unified_diff(rel_path, &before, &after);
     } else if let Some(from_rev) = from {
-        let before = backend::file_at_revision(store, rel_path, &from_rev)?;
+        let before = file_at_revision(&store, rel_path, &from_rev)?;
         let after = if let Some(to_rev) = to {
-            backend::file_at_revision(store, rel_path, &to_rev)?
+            file_at_revision(&store, rel_path, &to_rev)?
         } else {
-            fs::read_to_string(abs_path)?
+            fs::read_to_string(&path)?
         };
         print_unified_diff(rel_path, &before, &after);
     } else {
-        // No revision specified — show uncommitted changes via backend CLI
-        let cmd_name = store.backend.as_str();
-        let mut cmd = Command::new(cmd_name);
-        cmd.arg("diff")
-            .arg("--")
-            .arg(rel_path)
-            .current_dir(&store.path);
-        let output = cmd.output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        print!("{stdout}");
+        // The draft: recorded text against the file on disk; nothing when
+        // the rune is clean.
+        let diff = engine_for(&store)?.diff(rel_path)?;
+        if diff.is_empty() {
+            return Ok(());
+        }
+        print_unified_diff(
+            rel_path,
+            diff.before.as_deref().unwrap_or(""),
+            diff.after.as_deref().unwrap_or(""),
+        );
     }
     Ok(())
 }
@@ -4519,10 +4680,18 @@ fn run_restore(args: RestoreArgs) -> Result<()> {
     let rel_path = path
         .strip_prefix(&store.path)
         .map_err(|e| Error::new(e.to_string()))?;
-    let contents = backend::file_at_revision(&store, rel_path, &revision)?;
+    let hash = resolve_revision(&store, &revision)?;
+    let contents = engine_for(&store)?
+        .file_at(rel_path, hash, true)?
+        .ok_or_else(|| {
+            Error::new(format!(
+                "{} did not exist at {revision}",
+                rel_path.display()
+            ))
+        })?;
     fs::write(&path, &contents)?;
     let doc = parse_doc(&path)?;
-    let final_path = reconcile_filename(&path, &doc.id)?;
+    let final_path = reconcile_filename(&store, &path, &doc.id)?;
     let short_rev = &revision[..revision.len().min(12)];
     println!("Restored {} to revision {short_rev}", doc.id);
     let default_msg = format!("Restore {} to revision {short_rev}", doc.id);
@@ -4540,16 +4709,22 @@ fn run_restore(args: RestoreArgs) -> Result<()> {
 fn run_sync(args: SyncArgs) -> Result<()> {
     let SyncArgs { store, all } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
-    if all {
-        for store in &cfg {
-            backend::sync(store)?;
-            println!("Synced {}", store.name);
-        }
-        return Ok(());
+    // Remotes arrive with Runes' own exchange (rn-esd); until then a store
+    // has none.
+    let stores = if all {
+        cfg.clone()
+    } else {
+        vec![resolve_store_with_context(
+            &cfg,
+            &user_cfg,
+            &cwd,
+            store.as_deref(),
+        )?]
+    };
+    for store in &stores {
+        engine_for(store)?;
+        println!("{}: no remote configured", store.name);
     }
-    let store = resolve_store_with_context(&cfg, &user_cfg, &cwd, store.as_deref())?;
-    backend::sync(&store)?;
-    println!("Synced {}", store.name);
     Ok(())
 }
 
@@ -4557,43 +4732,41 @@ fn run_store(command: StoreCommand) -> Result<()> {
     match command {
         StoreCommand::Init {
             name,
-            backend,
             path,
             default,
-        } => store_init(name, backend, path, default),
+        } => store_init(name, path, default),
         StoreCommand::List => store_list(),
         StoreCommand::Info { name } => store_info(name),
 
         StoreCommand::Remove { name } => store_remove(name),
-        StoreCommand::Doctor { store } => store_doctor(store),
+        StoreCommand::Doctor { store, from_jj } => {
+            if from_jj {
+                return Err(Error::new(
+                    "converting a jj store is not in this build yet (rn-uf6); keep using the previous runes binary for jj stores",
+                ));
+            }
+            store_doctor(store)
+        }
     }
 }
-fn store_init(
-    name: String,
-    backend_s: Option<String>,
-    path: Option<PathBuf>,
-    set_default: bool,
-) -> Result<()> {
+fn store_init(name: String, path: Option<PathBuf>, set_default: bool) -> Result<()> {
     let path = if let Some(path_arg) = path {
         path_arg
     } else {
         default_store_path(&name)?
     };
-    let backend_kind = BackendKind::parse(backend_s.as_deref().unwrap_or(DEFAULT_BACKEND))?;
-    create_store(&name, &backend_kind, &path, set_default)
+    create_store(&name, &path, set_default)
 }
 
 /// Config records the store because discovery only scans `~/.runes/stores`,
 /// and `--path` can put one anywhere.
-fn create_store(name: &str, backend: &BackendKind, path: &Path, set_default: bool) -> Result<()> {
+fn create_store(name: &str, path: &Path, set_default: bool) -> Result<()> {
     enforce_store_guard(path);
-    backend::init_store(path, backend.clone())?;
+    if path.join(".jj").is_dir() && !engine::is_store(path) {
+        return Err(Error::new(engine::jj_store_message(path)));
+    }
+    Engine::init(path)?;
     let global_path = user_config::global_config_path()?;
-    user_config::config_set(
-        &global_path,
-        &format!("store.{name}.backend"),
-        backend.as_str(),
-    )?;
     user_config::config_set(
         &global_path,
         &format!("store.{name}.path"),
@@ -4603,11 +4776,7 @@ fn create_store(name: &str, backend: &BackendKind, path: &Path, set_default: boo
     if set_default || !has_default {
         user_config::config_set(&global_path, "defaults.store", name)?;
     }
-    println!(
-        "Initialized {} store '{name}' at {}",
-        backend.as_str(),
-        path.display()
-    );
+    println!("Initialized store '{name}' at {}", path.display());
     Ok(())
 }
 
@@ -4620,13 +4789,7 @@ fn store_list() -> Result<()> {
         } else {
             " "
         };
-        println!(
-            "{} {} {} {}",
-            marker,
-            store.name,
-            store.backend.as_str(),
-            store.path.display()
-        );
+        println!("{} {} {}", marker, store.name, store.path.display());
     }
     Ok(())
 }
@@ -4639,16 +4802,15 @@ fn store_info(name: Option<String>) -> Result<()> {
         resolve_store_with_context(&stores, &user_cfg, &cwd, None)?
     };
     println!("store \"{}\" {{", store.name);
-    println!("  backend=\"{}\"", backend::adapter_name(&store));
+    println!("  engine=\"{}\"", engine::ENGINE_VERSION);
     println!("  path=\"{}\"", store.path.display());
-    // Status
-    let status = backend::status(&store)?;
+    let engine = engine_for(&store)?;
+    let position = engine.channel_position()?;
     println!("  status {{");
-    for line in status.trim().lines() {
-        println!("    {line}");
-    }
+    println!("    changes={}", position.changes);
+    println!("    state=\"{}\"", position.state);
     // Uncommitted runes
-    match backend::uncommitted_rune_paths(&store) {
+    match engine.changed_paths() {
         Ok(paths) if !paths.is_empty() => {
             for p in &paths {
                 let rune_id = rune_id_from_store_path(p);
@@ -5049,17 +5211,7 @@ fn ensure_store(stores: &[Store], user_cfg: &UserConfig, hint: Option<&str>) -> 
         None if interactive => prompt_line("Store name", DEFAULT_STORE_NAME)?,
         None => DEFAULT_STORE_NAME.to_string(),
     };
-    let backend = if interactive {
-        prompt_line("Backend (jj or pijul)", DEFAULT_BACKEND)?
-    } else {
-        DEFAULT_BACKEND.to_string()
-    };
-    create_store(
-        &name,
-        &BackendKind::parse(&backend)?,
-        &default_store_path(&name)?,
-        true,
-    )?;
+    create_store(&name, &default_store_path(&name)?, true)?;
     Ok(name)
 }
 
@@ -5113,9 +5265,8 @@ fn stores_help_text() -> Option<String> {
             ' '
         };
         out.push_str(&format!(
-            "  {marker} {:width$}  {:5}  {}\n",
+            "  {marker} {:width$}  {}\n",
             store.name,
-            store.backend.as_str(),
             store.path.display()
         ));
     }
@@ -5235,13 +5386,6 @@ fn quickstart_audience(args: &QuickstartArgs, env: EnvLookup) -> Audience {
     }
 }
 
-fn backend_label(kind: &BackendKind) -> &'static str {
-    match kind {
-        BackendKind::Pijul => "pijul",
-        BackendKind::Jj => "jj",
-    }
-}
-
 /// The human guide opens with what is set up and what is not, rather than a
 /// wall of paths: global config, then the store this repo writes to.
 fn write_init_status(
@@ -5257,19 +5401,12 @@ fn write_init_status(
         (true, Some(store)) => {
             writeln!(
                 out,
-                "  {OK} repo is configured to use store \"{}\" (backend: {})",
-                store.name,
-                backend_label(&store.backend)
+                "  {OK} repo is configured to use store \"{}\"",
+                store.name
             )?;
             writeln!(out, "      {OK} local:  {}", store.path.display())?;
-            // Remote listing is best-effort: a store that cannot be opened is
-            // still worth reporting as "no remote" rather than failing the guide.
-            let remotes = backend::remotes(store).unwrap_or_default();
-            if remotes.is_empty() {
-                writeln!(out, "      {NO} remote: not configured")?;
-            } else {
-                writeln!(out, "      {OK} remote: {}", remotes.join(", "))?;
-            }
+            // Remotes arrive with rn-esd.
+            writeln!(out, "      {NO} remote: not configured")?;
         }
         (true, None) => {
             writeln!(
@@ -5332,7 +5469,10 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
             writeln!(out)?;
             writeln!(out, "  Run `runes init` to set up runes. This will:")?;
             writeln!(out, "  - Create a global config at ~/.runes/config.kdl")?;
-            writeln!(out, "  - Initialize a store backed by jj or pijul")?;
+            writeln!(
+                out,
+                "  - Initialize a store (a version-controlled directory of runes)"
+            )?;
             writeln!(
                 out,
                 "  - Optionally create a local .runes/config.kdl for the current repo"
@@ -5446,7 +5586,7 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         writeln!(out, "  runes new \"v2.0 release\" --kind milestone")?;
         writeln!(
             out,
-            "  runes new \"Use jj as the backend\" --kind decision  # also: --kind doc"
+            "  runes new \"Use SQLite for the cache\" --kind decision  # also: --kind doc"
         )?;
         writeln!(
             out,
@@ -5763,7 +5903,7 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         )?;
         writeln!(
             out,
-            "  runes sync                    # sync store with backend"
+            "  runes sync                    # sync store with its remote (none yet)"
         )?;
         writeln!(out)?;
     }

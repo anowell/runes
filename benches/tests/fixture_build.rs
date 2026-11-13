@@ -1,7 +1,7 @@
 //! A tiny fixture builds through runes-core and records every rune.
 
 use runes_bench::fixture::{self, Spec};
-use runes_core::backend::BackendAdapter;
+use runes_core::engine::Engine;
 
 /// Removes the test's directory however the test ends.
 struct Cleanup(std::path::PathBuf);
@@ -30,15 +30,10 @@ fn tiny_fixture_builds_through_core() {
     assert!(built.store.join(".pijul").is_dir());
 
     // One import change (12 runes < one chunk) plus one change per edit.
-    let store = runes_core::config::Store {
-        name: fixture::STORE_NAME.into(),
-        backend: runes_core::config::BackendKind::Pijul,
-        path: built.store.clone(),
-    };
-    let backend = runes_core::backend::CliBackend::new(store.backend.clone());
-    let log = backend.rich_log(&store, 100).unwrap();
+    let engine = Engine::open(&built.store).unwrap();
+    let log = engine.log(100, false).unwrap();
     assert_eq!(log.len(), 1 + spec.edits, "{log:?}");
-    assert!(!backend.has_uncommitted_changes(&store).unwrap());
+    assert!(engine.changed_paths().unwrap().is_empty());
 
     // The second call reuses the cache.
     let again = fixture::ensure(fixture::Tier::Small, &spec, &root.join("fixtures")).unwrap();

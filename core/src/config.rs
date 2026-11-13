@@ -2,53 +2,21 @@ use crate::{Error, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BackendKind {
-    Jj,
-    Pijul,
-}
-
-impl BackendKind {
-    pub fn parse(s: &str) -> Result<Self> {
-        match s {
-            "jj" => Ok(Self::Jj),
-            "pijul" => Ok(Self::Pijul),
-            _ => Err(Error::new(format!(
-                "Unknown backend '{s}'. Expected 'jj' or 'pijul'"
-            ))),
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Jj => "jj",
-            Self::Pijul => "pijul",
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Store {
     pub name: String,
-    pub backend: BackendKind,
     pub path: PathBuf,
 }
 
-/// Detect the backend kind from a store directory by looking for `.pijul` or `.jj`.
-/// Returns `None` if neither is found (invalid store).
-pub fn detect_backend(path: &Path) -> Option<BackendKind> {
-    if path.join(".pijul").is_dir() {
-        Some(BackendKind::Pijul)
-    } else if path.join(".jj").is_dir() {
-        Some(BackendKind::Jj)
-    } else {
-        None
-    }
+/// Whether `path` looks like a store: a Runes store, or a jj store awaiting
+/// migration (opening one names `runes store doctor --from-jj`).
+pub fn is_store_dir(path: &Path) -> bool {
+    crate::engine::is_store(path) || path.join(".jj").is_dir()
 }
 
 /// Discover stores by scanning `<runes home>/stores/`.
-/// Each subdirectory with a recognized VCS directory becomes a store.
-/// Directories without `.pijul` or `.jj` are skipped (invalid stores).
+/// Each subdirectory that holds a store becomes one; a jj store is listed
+/// too, so using it reports the migration path.
 pub fn discover_stores() -> Result<Vec<Store>> {
     let stores_dir = crate::paths::runes_home()?.join("stores");
     if !stores_dir.is_dir() {
@@ -63,12 +31,8 @@ pub fn discover_stores() -> Result<Vec<Store>> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if let Some(backend) = detect_backend(&path) {
-            stores.push(Store {
-                name,
-                backend,
-                path,
-            });
+        if is_store_dir(&path) {
+            stores.push(Store { name, path });
         }
     }
     Ok(stores)
