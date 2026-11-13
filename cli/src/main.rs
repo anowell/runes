@@ -5237,7 +5237,13 @@ fn move_rune(
         write_atomic(&target_path, render_doc(&target_doc))?;
     } else {
         write_atomic(&target_path, render_doc(&target_doc))?;
-        fs::remove_file(source_path)?;
+        // The source store keeps a tombstone, never a recorded file
+        // deletion: a deletion concurrent with an edit elsewhere renders by
+        // apply order (review M2, docs/merge-protocol.md).
+        let mut tombstone = source_doc.clone();
+        tombstone.archived = true;
+        tombstone.deleted = true;
+        write_atomic(source_path, render_doc(&tombstone))?;
     }
     if !output::json() {
         println!("Moved {}", target_doc.id);

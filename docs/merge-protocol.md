@@ -359,7 +359,11 @@ alive as fragments of a deleted file, and Pijul renders those fragments by
 apply order with no conflict marker on either side: the soak showed four
 such trials in 2,400 (`known_file_deletes_diverge`). A tombstone is an edit
 of one frontmatter line and cannot conflict that way. Removing a
-tombstoned file from disk is a local purge, never recorded.
+tombstoned file from disk is a local purge, never recorded. A move to another store
+leaves a tombstone in the source store (`archived #true`, `deleted
+#true`), never a recorded deletion (review M2,
+`move_to_another_store_leaves_a_tombstone`); `runes commit` never records
+a rune file's deletion either (rn-eg2).
 
 So `runes commit` never records the deletion of a recorded rune's file
 (e2e finding H3; Decided): a file removed by hand is written back from its

@@ -940,6 +940,29 @@ fn move_to_another_store_writes_store_qualified_refs() {
         .is_empty());
 }
 
+/// Review M2: a move to another store leaves a tombstone in the source
+/// store (an edit, merged like any field) instead of recording the file's
+/// deletion, which a concurrent edit elsewhere would render by apply order.
+#[test]
+fn move_to_another_store_leaves_a_tombstone() {
+    let s = setup("move-tomb");
+    let other = s.env.home().join(".runes").join("stores").join("work");
+    s.ok(&["store", "init", "work", "--path", other.to_str().unwrap()]);
+    let target = s.new_rune("Leaving", &[]);
+    let rel = s.file(&target).strip_prefix(&s.path).unwrap().to_path_buf();
+    s.ok(&["move", &target, "--project", "work:ops"]);
+    let engine = Engine::open(&s.path).unwrap();
+    assert!(
+        engine.is_tracked(&rel).unwrap(),
+        "the deletion was recorded"
+    );
+    let recorded = engine.recorded_text(&rel).unwrap().unwrap();
+    assert!(recorded.contains("deleted #true"), "{recorded}");
+    assert!(engine.modified_paths().unwrap().is_empty());
+    let listed = s.json_ok(&["list", "--project", "test:proj"]);
+    assert_eq!(listed["total"], 0, "{listed}");
+}
+
 // ---- loud filters ----
 
 #[test]
