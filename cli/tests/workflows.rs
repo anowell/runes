@@ -7,8 +7,9 @@ use std::time::{Duration, SystemTime};
 mod support;
 use support::TestEnv;
 
-fn unique_tmp_home(test_name: &str) -> PathBuf {
-    TestEnv::new(test_name).into_home()
+/// A temp home, removed when the test passes.
+fn unique_tmp_home(test_name: &str) -> TestEnv {
+    TestEnv::new(test_name)
 }
 
 /// The runes binary, isolated to `home` (see `support::TestEnv`).
@@ -125,7 +126,7 @@ fn runes_in(home: &Path, cwd: &Path, args: &[&str]) -> String {
 }
 
 /// A home with a global config but no local one, ready for `runes init`.
-fn initable_home(test_name: &str) -> (PathBuf, PathBuf) {
+fn initable_home(test_name: &str) -> (TestEnv, PathBuf) {
     let home = unique_tmp_home(test_name);
     let work = home.join("work");
     fs::create_dir_all(&work).expect("create work dir");
@@ -993,7 +994,7 @@ fn milestone_list_and_project_progress() {
 
 // --- runes-ph7: robust and predictable history tests ---
 
-fn setup_jj_store(test_name: &str) -> (PathBuf, String) {
+fn setup_jj_store(test_name: &str) -> (TestEnv, String) {
     let home = unique_tmp_home(test_name);
     let store_path = home.join(".runes").join("stores").join("test");
     let store_path_s = store_path.to_string_lossy().to_string();
@@ -1032,11 +1033,10 @@ fn runes_no_user(home: &Path, envs: &[(&str, &str)], args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("stdout utf8")
 }
 
-fn setup_pijul_store(test_name: &str) -> Option<(PathBuf, String)> {
-    let env = TestEnv::new(test_name);
+fn setup_pijul_store(test_name: &str) -> Option<(TestEnv, String)> {
+    let home = TestEnv::new(test_name);
     // A key generated for this test, never the user's identity.
-    env.write_pijul_identity();
-    let home = env.into_home();
+    home.write_pijul_identity();
     let store_path = home.join(".runes").join("stores").join("test");
     let store_path_s = store_path.to_string_lossy().to_string();
     runes_ok(

@@ -51,8 +51,32 @@ const CLEARED_ENV_VARS: &[&str] = &[
     "EDITOR",
 ];
 
+/// A temp home. One made by [`TestEnv::new`] is removed when dropped, unless
+/// the test is panicking (so a failure leaves its files to inspect).
 pub struct TestEnv {
     home: PathBuf,
+    owned: bool,
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        if self.owned && !std::thread::panicking() {
+            let _ = fs::remove_dir_all(&self.home);
+        }
+    }
+}
+
+impl std::ops::Deref for TestEnv {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.home
+    }
+}
+
+impl AsRef<Path> for TestEnv {
+    fn as_ref(&self) -> &Path {
+        &self.home
+    }
 }
 
 impl TestEnv {
@@ -69,22 +93,20 @@ impl TestEnv {
             std::process::id()
         ));
         fs::create_dir_all(&home).expect("create temp home");
-        Self { home }
+        Self { home, owned: true }
     }
 
-    /// The environment of an existing temp home made by [`TestEnv::new`].
+    /// The environment of an existing temp home made by [`TestEnv::new`];
+    /// dropping it leaves the home in place.
     pub fn at(home: &Path) -> Self {
         Self {
             home: home.to_path_buf(),
+            owned: false,
         }
     }
 
     pub fn home(&self) -> &Path {
         &self.home
-    }
-
-    pub fn into_home(self) -> PathBuf {
-        self.home
     }
 
     pub fn runes_home(&self) -> PathBuf {
