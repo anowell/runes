@@ -890,7 +890,7 @@ impl Trial {
 
     /// An amended change (beta.26 `replaces`, what `pijul record --amend`
     /// makes) of `r`'s latest change, delivered to the next replica: Runes
-    /// refuses it before applying anything (rn-ghj), and the receiver's
+    /// leaves it out of the batch (rn-ghj, review M7), and the receiver's
     /// channel and files stay as they were.
     fn amend_attempt(&mut self, r: usize) -> Res<()> {
         let runes = self.runes(r)?;
@@ -921,7 +921,11 @@ impl Trial {
             let e = self.engine(to);
             let lock = e.lock_write().map_err(err("lock"))?;
             testing::copy_changes(e, self.engine(r), &[amend]).map_err(err("copy"))?;
-            merge::apply_incoming(e, &lock, &[amend]).is_err()
+            merge::apply_incoming(e, &lock, &[amend])
+                .map_err(err("apply"))?
+                .refused
+                .iter()
+                .any(|(h, _)| *h == amend)
         };
         for e in [self.engine(r), self.engine(to)] {
             let _ = std::fs::remove_file(testing::change_file(e, amend));

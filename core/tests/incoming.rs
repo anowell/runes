@@ -290,22 +290,35 @@ fn after_apply_hook_finishes_an_exchange() {
     );
 }
 
-/// An amended change (beta.26 `replaces`) is refused before anything is
-/// applied (rn-ghj's policy).
+/// An amended change (beta.26 `replaces`) is left out of a batch, and the
+/// rest of the batch is applied (rn-ghj's policy; review M7: before, one
+/// amended change refused the whole batch, so every later pull from that
+/// peer failed).
 #[test]
 fn amended_change_policy() {
     let rs = stores("amend", 1);
     let h = rs[0].edit(|t| comment(t, "first"), "origin", T0 + 10);
     let amend = testing::amend(&rs[0].engine, h, |t| comment(t, "first, amended"), PATH).unwrap();
+    let h2 = rs[0].edit(|t| comment(t, "second"), "origin", T0 + 20);
     let lock = rs[1].engine.lock_write().unwrap();
-    testing::copy_changes(&rs[1].engine, &rs[0].engine, &[h, amend]).unwrap();
-    let before = rs[1].log();
-    let err = merge::apply_incoming(&rs[1].engine, &lock, &[h, amend]).unwrap_err();
-    assert!(err.to_string().contains("amends"), "{err}");
-    assert_eq!(rs[1].log(), before, "nothing applied");
-    // The change it amends alone is fine.
-    merge::apply_incoming(&rs[1].engine, &lock, &[h]).unwrap();
-    assert!(rs[1].read(PATH).contains("first\n"));
+    testing::copy_changes(&rs[1].engine, &rs[0].engine, &[h, amend, h2]).unwrap();
+    let out = merge::apply_incoming(&rs[1].engine, &lock, &[h, amend, h2]).unwrap();
+    assert_eq!(out.refused.len(), 1, "{:?}", out.refused);
+    assert_eq!(out.refused[0].0, amend);
+    assert!(out.refused[0].1.contains("amends"), "{:?}", out.refused);
+    assert!(!rs[1].log().contains(&amend), "the amend is not applied");
+    let text = rs[1].read(PATH);
+    assert!(
+        text.contains("first\n") && text.contains("second\n"),
+        "{text}"
+    );
+    assert!(!text.contains("amended"), "{text}");
+    // A batch of the amend alone applies nothing and leaves the store.
+    let before = (rs[1].log(), rs[1].read(PATH));
+    let out = merge::apply_incoming(&rs[1].engine, &lock, &[amend]).unwrap();
+    assert_eq!(out.refused.len(), 1);
+    assert!(out.applied.is_empty());
+    assert_eq!((rs[1].log(), rs[1].read(PATH)), before);
 }
 
 const CHILD: &str = "RUNES_INCOMING_CHILD";

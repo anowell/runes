@@ -67,6 +67,9 @@ pub struct Incoming {
     pub orphaned: Vec<PathBuf>,
     /// Files not placed, with why (see the module's "Not handled").
     pub unplaced: Vec<(PathBuf, String)>,
+    /// Changes of the batch not applied, with why: an amended change and
+    /// every change of the batch that depends on one (review M7).
+    pub refused: Vec<(ChangeHash, String)>,
     /// Resolutions built, conflicts left (the store's, then those a folded
     /// draft has in the working copy only).
     pub report: Report,
@@ -74,8 +77,10 @@ pub struct Incoming {
 
 /// Apply `hashes` (saved change files, each after what it depends on) to
 /// the store's channel, then bring the working copy up to it as
-/// [`after_apply`] does. A change that amends others (`replaces`) refuses
-/// the whole batch before anything is applied (rn-ghj: Runes does not
+/// [`after_apply`] does. A change that amends others (`replaces`) is not
+/// applied, nor is any change of the batch that depends on it; the rest
+/// is (review M7: one amended change does not block every later pull), and
+/// [`Incoming::refused`] lists what was left out (rn-ghj: Runes does not
 /// honour amends, see `docs/merge-protocol.md`). The caller holds the
 /// write lock.
 pub fn apply_incoming(
@@ -84,7 +89,13 @@ pub fn apply_incoming(
     hashes: &[ChangeHash],
 ) -> Result<Incoming> {
     repair(engine, lock)?;
-    refuse_amended(engine, hashes)?;
+    let refused = amended_and_dependents(engine, hashes)?;
+    let hashes: Vec<ChangeHash> = hashes
+        .iter()
+        .filter(|h| !refused.iter().any(|(r, _)| r == *h))
+        .copied()
+        .collect();
+    let hashes = &hashes[..];
     let from = log_len(engine)?;
     write_marker(engine, from)?;
     raw::raw_crash_point("incoming-after-marker");
@@ -111,11 +122,57 @@ pub fn apply_incoming(
     raw::raw_crash_point("incoming-after-apply");
     if applied.is_empty() {
         remove_marker(engine);
-        return Ok(Incoming::default());
+        return Ok(Incoming {
+            refused,
+            ..Incoming::default()
+        });
     }
     let mut out = output_from(engine, lock, from)?;
     out.applied = applied;
+    out.refused = refused;
     Ok(out)
+}
+
+/// The changes of `hashes` that amend others, and those of `hashes` that
+/// depend on one of them (directly or through another of `hashes`), each
+/// with why.
+fn amended_and_dependents(
+    engine: &Engine,
+    hashes: &[ChangeHash],
+) -> Result<Vec<(ChangeHash, String)>> {
+    use pc::changestore::ChangeStore;
+    let mut out: Vec<(ChangeHash, String)> = Vec::new();
+    let mut deps: BTreeMap<Hash, Vec<Hash>> = BTreeMap::new();
+    for h in hashes {
+        let ph = raw::pijul_hash(*h);
+        let change = e!("read change", engine.raw_changes().get_change(&ph))?;
+        if let Err(e) = refuse_if_amended(&change, &ph) {
+            out.push((*h, e.to_string()));
+        }
+        deps.insert(ph, change.dependencies.clone());
+    }
+    // Dependents, until nothing more is refused.
+    loop {
+        let before = out.len();
+        for h in hashes {
+            if out.iter().any(|(r, _)| r == h) {
+                continue;
+            }
+            let ph = raw::pijul_hash(*h);
+            if let Some(d) = deps[&ph]
+                .iter()
+                .find(|d| out.iter().any(|(r, _)| raw::pijul_hash(*r) == **d))
+            {
+                out.push((
+                    *h,
+                    format!("it depends on {}, which was not applied", d.to_base32()),
+                ));
+            }
+        }
+        if out.len() == before {
+            return Ok(out);
+        }
+    }
 }
 
 /// The post-apply hook (rn-esd's exchange calls it under the write lock,
@@ -169,28 +226,18 @@ pub fn repair(engine: &Engine, lock: &WriteLock) -> Result<Option<Incoming>> {
     Ok(None)
 }
 
-/// Refuse a batch holding a change that amends others (beta.26
-/// `ChangeMetadata.replaces`). Honouring one would unrecord changes on
-/// arrival, which depends on what the receiver holds (a change built on the
-/// amended one blocks it), so replicas could end apart.
-pub(crate) fn refuse_amended(engine: &Engine, hashes: &[ChangeHash]) -> Result<()> {
-    use pc::changestore::ChangeStore;
-    for h in hashes {
-        let h = raw::pijul_hash(*h);
-        let change = e!("read change", engine.raw_changes().get_change(&h))?;
-        refuse_if_amended(&change, &h)?;
-    }
-    Ok(())
-}
-
-/// [`refuse_amended`] for one change already read (the exchange's receive
-/// check calls it beside the store allow-rule, before anything is written).
+/// Refuse a change that amends others (beta.26 `ChangeMetadata.replaces`).
+/// Honouring one would unrecord changes on arrival, which depends on what
+/// the receiver holds (a change built on the amended one blocks it), so
+/// replicas could end apart. [`apply_incoming`] leaves such a change (and
+/// its dependents) out of a batch; the exchange's receive check refuses
+/// the batch, before anything is written.
 pub(crate) fn refuse_if_amended(change: &pc::change::Change, h: &Hash) -> Result<()> {
     if change.hashed.replaces_chain().is_empty() {
         return Ok(());
     }
     Err(Error::new(format!(
-        "change {} amends others (replaces); Runes does not apply amended changes, nothing was applied",
+        "change {} amends others (replaces); Runes does not apply amended changes",
         h.to_base32()
     )))
 }

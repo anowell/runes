@@ -179,10 +179,15 @@ batch folds drafts again. A crash between the two (crash point
   write lock retries it (review H4, `repair_error_does_not_wedge_the_store`).
   Until it succeeds, the files it touched may not show the changes.
 - **Amended changes are refused.** A change that replaces earlier changes
-  (Pijul's `replaces` chain) is rejected before it is applied, with nothing
-  written: rewriting history would let a replica drop a change another
-  already merged on. A fixed change is a new change on top
-  (`amended_change_policy`; the replica fuzz attempts one every 12th op).
+  (Pijul's `replaces` chain) is not applied: rewriting history would let a
+  replica drop a change another already merged on. A fixed change is a new
+  change on top. `apply_incoming` leaves the amended change, and every
+  change of the batch that depends on it, out of the batch, applies the
+  rest, and lists what it left out with why (`Incoming::refused`; review
+  M7, `amended_change_policy`; the replica fuzz attempts one every 12th
+  op). The exchange still refuses a whole batch holding one, before
+  anything is written (`docs/exchange-protocol.md`), so a remote holding
+  an amended change blocks pulls from it until that is fixed there.
 
 Tests: `core/tests/incoming.rs`.
 
