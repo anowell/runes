@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 pub const NAMES: &[&str] = &[
     "startup",
     "engine.open",
+    "resolve.nocache",
     "list.page",
     "list.fresh",
     "list.all",
@@ -80,6 +81,9 @@ enum Plan {
     },
     /// `Engine::open` on the store, timed in this process.
     Open,
+    /// `layout::resolve` of a steady rune from the bucket listings alone (no
+    /// cache), timed in this process.
+    Resolve,
     /// Not runnable against today's binary; the reason names the package.
     Unsupported(&'static str),
 }
@@ -99,6 +103,7 @@ fn plan(name: &str, spec: &Spec) -> Plan {
             prep: Prep::None,
         },
         "engine.open" => Plan::Open,
+        "resolve.nocache" => Plan::Resolve,
         "list.fresh" => Plan::Unsupported("no --fresh listing yet (rn-xzr)"),
         // Revision reads on the deep rune, `REVISIONS_BACK` changes back.
         "diff.revision" => Plan::Run {
@@ -306,6 +311,7 @@ impl Bench {
         let (args, prep) = match plan(name, &self.spec) {
             Plan::Unsupported(why) => return Outcome::Unsupported(why.to_string()),
             Plan::Open => return self.run_open(),
+            Plan::Resolve => return self.run_resolve(),
             Plan::Run { args, prep } => (args, prep),
         };
         let args = if args.iter().any(|a| a == REVISION) {
@@ -398,6 +404,32 @@ impl Bench {
     }
 }
 
+impl Bench {
+    /// Id → path from directory listings only: what a command pays when
+    /// there is no cache to ask.
+    fn run_resolve(&self) -> Outcome {
+        let id = format!("{PROJECT}-{}", fixture::short_id(7));
+        let want = vec![fixture::relpath(7)];
+        let mut samples = Vec::with_capacity(MEASURED_RUNS);
+        for run in 0..WARMUP_RUNS + MEASURED_RUNS {
+            let started = Instant::now();
+            match runes_core::layout::resolve(&self.store, &id) {
+                Ok(found) if found == want => {}
+                Ok(found) => return Outcome::Errored(format!("{id} resolved to {found:?}")),
+                Err(e) => return Outcome::Errored(e.to_string()),
+            }
+            if run >= WARMUP_RUNS {
+                samples.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        Outcome::Measured {
+            p50_ms: percentile(&samples, 50.0),
+            p95_ms: percentile(&samples, 95.0),
+            runs: samples.len(),
+        }
+    }
+}
+
 enum RunError {
     Failed(String),
     TimedOut,
@@ -472,7 +504,7 @@ mod tests {
     fn age_runes_walks_buckets_and_refuses_an_empty_store() {
         let root = std::env::temp_dir().join(format!("runes-age-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let bucket = root.join(PROJECT).join("20261112");
+        let bucket = root.join(PROJECT).join("0bc");
         fs::create_dir_all(&bucket).unwrap();
         assert!(age_runes(&root).is_err());
         fs::write(bucket.join("r1--a.md"), "x").unwrap();

@@ -291,3 +291,67 @@ fn concurrent_new_starts_the_next_bucket_once() {
     assert!(e.is_tracked(&bucket_rel.with_file_name(&overflow)).unwrap());
     s.assert_clean();
 }
+
+fn spawn_new(s: &Store, title: &str, extra: &[&str], agent: bool) -> std::process::Child {
+    let mut cmd = s.env.runes();
+    cmd.args(["new", "--project", "test:proj", title, "--json"])
+        .args(extra)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if agent {
+        // A detected agent gets an uncommitted draft.
+        cmd.env("CLAUDECODE", "1");
+    }
+    cmd.spawn().unwrap()
+}
+
+/// Same `--id` from several processes at once: the id check and the write
+/// happen under the store's write lock, so exactly one wins.
+#[test]
+fn concurrent_new_with_the_same_id_creates_it_once() {
+    let s = setup("layout-same-id");
+    s.new_rune("proj", "Seed");
+    let children: Vec<_> = (0..8)
+        .map(|i| {
+            spawn_new(
+                &s,
+                &format!("Same {i}"),
+                &["--id", "dupe1", "--commit"],
+                false,
+            )
+        })
+        .collect();
+    let mut won = 0;
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        if out.status.success() {
+            won += 1;
+        } else {
+            assert!(stderr(&out).contains("already exists"), "{}", stderr(&out));
+        }
+    }
+    assert_eq!(won, 1);
+    assert_eq!(layout::resolve(&s.path, "proj-dupe1").unwrap().len(), 1);
+    s.assert_clean();
+}
+
+/// Generated ids from several processes at once, committed and drafts
+/// mixed: all succeed, all distinct, each in its own file.
+#[test]
+fn concurrent_new_without_id_gets_distinct_ids() {
+    let s = setup("layout-distinct");
+    s.new_rune("proj", "Seed");
+    let children: Vec<_> = (0..8)
+        .map(|i| spawn_new(&s, &format!("Racer {i}"), &[], i % 2 == 0))
+        .collect();
+    let mut ids = std::collections::BTreeSet::new();
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let id = json["id"].as_str().unwrap().to_string();
+        assert_eq!(layout::resolve(&s.path, &id).unwrap().len(), 1, "{id}");
+        ids.insert(id);
+    }
+    assert_eq!(ids.len(), 8, "{ids:?}");
+}

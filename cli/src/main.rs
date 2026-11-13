@@ -2090,6 +2090,11 @@ fn run_new(args: NewArgs) -> Result<()> {
         schema.validate_custom_fields(&kind, &doc.frontmatter_extra)?;
     }
 
+    // Allocating the id, checking it is free, writing the file and recording
+    // it happen under the store's write lock, so two `new` processes never
+    // take the same id. It is released before an editor opens.
+    let engine = engine_for(&store)?;
+    let mut write_lock = Some(engine.lock_write()?);
     let (identifier, doc_path) = if kind == "milestone" {
         create_milestone(
             &store,
@@ -2136,6 +2141,7 @@ fn run_new(args: NewArgs) -> Result<()> {
         let original_content = fs::read_to_string(&doc_path)?;
         let tmp_path = draft_path(&store.name, &identifier, &title, &original_content)?;
         fs::copy(&doc_path, &tmp_path)?;
+        write_lock = None;
         open_editor(&tmp_path)?;
         let mut edited_doc = parse_doc(&tmp_path)?;
         // Validate after editor changes
@@ -2189,6 +2195,7 @@ fn run_new(args: NewArgs) -> Result<()> {
             None,
         )?;
     }
+    drop(write_lock);
     let abs_path = absolute_path(&final_path, &cwd);
     if json {
         let out = serde_json::json!({
