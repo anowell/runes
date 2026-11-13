@@ -228,6 +228,7 @@ Inside the block:
 | `relations` | no | Block of typed relations: `blocks`, `supersedes`, `informs`, `relates` (see [References](#references)) |
 | `dep` | no | Dependency ID (repeatable) |
 | `archived` | no | `#true` when archived (`runes archive`) |
+| `deleted` | no | `#true` on the tombstone of a deleted rune (`runes delete`; always with `archived #true`) |
 
 A user field holds the canonical identity — an email address, or a bare handle
 when there is no email. Passing `--assignee "Ana Ruiz <ana@example.com>"` writes
@@ -405,7 +406,7 @@ included.
 | `created`, `updated` | times of the first and last recorded change (null for a draft) |
 | `draft` | never recorded |
 | `modified` | the file differs from what was last recorded (drift) |
-| `archived`, `blocked` | booleans (`blocked`: an unresolved `dep`) |
+| `archived`, `deleted`, `blocked` | booleans (`deleted`: a tombstone, also `archived`; `blocked`: an unresolved `dep`) |
 | `conflict` | null, `markers`, `unparsable` or `fragment` |
 
 **Per command:**
@@ -415,7 +416,7 @@ included.
 | `show` | RuneSummary + `milestone`, `deps` (`[{id, status}]`), `relations` (`[{kind, id, status}]`), `incoming` (`[{kind, id, status}]`, kinds as in [References](#references)), `fields` (other frontmatter lines, as written), `revision` (with `--revision`, else null), `createdBy` and `updatedBy` (the rune's first and last change, as of `--revision`: `{revision, time, authors, verification}` as in `log`; null for a draft), `body`. A file that does not parse: its summary + `body` (the raw text). |
 | `new`, `edit`, `comment`, `archive`, `restore` | RuneSummary + `committed` |
 | `move` | RuneSummary of the moved rune + `committed`, `previousId`, `rewritten` (ids of the runes whose references were rewritten) |
-| `delete` | `id`, `store`, `path`, `relPath`, `deleted`, `committed` |
+| `delete` | `id`, `store`, `path`, `relPath`, `deleted` (true), `tombstone` (true for a committed rune, whose file stays; false for a discarded draft), `committed` |
 | `commit` | `store`, `scope`, `committed` |
 | `list --kind milestones` | collection of `id`, `kind`, `status`, `title`, `assignee`, `labels`, `store`, `project`, `path`, `relPath`, `archived`, `children` (`{total, closed, wip, todo, completePct}`) |
 | `log` | collection of `revision`, `time`, `authors`, `verification`, `message`, `runes` (ids); with `--section`: `revision`, `time`, `message`, `diff` (lines). `authors`: `[{name, email}]`, the person as the store's key claims attribute them, then `{name, role: "agent"}` when an agent acted for them. `verification`: `{state}`, `state` one of `signed` (with `person`), `unsigned`, `invalid` (with `reason`), `bookkeeping` |
@@ -461,3 +462,13 @@ Tests: `list_fits_width_60` … `_200`, `list_not_truncated_when_piped`,
 - Archiving sets `archived #true` in the frontmatter (a milestone's children
   too); nothing moves. Archived runes are hidden from `list` and `search`
   unless `--archived` or `--with-archived` is given.
+- Deleting a committed rune leaves a tombstone: `archived #true` and
+  `deleted #true`, the file kept and the deletion recorded as an edit
+  (removing the file diverges between replicas; `docs/merge-protocol.md`).
+  A tombstone is hidden from `list` and `search` even with `--archived` or
+  `--with-archived`; `--with-deleted` shows it, marked `[deleted]` (JSON
+  `deleted: true`). Its id stays taken, `show <id>` still shows it with a
+  note, a bare short id prefers a live rune, nothing new may reference it,
+  and it cannot be moved. There is no purge. A draft that was never
+  committed is simply removed. Tests: `deleted_rune_shows_only_with_deleted`,
+  `deleted_rune_keeps_its_id_and_takes_no_new_refs` (`cli/tests/workflows.rs`).

@@ -71,6 +71,8 @@ pub struct Entry {
     pub title: String,
     pub labels: Vec<String>,
     pub archived: bool,
+    /// A tombstone (`deleted #true`, rn-zzo). Stored as `archived = 2`.
+    pub deleted: bool,
     pub conflict: i64,
     pub deps: Vec<String>,
     /// `(kind, target)` of each relation.
@@ -129,6 +131,7 @@ pub fn entry(rel: &str, text: &str) -> Entry {
     match parse_doc_text(text, Path::new(rel)) {
         Ok(doc) => Entry {
             archived: doc.archived || rel.contains("/_archive/"),
+            deleted: doc.deleted,
             id: doc.id,
             kind: doc.kind,
             status: doc.status,

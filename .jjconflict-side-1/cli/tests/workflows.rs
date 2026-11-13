@@ -3908,3 +3908,131 @@ fn delete_of_a_committed_rune_is_a_tombstone() {
     let name = path.file_name().unwrap().to_string_lossy().to_string();
     assert!(head_change(store).paths.join("\n").contains(&name));
 }
+
+/// Test: a tombstone (rn-zzo) is hidden from every view, `--archived` and
+/// `--with-archived` included; `--with-deleted` shows it, marked as deleted
+/// in text and JSON. Search follows the same rule.
+#[test]
+fn deleted_rune_shows_only_with_deleted() {
+    let (home, _store_path) = setup_store("delete-views");
+    let gone = rune_id(&runes_ok(
+        &home,
+        &["new", "--project", "test:proj", "Zebra gone", "--commit"],
+    ))
+    .to_string();
+    let shelved = rune_id(&runes_ok(
+        &home,
+        &["new", "--project", "test:proj", "Zebra shelved", "--commit"],
+    ))
+    .to_string();
+    runes_ok(&home, &["archive", &format!("test:{shelved}")]);
+    runes_ok(&home, &["delete", &format!("test:{gone}"), "--force"]);
+
+    let scope = ["--store", "test", "--project", "proj"];
+    for flags in [&[][..], &["--archived"][..], &["--with-archived"][..]] {
+        let mut args = vec!["list"];
+        args.extend(scope);
+        args.extend(flags);
+        let listed = runes_ok(&home, &args);
+        assert!(!listed.contains(&gone), "{flags:?}: {listed}");
+        let mut args = vec!["search", "Zebra"];
+        args.extend(scope);
+        args.extend(flags);
+        let found = runes_ok(&home, &args);
+        assert!(!found.contains(&gone), "search {flags:?}: {found}");
+    }
+    let mut args = vec!["list", "--with-deleted"];
+    args.extend(scope);
+    let listed = runes_ok(&home, &args);
+    let line = listed
+        .lines()
+        .find(|l| l.contains(&gone))
+        .unwrap_or_else(|| panic!("tombstone not listed: {listed}"));
+    assert!(line.contains("[deleted]"), "{line}");
+    assert!(listed.contains(&shelved), "{listed}");
+
+    let mut args = vec!["--json", "search", "Zebra", "--with-deleted"];
+    args.extend(scope);
+    let json: serde_json::Value = serde_json::from_str(&runes_ok(&home, &args)).unwrap();
+    let items = json["items"].as_array().expect("items");
+    let row = |id: &str| items.iter().find(|r| r["id"] == id).cloned();
+    let tomb = row(&gone).expect("tombstone found by search --with-deleted");
+    assert_eq!(tomb["deleted"], true, "{tomb}");
+    assert_eq!(tomb["archived"], true, "{tomb}");
+    let archived = row(&shelved).expect("archived rune found");
+    assert_eq!(archived["deleted"], false, "{archived}");
+}
+
+/// Test: a tombstone keeps its id taken and can still be shown by id, but
+/// nothing new may point at it and it does not move. A short id it shares
+/// with a live rune of another project resolves to the live rune.
+#[test]
+fn deleted_rune_keeps_its_id_and_takes_no_new_refs() {
+    let (home, store_path) = setup_store("delete-refs");
+    let store = Path::new(&store_path);
+    let gone = rune_id(&runes_ok(
+        &home,
+        &["new", "--project", "test:proj", "Gone", "--commit"],
+    ))
+    .to_string();
+    let live = rune_id(&runes_ok(
+        &home,
+        &["new", "--project", "test:proj", "Live", "--commit"],
+    ))
+    .to_string();
+    runes_ok(&home, &["delete", &format!("test:{gone}"), "--force"]);
+
+    let short = gone.split_once('-').unwrap().1.to_string();
+    assert!(runes_core::layout::project_ids(store, "proj")
+        .unwrap()
+        .contains(&short));
+    let shown = runes_output(&home, &["show", &format!("test:{gone}")]);
+    assert!(shown.status.success());
+    assert!(
+        String::from_utf8_lossy(&shown.stderr).contains("was deleted"),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_str(&runes_ok(
+        &home,
+        &["--json", "show", &format!("test:{gone}")],
+    ))
+    .unwrap();
+    assert_eq!(json["deleted"], true, "{json}");
+
+    let refused = runes_output(&home, &["edit", &format!("test:{live}"), "--dep", &gone]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("was deleted"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let moved = runes_output(
+        &home,
+        &["move", &format!("test:{gone}"), "--project", "other"],
+    );
+    assert!(!moved.status.success(), "a tombstone moved");
+
+    // A live rune of another project with the same short id (written by
+    // hand: ids are random) wins the bare short id.
+    let tomb = find_rune_file(store, &gone);
+    let rel = tomb
+        .strip_prefix(store)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let twin = store.join(rel.replacen("proj/", "other/", 1));
+    fs::create_dir_all(twin.parent().unwrap()).unwrap();
+    fs::write(
+        &twin,
+        format!("---\ntask \"other-{short}\" {{\n  status \"todo\"\n}}\n---\n\n# Twin\n"),
+    )
+    .unwrap();
+    runes_ok(
+        &home,
+        &["list", "--fresh", "--store", "test", "--project", ""],
+    );
+    let shown = runes_ok(&home, &["--json", "show", &short]);
+    let json: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(json["id"], format!("other-{short}"), "{json}");
+}

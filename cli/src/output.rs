@@ -144,6 +144,7 @@ pub fn summary(store: &Store, row: &CacheRow) -> Value {
         "draft": row.draft,
         "modified": row.modified,
         "archived": row.archived,
+        "deleted": row.deleted,
         "blocked": row.blocked,
         "conflict": conflict(row.conflict),
     })

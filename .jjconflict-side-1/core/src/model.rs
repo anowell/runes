@@ -29,6 +29,10 @@ pub struct RuneDoc {
     /// Archived runes are hidden from lists by default. Archiving is a
     /// frontmatter flag, so the rune keeps its path (rn-ypb).
     pub archived: bool,
+    /// A deleted rune is a tombstone: `deleted #true` beside `archived #true`,
+    /// file kept (rn-zzo; removing the file diverges between replicas). It is
+    /// hidden everywhere except `--with-deleted` and `show <id>` by full id.
+    pub deleted: bool,
     pub title: String,
     pub body: String,
     pub path: PathBuf,
@@ -208,6 +212,11 @@ fn parse_property_line(doc: &mut RuneDoc, trimmed: &str) -> bool {
         doc.archived = matches!(value, "" | "#true" | "true" | "\"true\"");
         return true;
     }
+    if trimmed == "deleted" || trimmed.starts_with("deleted ") {
+        let value = trimmed.trim_start_matches("deleted").trim();
+        doc.deleted = matches!(value, "" | "#true" | "true" | "\"true\"");
+        return true;
+    }
     if trimmed.starts_with("deps ") {
         doc.deps.extend(extract_quoted_values(trimmed));
         return true;
@@ -342,6 +351,9 @@ pub fn render_doc(doc: &RuneDoc) -> String {
     if doc.archived {
         out.push_str("  archived #true\n");
     }
+    if doc.deleted {
+        out.push_str("  deleted #true\n");
+    }
     for line in &doc.frontmatter_extra {
         if line.is_empty() {
             out.push('\n');
@@ -381,6 +393,7 @@ pub fn new_rune_doc(
         deps: Vec::new(),
         frontmatter_extra: Vec::new(),
         archived: false,
+        deleted: false,
         assignee: None,
         title: title.to_string(),
         body,
@@ -400,6 +413,7 @@ pub fn new_milestone_doc(id: &str, title: &str, body_template: &str) -> RuneDoc 
         deps: Vec::new(),
         frontmatter_extra: Vec::new(),
         archived: false,
+        deleted: false,
         assignee: None,
         title: title.to_string(),
         body,
@@ -718,6 +732,7 @@ Body
             deps: vec!["runes-rf2".to_string()],
             frontmatter_extra: vec!["notes \"quarantine\"".to_string()],
             archived: false,
+            deleted: false,
             title: "test".to_string(),
             body: "# Title\n".to_string(),
             path: PathBuf::new(),

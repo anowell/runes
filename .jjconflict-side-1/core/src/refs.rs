@@ -79,12 +79,20 @@ pub fn check_target(store: &Store, what: &str, target: &str) -> Result<()> {
             "{what} '{target}' is not a rune id (<project>-<id>, or <store>:<project>-<id> for another store)"
         )));
     }
-    if index::lookup_path(store, target)?
-        .is_some_and(|rel| layout::path_matches(&rel, target) && store.path.join(&rel).is_file())
+    let found = match index::lookup_path(store, target)?
+        .filter(|rel| layout::path_matches(rel, target) && store.path.join(rel).is_file())
     {
-        return Ok(());
-    }
-    if !layout::resolve(&store.path, target)?.is_empty() {
+        Some(rel) => Some(rel),
+        None => layout::resolve(&store.path, target)?.into_iter().next(),
+    };
+    if let Some(rel) = found {
+        // A deleted rune's tombstone keeps its id taken, but nothing new may
+        // point at it (rn-zzo).
+        if crate::model::parse_doc(&store.path.join(&rel)).is_ok_and(|d| d.deleted) {
+            return Err(Error::new(format!(
+                "{what} '{target}': that rune was deleted"
+            )));
+        }
         return Ok(());
     }
     Err(Error::new(format!(

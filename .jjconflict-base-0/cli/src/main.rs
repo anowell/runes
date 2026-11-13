@@ -371,6 +371,9 @@ struct ListArgs {
     /// Include archived docs in results
     #[arg(long = "with-archived", conflicts_with = "archived")]
     with_archived: bool,
+    /// Include archived docs and the tombstones of deleted runes
+    #[arg(long = "with-deleted", conflicts_with = "archived")]
+    with_deleted: bool,
     /// Filter by label (repeatable)
     #[arg(short = 'l', long = "label")]
     labels: Vec<String>,
@@ -426,6 +429,9 @@ struct SearchArgs {
     /// Include archived docs in results
     #[arg(long = "with-archived", conflicts_with = "archived")]
     with_archived: bool,
+    /// Include archived docs and the tombstones of deleted runes
+    #[arg(long = "with-deleted", conflicts_with = "archived")]
+    with_deleted: bool,
     /// Every match, no page limit (stats every file first, like --fresh)
     #[arg(long = "all")]
     all: bool,
@@ -1312,6 +1318,10 @@ fn resolve_rune_id(
             }
         }
         match found {
+            // A tombstone in the default project yields to a live rune.
+            Some(path) if parse_doc(&path).is_ok_and(|d| d.deleted) => {
+                find_short_id(&store, id_part).unwrap_or(path)
+            }
             Some(path) => path,
             None => find_short_id(&store, id_part)?,
         }
@@ -1372,6 +1382,18 @@ fn find_short_id(store: &Store, short: &str) -> Result<PathBuf> {
     if matches.is_empty() {
         for project in all_projects(store)? {
             matches.extend(layout::resolve(&store.path, &format!("{project}-{short}"))?);
+        }
+    }
+    // A deleted rune's tombstone never makes a short id ambiguous; alone,
+    // it still resolves (to show it, or to see that it was deleted).
+    if matches.len() > 1 {
+        let live: Vec<PathBuf> = matches
+            .iter()
+            .filter(|rel| !parse_doc(&store.path.join(rel)).is_ok_and(|d| d.deleted))
+            .cloned()
+            .collect();
+        if !live.is_empty() {
+            matches = live;
         }
     }
     match matches.len() {
@@ -2824,6 +2846,7 @@ fn run_list(args: ListArgs) -> Result<()> {
         assignee,
         archived,
         with_archived,
+        with_deleted,
         labels,
         blocked,
         ready,
@@ -2838,13 +2861,7 @@ fn run_list(args: ListArgs) -> Result<()> {
     let json = output::json();
     let columns = columns.as_deref().map(table::parse_columns).transpose()?;
     let page = list_page(all, limit, offset, sort.as_deref(), fresh)?;
-    let archived_mode = if archived {
-        ArchivedMode::Only
-    } else if with_archived {
-        ArchivedMode::Include
-    } else {
-        ArchivedMode::Exclude
-    };
+    let archived_mode = archived_mode(archived, with_archived, with_deleted);
     let (cfg, user_cfg, cwd) = load_context()?;
     let project_flag_present = project.is_some();
     let effective_project = project.filter(|p| !p.is_empty());
@@ -3049,6 +3066,21 @@ const DEFAULT_PAGE: usize = 50;
 /// Render rune rows in the shared list/search shape, in the order given.
 /// JSON is the envelope `{"schema": 1, "items", "total", "offset", "limit"}`
 /// of `RuneSummary` items; a truncated table ends with how to see the rest.
+/// Which runes `list`/`search` see: live by default; `--archived` only the
+/// archived; `--with-archived` both; `--with-deleted` also the tombstones of
+/// deleted runes, which every other mode hides.
+fn archived_mode(archived: bool, with_archived: bool, with_deleted: bool) -> ArchivedMode {
+    if with_deleted {
+        ArchivedMode::IncludeDeleted
+    } else if archived {
+        ArchivedMode::Only
+    } else if with_archived {
+        ArchivedMode::Include
+    } else {
+        ArchivedMode::Exclude
+    }
+}
+
 fn output_issue_rows(
     store: &Store,
     listing: &cache::Listing,
@@ -3083,6 +3115,7 @@ fn run_search(args: SearchArgs) -> Result<()> {
         labels,
         archived,
         with_archived,
+        with_deleted,
         all,
         limit,
         offset,
@@ -3128,13 +3161,7 @@ fn run_search(args: SearchArgs) -> Result<()> {
         // No status filter by default: finding closed runes is the point.
         statuses: status.map(|value| vec![value]).unwrap_or_default(),
         labels,
-        archived: Some(if archived {
-            ArchivedMode::Only
-        } else if with_archived {
-            ArchivedMode::Include
-        } else {
-            ArchivedMode::Exclude
-        }),
+        archived: Some(archived_mode(archived, with_archived, with_deleted)),
         ..CacheFilter::default()
     };
     let page = list_page(all, limit, offset, sort.as_deref(), fresh)?;
@@ -3343,7 +3370,9 @@ fn print_issue_table(
             Col::Kind => row.kind.clone(),
             Col::Status => {
                 let status = cache::conflict_label(row.conflict).unwrap_or(&row.status);
-                if row.blocked {
+                if row.deleted {
+                    format!("{status} [deleted]")
+                } else if row.blocked {
                     format!("{status} [blocked]")
                 } else {
                     status.to_string()
@@ -3470,6 +3499,9 @@ fn run_show(args: ShowArgs) -> Result<()> {
         return Ok(());
     }
 
+    if at_revision.is_none() && !output::json() && parse_doc(&path).is_ok_and(|d| d.deleted) {
+        eprintln!("note: {} was deleted; this is its tombstone", args.id);
+    }
     if output::json() {
         let rel_path = path
             .strip_prefix(&store.path)
@@ -3570,6 +3602,7 @@ fn print_show_json(store: &Store, rel: &Path, doc: &RuneDoc, at: Option<ChangeHa
         "path": store.path.join(rel).display().to_string(),
         "relPath": rel.display().to_string(),
         "archived": doc.archived,
+        "deleted": doc.deleted,
         "milestone": doc.milestone,
         "deps": deps,
         "relations": relations,
@@ -4780,6 +4813,12 @@ fn run_move(args: MoveArgs) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let (from_store, source_path) = resolve_rune_id(&cfg, &user_cfg, &cwd, &id)?;
     let source_doc = parse_doc(&source_path)?;
+    if source_doc.deleted {
+        return Err(Error::new(format!(
+            "{} was deleted; a tombstone does not move",
+            source_doc.id
+        )));
+    }
     let target_path = move_rune(
         &from_store,
         &to_store,
@@ -4960,12 +4999,8 @@ fn tombstone_rune(source_path: &Path) -> Result<(RuneDoc, Vec<PathBuf>)> {
     let (doc, paths) = archive_rune(source_path)?;
     for path in &paths {
         let mut each = parse_doc(path)?;
-        if !each
-            .frontmatter_extra
-            .iter()
-            .any(|l| l.trim() == "deleted #true")
-        {
-            each.frontmatter_extra.push("deleted #true".to_string());
+        if !each.deleted {
+            each.deleted = true;
             write_atomic(path, render_doc(&each))?;
         }
     }

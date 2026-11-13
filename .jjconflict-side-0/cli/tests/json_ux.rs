@@ -121,7 +121,7 @@ fn set(names: &[&str]) -> BTreeSet<String> {
 /// `RuneSummary` (docs/schema.md).
 const SUMMARY: &[&str] = &[
     "id", "kind", "status", "title", "assignee", "labels", "store", "project", "path", "relPath",
-    "created", "updated", "draft", "modified", "archived", "blocked", "conflict",
+    "created", "updated", "draft", "modified", "archived", "deleted", "blocked", "conflict",
 ];
 const SHOW_EXTRA: &[&str] = &[
     "milestone",
@@ -491,6 +491,28 @@ fn every_command_prints_one_json_object() {
     assert!(!ok);
     assert_eq!(keys(&v), with(EXCHANGE, &["error"]));
     assert_eq!(v["error"]["code"], "error");
+}
+
+#[test]
+fn json_delete() {
+    let s = setup("json-delete");
+    let a = s.new_rune("Gone", &[]);
+    let v = s.json_ok(&["delete", &a, "--force"]);
+    assert_eq!(
+        keys(&v),
+        set(&[
+            "schema",
+            "id",
+            "store",
+            "path",
+            "relPath",
+            "deleted",
+            "tombstone",
+            "committed"
+        ])
+    );
+    assert_eq!(v["tombstone"], true, "{v}");
+    assert_eq!(v["committed"], true, "{v}");
 }
 
 #[test]
