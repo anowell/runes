@@ -46,12 +46,11 @@ pub fn detect_backend(path: &Path) -> Option<BackendKind> {
     }
 }
 
-/// Discover stores by scanning `~/.runes/stores/`.
+/// Discover stores by scanning `<runes home>/stores/`.
 /// Each subdirectory with a recognized VCS directory becomes a store.
 /// Directories without `.pijul` or `.jj` are skipped (invalid stores).
 pub fn discover_stores() -> Result<Vec<Store>> {
-    let home = std::env::var("HOME").map_err(|_| Error::new("HOME is not set"))?;
-    let stores_dir = PathBuf::from(home).join(".runes").join("stores");
+    let stores_dir = crate::paths::runes_home()?.join("stores");
     if !stores_dir.is_dir() {
         return Ok(Vec::new());
     }

@@ -12,6 +12,7 @@ use runes_core::model::{
     next_short_id, parse_doc, parse_doc_text, parse_full_id, render_doc, replace_title,
     resolve_issue_path, slugify, RuneDoc,
 };
+use runes_core::paths::{runes_home, user_home};
 use runes_core::schema::{find_kind_template_path, load_kind_template, load_schema};
 use runes_core::state::{self, StateConfig};
 use runes_core::{Error, Result};
@@ -94,7 +95,7 @@ enum StoreCommand {
         /// Backend type: jj or pijul (default jj)
         #[arg(long)]
         backend: Option<String>,
-        /// Path to the store directory (default ~/.runes/stores/<name>)
+        /// Path to the store directory (default <runes home>/stores/<name>; the runes home is $RUNES_HOME or ~/.runes)
         #[arg(long)]
         path: Option<PathBuf>,
         /// Set as the default store
@@ -531,6 +532,10 @@ struct SyncArgs {
 }
 
 fn main() {
+    if let Some(reason) = runes_core::paths::test_guard_violation() {
+        eprintln!("error: RUNES_TEST_GUARD refuses to run: {reason}");
+        std::process::exit(runes_core::paths::TEST_GUARD_EXIT);
+    }
     restore_default_sigpipe();
     set_context(InteractiveContext::Terminal);
     let cli = parse_cli();
@@ -587,14 +592,8 @@ fn handle_command(command: CliCommand) -> Result<()> {
         CliCommand::Quickstart(args) => run_quickstart(args),
     }
 }
-fn home_dir() -> Result<PathBuf> {
-    Ok(PathBuf::from(
-        std::env::var("HOME").map_err(|_| Error::new("HOME not set"))?,
-    ))
-}
-
 fn default_store_path(name: &str) -> Result<PathBuf> {
-    Ok(home_dir()?.join(".runes").join("stores").join(name))
+    Ok(runes_home()?.join("stores").join(name))
 }
 
 const DEFAULT_BACKEND: &str = "jj";
@@ -603,7 +602,7 @@ const DEFAULT_STORE_NAME: &str = "proj";
 const DRAFT_MAX_AGE_DAYS: u64 = 30;
 
 fn drafts_root(store_name: &str) -> Result<PathBuf> {
-    Ok(home_dir()?.join(".runes").join("drafts").join(store_name))
+    Ok(runes_home()?.join("drafts").join(store_name))
 }
 
 /// Build a draft file path under `~/.runes/drafts/<store>/<proj>/` for editor-based edits.
@@ -4845,7 +4844,7 @@ fn run_config(cmd: ConfigCommand) -> Result<()> {
 }
 
 fn display_home_relative(path: &Path) -> String {
-    if let Ok(home) = home_dir() {
+    if let Ok(home) = user_home() {
         if let Ok(rest) = path.strip_prefix(&home) {
             return format!("~/{}", rest.display());
         }
@@ -5138,7 +5137,7 @@ fn skill_document() -> Result<String> {
 }
 
 fn install_skill(force: bool) -> Result<()> {
-    let home = home_dir()?;
+    let home = user_home()?;
     let document = skill_document()?;
     let mut installed = false;
     let mut failure = None;

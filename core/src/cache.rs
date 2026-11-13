@@ -31,8 +31,7 @@ pub struct CacheFilter {
 }
 
 pub fn cache_path(store: &Store) -> Result<PathBuf> {
-    let home = std::env::var("HOME").map_err(|_| Error::new("HOME is not set"))?;
-    let root = PathBuf::from(home).join(".runes").join("cache");
+    let root = crate::paths::runes_home()?.join("cache");
     std::fs::create_dir_all(&root)?;
     Ok(root.join(format!("{}.sqlite", store.name)))
 }

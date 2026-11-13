@@ -1,6 +1,7 @@
 use crate::{Error, Result};
 use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 use runes_core::identity::UserFormat;
+use runes_core::paths::{runes_home, user_home};
 use runes_core::state::StateConfig;
 use std::collections::HashMap;
 use std::env;
@@ -352,15 +353,14 @@ impl UserConfig {
 // --- Config get/set/list/unset operations ---
 
 pub fn global_config_path() -> Result<PathBuf> {
-    let home = home_dir()?;
-    Ok(home.join(".runes").join("config.kdl"))
+    Ok(runes_home()?.join("config.kdl"))
 }
 
 pub fn local_config_path(start: &Path) -> Option<PathBuf> {
     let root = find_repo_root(start)?;
     // A repo root at $HOME (say, a dotfiles repo) would make the global config
     // double as a local one.
-    if let Ok(home) = home_dir() {
+    if let Ok(home) = user_home() {
         if paths_equal(&root, &home) {
             return None;
         }
@@ -862,7 +862,7 @@ fn string_entries(node: &KdlNode) -> Vec<String> {
 
 fn resolve_path(value: &str, base: &Path) -> Result<PathBuf> {
     let expanded = if value.starts_with('~') {
-        let home = home_dir()?;
+        let home = user_home()?;
         let without = value.trim_start_matches('~');
         home.join(without.strip_prefix('/').unwrap_or(without))
     } else {
@@ -875,14 +875,9 @@ fn resolve_path(value: &str, base: &Path) -> Result<PathBuf> {
     }
 }
 
-fn home_dir() -> Result<PathBuf> {
-    let home = env::var("HOME").map_err(|_| Error::new("HOME is not set"))?;
-    Ok(PathBuf::from(home))
-}
-
 pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
     // `~/.runes` holds global state, so it must not make $HOME a repo root.
-    let home = home_dir().ok();
+    let home = user_home().ok();
     let mut cursor = start.to_path_buf();
     loop {
         let runes_dir = cursor.join(".runes").is_dir()

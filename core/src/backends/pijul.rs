@@ -662,6 +662,8 @@ pub(super) fn pijul_sdk_uncommitted_rune_paths(store: &Store) -> Result<Vec<Path
     Ok(uncommitted)
 }
 
+// libpijul fixes the closure's error type; rn-cjn replaces this function.
+#[allow(clippy::result_large_err)]
 pub(super) fn pijul_sdk_commit_paths(
     store: &Store,
     paths: &[PathBuf],

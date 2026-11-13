@@ -23,6 +23,10 @@ unicode-width = "0.2"
 [dev-dependencies]
 # Lets tests inspect and downgrade the sqlite cache directly.
 rusqlite = { version = "0.35", features = ["bundled"] }
+# Generate a throwaway pijul identity inside the test home.
+libpijul = "1.0.0-beta.11"
+pijul-config = "1.0.0-beta.10"
+pijul-identity = "1.0.0-beta.11"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

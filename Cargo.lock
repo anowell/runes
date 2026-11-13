@@ -3570,6 +3570,9 @@ dependencies = [
  "jiff",
  "kdl",
  "libc",
+ "libpijul",
+ "pijul-config",
+ "pijul-identity",
  "pijul-interaction",
  "runes-core",
  "rusqlite",
@@ -3588,6 +3591,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "jj-lib",
+ "libc",
  "libpijul",
  "pijul-config",
  "pijul-identity",

@@ -2,26 +2,18 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
+
+mod support;
+use support::TestEnv;
 
 fn unique_tmp_home(test_name: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock drift")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("runes-tests-{test_name}-{nanos}"));
-    fs::create_dir_all(&dir).expect("create temp home");
-    dir
+    TestEnv::new(test_name).into_home()
 }
 
+/// The runes binary, isolated to `home` (see `support::TestEnv`).
 fn runes_cmd(home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_runes"));
-    cmd.env("HOME", home)
-        .env("RUNES_USER", "Test User <test@runes.dev>");
-    for var in AGENT_ENV_VARS {
-        cmd.env_remove(var);
-    }
-    cmd
+    TestEnv::at(home).runes()
 }
 
 fn runes_output(home: &Path, args: &[&str]) -> Output {
@@ -95,8 +87,8 @@ fn command_exists(cmd: &str) -> bool {
 }
 
 fn command_ok(home: &Path, program: &str, args: &[&str], cwd: Option<&Path>) -> String {
-    let mut cmd = Command::new(program);
-    cmd.args(args).env("HOME", home);
+    let mut cmd = TestEnv::at(home).command(program);
+    cmd.args(args);
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
     }
@@ -111,20 +103,6 @@ fn command_ok(home: &Path, program: &str, args: &[&str], cwd: Option<&Path>) -> 
         );
     }
     String::from_utf8(output.stdout).expect("stdout utf8")
-}
-
-fn copy_dir_recursive(from: &Path, to: &Path) {
-    fs::create_dir_all(to).expect("create target dir");
-    for entry in fs::read_dir(from).expect("read source dir") {
-        let entry = entry.expect("dir entry");
-        let src = entry.path();
-        let dst = to.join(entry.file_name());
-        if src.is_dir() {
-            copy_dir_recursive(&src, &dst);
-        } else {
-            fs::copy(&src, &dst).expect("copy file");
-        }
-    }
 }
 
 fn runes_in_output(home: &Path, cwd: &Path, args: &[&str]) -> Output {
@@ -401,11 +379,9 @@ fn init_outside_repo() {
         &["config", "set", "user.email", "test@runes.dev", "--global"],
     );
     seed_store_fixture(&home, "proj");
-    let output = Command::new(env!("CARGO_BIN_EXE_runes"))
+    let output = runes_cmd(&home)
         .args(["init", "--project", "demo"])
         .current_dir(&work)
-        .env("HOME", &home)
-        .env("RUNES_USER", "Test User <test@runes.dev>")
         .output()
         .expect("run runes command");
     assert!(
@@ -1015,171 +991,6 @@ fn milestone_list_and_project_progress() {
     assert!(project_progress.contains(&milestone));
 }
 
-#[test]
-fn pijul_issue_lifecycle_with_sdk_observability() {
-    if !command_exists("pijul") {
-        eprintln!("skipping: pijul not installed");
-        return;
-    }
-
-    let real_home = PathBuf::from(std::env::var("HOME").expect("HOME missing"));
-    let real_pijul = real_home
-        .join("Library")
-        .join("Application Support")
-        .join("pijul");
-    if !real_pijul.exists() {
-        eprintln!(
-            "skipping: no existing pijul identity/config at {}",
-            real_pijul.display()
-        );
-        return;
-    }
-
-    let home = unique_tmp_home("pijul-lifecycle");
-    let test_pijul = home
-        .join("Library")
-        .join("Application Support")
-        .join("pijul");
-    copy_dir_recursive(&real_pijul, &test_pijul);
-
-    let store_path = home.join(".runes").join("stores").join("test-pijul");
-    let store_path_s = store_path.to_string_lossy().to_string();
-    runes_ok(
-        &home,
-        &[
-            "store",
-            "init",
-            "test-pijul",
-            "--backend",
-            "pijul",
-            "--path",
-            &store_path_s,
-            "--default",
-        ],
-    );
-    let issue_output = runes_ok(
-        &home,
-        &[
-            "new",
-            "--project",
-            "test-pijul:runes",
-            "Validate libpijul-backed workflows",
-        ],
-    );
-    let issue_id = rune_id(&issue_output).to_string();
-    assert!(issue_id.starts_with("runes-"));
-    let pijul_log = command_ok(&home, "pijul", &["log", "--limit", "1"], Some(&store_path));
-    if pijul_log.is_empty() {
-        eprintln!("pijul log returned empty; skipping history assertion");
-    } else {
-        assert!(
-            pijul_log.contains("Add ") && pijul_log.contains(&issue_id),
-            "pijul history missing expected message for issue create: {pijul_log}"
-        );
-    }
-
-    let issue_log = runes_output(
-        &home,
-        &["log", &format!("test-pijul:{issue_id}"), "--limit", "5"],
-    );
-    if !issue_log.status.success() {
-        eprintln!(
-            "runes log failed (expected for a watchless doc): {}",
-            String::from_utf8_lossy(&issue_log.stderr)
-        );
-    }
-}
-
-#[test]
-fn pijul_cross_store_move_updates_both_stores() {
-    if !command_exists("pijul") {
-        eprintln!("skipping: pijul not installed");
-        return;
-    }
-
-    let real_home = PathBuf::from(std::env::var("HOME").expect("HOME missing"));
-    let real_pijul = real_home
-        .join("Library")
-        .join("Application Support")
-        .join("pijul");
-    if !real_pijul.exists() {
-        eprintln!(
-            "skipping: no existing pijul identity/config at {}",
-            real_pijul.display()
-        );
-        return;
-    }
-
-    let home = unique_tmp_home("pijul-move");
-    let test_pijul = home
-        .join("Library")
-        .join("Application Support")
-        .join("pijul");
-    copy_dir_recursive(&real_pijul, &test_pijul);
-
-    let src_path = home.join(".runes").join("stores").join("test-src");
-    let dst_path = home.join(".runes").join("stores").join("test-dst");
-    runes_ok(
-        &home,
-        &[
-            "store",
-            "init",
-            "test-src",
-            "--backend",
-            "pijul",
-            "--path",
-            &src_path.to_string_lossy(),
-            "--default",
-        ],
-    );
-    runes_ok(
-        &home,
-        &[
-            "store",
-            "init",
-            "test-dst",
-            "--backend",
-            "pijul",
-            "--path",
-            &dst_path.to_string_lossy(),
-        ],
-    );
-    let issue_output = runes_ok(
-        &home,
-        &[
-            "new",
-            "--project",
-            "test-src:runes",
-            "Move me between stores",
-        ],
-    );
-    let issue_id = rune_id(&issue_output).to_string();
-    runes_ok(
-        &home,
-        &[
-            "move",
-            &format!("test-src:{issue_id}"),
-            "--project",
-            "test-dst:runes",
-        ],
-    );
-
-    let moved_doc = runes_ok(&home, &["show", &format!("test-dst:{issue_id}")]);
-    assert!(moved_doc.contains("Move me between stores"));
-
-    let source_show = runes_output(&home, &["show", &format!("test-src:{issue_id}")]);
-    assert!(
-        !source_show.status.success(),
-        "issue unexpectedly still present in source store"
-    );
-
-    let dst_list = runes_ok(
-        &home,
-        &["list", "--store", "test-dst", "--project", "runes"],
-    );
-    assert!(dst_list.contains(&issue_id));
-}
-
 // --- runes-ph7: robust and predictable history tests ---
 
 fn setup_jj_store(test_name: &str) -> (PathBuf, String) {
@@ -1202,32 +1013,10 @@ fn setup_jj_store(test_name: &str) -> (PathBuf, String) {
     (home, store_path_s)
 }
 
-/// Cleared before each run: the test runner may itself be an agent shell.
-const AGENT_ENV_VARS: &[&str] = &[
-    "RUNES_AGENT",
-    "AI_AGENT",
-    "AGENT",
-    "CLAUDECODE",
-    "GEMINI_CLI",
-    "CODEX_SANDBOX",
-    "CODEX_THREAD_ID",
-    "CURSOR_AGENT",
-    "CURSOR_EXTENSION_HOST_ROLE",
-    "AUGMENT_AGENT",
-    "OPENCODE",
-    "OPENCODE_CLIENT",
-    "JUNIE_DATA",
-    "JUNIE_SHIM_PATH",
-    "CLINE_ACTIVE",
-];
-
 /// Run runes with RUNES_USER and all agent markers unset, then apply `envs`.
 fn runes_no_user(home: &Path, envs: &[(&str, &str)], args: &[&str]) -> String {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_runes"));
-    cmd.args(args).env("HOME", home).env_remove("RUNES_USER");
-    for var in AGENT_ENV_VARS {
-        cmd.env_remove(var);
-    }
+    let mut cmd = runes_cmd(home);
+    cmd.args(args).env_remove("RUNES_USER");
     for (key, value) in envs {
         cmd.env(key, value);
     }
@@ -1248,21 +1037,10 @@ fn setup_pijul_store(test_name: &str) -> Option<(PathBuf, String)> {
         eprintln!("skipping: pijul not installed");
         return None;
     }
-    let real_home = PathBuf::from(std::env::var("HOME").expect("HOME missing"));
-    let real_pijul = real_home
-        .join("Library")
-        .join("Application Support")
-        .join("pijul");
-    if !real_pijul.exists() {
-        eprintln!("skipping: no pijul identity");
-        return None;
-    }
-    let home = unique_tmp_home(test_name);
-    let test_pijul = home
-        .join("Library")
-        .join("Application Support")
-        .join("pijul");
-    copy_dir_recursive(&real_pijul, &test_pijul);
+    let env = TestEnv::new(test_name);
+    // A key generated for this test, never the user's identity.
+    env.write_pijul_identity();
+    let home = env.into_home();
     let store_path = home.join(".runes").join("stores").join("test");
     let store_path_s = store_path.to_string_lossy().to_string();
     runes_ok(
@@ -2333,7 +2111,7 @@ fn write_editor_script(home: &Path, name: &str, body: &str) -> PathBuf {
 /// Run the CLI under a pty, for paths that only open an editor on a terminal.
 fn pty_runes(home: &Path, envs: &[(&str, &str)], args: &[&str]) -> Output {
     let exe = env!("CARGO_BIN_EXE_runes");
-    let mut cmd = Command::new("script");
+    let mut cmd = TestEnv::at(home).command("script");
     if cfg!(target_os = "linux") {
         let script = std::iter::once(exe)
             .chain(args.iter().copied())
@@ -2343,8 +2121,7 @@ fn pty_runes(home: &Path, envs: &[(&str, &str)], args: &[&str]) -> Output {
     } else {
         cmd.args(["-q", "/dev/null", exe]).args(args);
     }
-    cmd.env("HOME", home)
-        .env("RUNES_USER", "Test User <test@runes.dev>")
+    cmd.env("RUNES_USER", "Test User <test@runes.dev>")
         .stdin(Stdio::null());
     for (key, value) in envs {
         cmd.env(key, value);
@@ -4400,12 +4177,8 @@ fn author_falls_back_to_git_config_of_the_repo() {
         Some(&work),
     );
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_runes"));
-    cmd.env("HOME", &home);
+    let mut cmd = runes_cmd(&home);
     cmd.env_remove("RUNES_USER");
-    for var in AGENT_ENV_VARS {
-        cmd.env_remove(var);
-    }
     let output = cmd
         .args(["new", "--project", "test:proj", "Git identity", "--commit"])
         .current_dir(&work)

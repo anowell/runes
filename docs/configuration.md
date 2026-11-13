@@ -26,6 +26,19 @@ location (`<repo>/runes.kdl`) is migrated automatically by `runes init`.
 
 `runes init --help` lists the stores on this machine and marks the default.
 
+### The Runes home
+
+Global state lives in the *Runes home*: `$RUNES_HOME` if set, else
+`~/.runes`. It holds the global `config.kdl`, `stores/`, `drafts/` and
+`cache/`. `$HOME` is still used for `~` expansion in config values, for the
+skill `runes init` installs (`~/.claude/skills/runes/`, `~/.agents/skills/runes/`),
+and by pijul and Git for their own config. Nothing else locates state.
+
+With `RUNES_TEST_GUARD=1`, runes exits 70 before opening anything if the Runes
+home lies inside the real user's `~/.runes` or `$HOME` is the real user's home
+(read from the password database, not `$HOME`). The test harness sets it for
+every process it spawns.
+
 ## Reading and writing config
 
 ```bash

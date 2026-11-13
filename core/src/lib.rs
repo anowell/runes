@@ -4,6 +4,7 @@ pub mod cache;
 pub mod config;
 pub mod identity;
 pub mod model;
+pub mod paths;
 pub mod schema;
 pub mod state;
 
