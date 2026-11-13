@@ -244,6 +244,14 @@ folded, and the conflicts left are reported. A marker
 (`.pijul/runes-applying`) written before the batch lets the next write lock
 finish the step if a crash comes between the two (Shown:
 `cli/tests/sync_merge.rs::a_pull_killed_before_the_merge_step_is_finished_by_the_next_write`).
+The touched files are written before the transaction commits, so before
+writing them the receiver saves the log length and a hash of each file it
+may write (`.pijul/runes-applying.output`); if the commit never comes (a
+crash, crash point `exchange-after-output`, or an error), the failed apply
+or the next write lock puts each changed file back to its recorded text
+(or removes it if it was absent). Before this, the next pull took such
+files for drafts and folded them, repeating the pulled comments in a rune
+nobody edited (e2e finding H2). Shown: `cli/tests/killed_apply.rs`.
 An amended change (one that replaces others) is refused while the batch is
 checked, before anything is applied. The index needs no step
 here: every index of the store compares its channel checkpoint with the

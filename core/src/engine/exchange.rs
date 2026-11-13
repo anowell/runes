@@ -31,6 +31,8 @@ use std::sync::Arc;
 const INCOMING: &str = "runes-incoming";
 /// Under `.pijul`: changes whose file was found damaged.
 const DAMAGED: &str = "runes-damaged";
+/// Files a batch is about to write, for [`Engine::unwind_output`].
+const OUTPUT_UNDO: &str = "runes-applying.output";
 
 /// Add `hash` to the store at `root`'s list of damaged change files.
 fn note_damaged_at(root: &Path, hash: ChangeHash) {
@@ -714,10 +716,69 @@ impl Engine {
         let committed = std::cell::Cell::new(false);
         let result = self.apply_received_marked(lock, hashes, &committed);
         if result.is_err() && !committed.get() {
-            // Refused or failed before the channel changed: nothing to finish.
+            // Refused or failed before the channel changed: nothing to
+            // finish, and files already written go back (e2e H2).
+            self.unwind_output()?;
             crate::merge::abandon_apply(self);
         }
         result
+    }
+
+    /// Before a batch's files are written out (which happens before its
+    /// transaction commits): the log length and each file Runes may write,
+    /// with a hash of what is on disk now (`-`: absent). A crash or an
+    /// error before the commit leaves those files holding a state the
+    /// channel never reached; the next write lock (or the failed apply)
+    /// puts them back ([`Engine::unwind_output`]). Without this, the next
+    /// pull took them for unrecorded edits and folded them, repeating the
+    /// batch's comments (e2e finding H2).
+    fn save_output_undo(&self, paths: &BTreeSet<String>) -> Result<()> {
+        let mut text = format!("{}\n", self.channel_position()?.changes);
+        for p in paths {
+            let now = fs::read(self.root.join(p))
+                .map(|b| blake3::hash(&b).to_hex().to_string())
+                .unwrap_or_else(|_| "-".into());
+            text.push_str(&format!("{now} {p}\n"));
+        }
+        crate::write_atomic(&super::dot_dir(&self.root).join(OUTPUT_UNDO), text)
+    }
+
+    /// Put back the files a batch wrote out if its transaction never
+    /// committed (the log is still as long as before the batch): each file
+    /// that changed since gets its recorded text again, or is removed if it
+    /// was absent. A committed batch leaves its files alone. Run by the
+    /// write lock before `merge::repair`, and by a failed apply.
+    pub(crate) fn unwind_output(&self) -> Result<()> {
+        let file = super::dot_dir(&self.root).join(OUTPUT_UNDO);
+        let Ok(text) = fs::read_to_string(&file) else {
+            return Ok(());
+        };
+        let mut lines = text.lines();
+        let from = lines.next().and_then(|l| l.parse::<u64>().ok());
+        if from == Some(self.channel_position()?.changes) && text.ends_with('\n') {
+            for line in lines {
+                let Some((before, p)) = line.split_once(' ') else {
+                    continue;
+                };
+                let full = self.root.join(p);
+                let now = fs::read(&full)
+                    .map(|b| blake3::hash(&b).to_hex().to_string())
+                    .unwrap_or_else(|_| "-".into());
+                if now == before {
+                    continue;
+                }
+                if before == "-" {
+                    let _ = fs::remove_file(&full);
+                } else if let Some(bytes) = self.recorded_bytes(Path::new(p))? {
+                    if let Some(dir) = full.parent() {
+                        fs::create_dir_all(dir)?;
+                    }
+                    crate::write_atomic(&full, bytes)?;
+                }
+            }
+        }
+        let _ = fs::remove_file(&file);
+        Ok(())
     }
 
     fn apply_received_marked(
@@ -863,6 +924,12 @@ impl Engine {
             .collect();
         let prefixes = self.output_prefixes(&txn, &channel, &dirs, &new_dirs, &files, &moved)?;
         clock.lap("apply.plan");
+        let undo: BTreeSet<String> = touched
+            .iter()
+            .filter(|t| !t.is_dir && !is_draft(t))
+            .flat_map(|t| t.old.iter().chain(t.new.iter()).cloned())
+            .collect();
+        self.save_output_undo(&undo)?;
         let mut conflicts = BTreeSet::new();
         let mut name_conflicts = BTreeSet::new();
         let writable = Arc::new(
@@ -924,6 +991,7 @@ impl Engine {
             }
         }
         clock.lap("apply.deletions");
+        super::crash_point("exchange-after-output");
         // The post-apply check: every touched file Runes wrote holds what
         // the pristine outputs.
         for t in touched.iter().filter(|t| !t.is_dir && !is_draft(t)) {
@@ -957,6 +1025,7 @@ impl Engine {
         clock.lap("apply.check");
         e!("commit", txn.commit())?;
         committed.set(true);
+        let _ = fs::remove_file(super::dot_dir(&self.root).join(OUTPUT_UNDO));
         clock.lap("apply.commit");
         super::crash_point("exchange-after-commit");
         // Merge's post-apply step, once per batch (rn-ghj, rn-zzo): Runes'
