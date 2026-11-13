@@ -459,7 +459,7 @@ included.
 | `store info` | `name`, `path`, `engine`, `changes`, `state`, `uncommitted` (`[{id, relPath}]`) |
 | `store init` | `name`, `path`, `default` |
 | `store remove` | `name`, `path`, `removed` (false: Runes never deletes a store), `message` |
-| `store doctor` | `store`, `migrated`, `indexRebuilt`, `draftsPruned`, `problems` (as `commit`'s `skipped`), `changeFiles` (`[{hash, state, reason}]`, `state` `damaged` or `signature-damaged`; `cli/tests/damaged_changes.rs`) |
+| `store doctor` | `store`, `migrated`, `indexRebuilt`, `draftsPruned`, `problems` (as `commit`'s `skipped`), `changeFiles` (`[{hash, state, reason, repair}]`, `state` `damaged` (missing, cut short or not matching its hash) or `signature-damaged`, `repair` the command that fetches it again (`runes pull`); `cli/tests/damaged_changes.rs`) |
 | `store doctor --from-jj`, `--rollback`, finishing an interrupted conversion | `store`, `action` (`dry-run`, `migrated`, `rolled-back`, `undone`, `resumed`); `dry-run`: `plan` (below); `migrated`: `plan`, `seconds`, `verified` (`{runes, otherFiles, changes, directoryChanges, droppedCopies, historyChecked, sampledTexts, samples}`), `backup`; `rolled-back`: `path`, `keptNewStore` (null, or where a new store with unrecorded edits was kept); `undone` (`--rollback` after a finished conversion): `path`, `keptNewStore`; `resumed`: `backup` (`cli/tests/migrate_jj.rs::cli_migrate_json`) |
 | `config list` | collection of `key`, `value`, `source` |
 | `config get`, `set`, `unset` | `key`, `value` (null after an unset), `source` |

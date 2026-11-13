@@ -54,17 +54,78 @@ pub(crate) fn output_error(root: &Path, err: &str) -> Error {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| w.len() >= 52)
         .find_map(ChangeHash::parse);
-    match named {
-        Some(hash) => {
-            note_damaged_at(root, hash);
-            Error::new(format!(
-                "{}: the file of change {hash} is damaged ({err}); `runes pull` fetches it again from a replica that has it",
-                super::UNREADABLE
-            ))
-        }
-        None if err.starts_with("record: ") => Error::new(err),
-        None => Error::new(format!("output file: {err}")),
+    // pijul-core names no change when a file it reads ends early ("failed
+    // to fill whole buffer"): find the cut files (e2e retest N1).
+    let found = match named {
+        Some(hash) => vec![hash],
+        None => cut_change_files(root),
+    };
+    if found.is_empty() {
+        return match err.starts_with("record: ") {
+            true => Error::new(err),
+            false => Error::new(format!("output file: {err}")),
+        };
     }
+    for hash in &found {
+        note_damaged_at(root, *hash);
+    }
+    let names: Vec<String> = found.iter().map(|h| h.to_string()).collect();
+    Error::new(format!(
+        "{}: the file of change {} is damaged ({err}); `runes pull` fetches it again from a replica that has it",
+        super::UNREADABLE,
+        names.join(", ")
+    ))
+}
+
+/// Whether the change file at `path` is as long as its header says (a
+/// file cut short, even to nothing, is not). Reads the header only.
+pub(crate) fn whole_length(path: &Path) -> bool {
+    use std::io::Read;
+    let size = Change::OFFSETS_SIZE as usize;
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let mut head = Vec::with_capacity(size);
+    if file.take(size as u64).read_to_end(&mut head).is_err() || head.len() < size {
+        return false;
+    }
+    let mut total = [0u8; 8];
+    total.copy_from_slice(&head[48..56]);
+    u64::from_le_bytes(total) == len
+}
+
+/// The change files of the store at `root` that are shorter or longer than
+/// their header says. Walks every change file: only for error paths and
+/// `store doctor`.
+pub(crate) fn cut_change_files(root: &Path) -> Vec<ChangeHash> {
+    let mut found = Vec::new();
+    let Ok(dirs) = fs::read_dir(super::dot_dir(root).join("changes")) else {
+        return found;
+    };
+    for dir in dirs.flatten() {
+        let prefix = dir.file_name().to_string_lossy().into_owned();
+        let Ok(files) = fs::read_dir(dir.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().is_none_or(|e| e != "change") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some(hash) = ChangeHash::parse(&format!("{prefix}{stem}")) {
+                if !whole_length(&path) {
+                    found.push(hash);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// The signature written in place of one found damaged on disk

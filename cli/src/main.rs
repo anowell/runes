@@ -6609,9 +6609,11 @@ fn store_doctor(store_name: String) -> Result<()> {
             "changeFiles": change_files.iter().map(|(hash, health)| match health {
                 engine::ChangeHealth::Damaged(why) => serde_json::json!({
                     "hash": hash.to_string(), "state": "damaged", "reason": why,
+                    "repair": "runes pull",
                 }),
                 _ => serde_json::json!({
                     "hash": hash.to_string(), "state": "signature-damaged",
+                    "repair": "runes pull",
                 }),
             }).collect::<Vec<_>>(),
         }));
