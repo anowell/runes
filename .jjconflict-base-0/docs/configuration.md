@@ -174,8 +174,11 @@ Steps 1 and 2 skip agent detection, except that `<agent>@agents.localhost`
 ### Keys
 
 Each person has one ed25519 key per machine, created by Runes on their first
-change: `$RUNES_HOME/keys/<email>` (an unencrypted OpenSSH private key, mode
-0600, usable with `ssh`) and `<email>.pub`. Recording reads only the `.pub`;
+change: `$RUNES_HOME/keys/<email>-<person tag>` (an unencrypted OpenSSH
+private key, mode 0600, owned by you, never read through a symbolic link,
+usable with `ssh`) and `<email>-<person tag>.pub`. A key made under the
+older names `<email>` and `<email>.pub` is linked to the new ones on first
+use, not replaced. Recording reads only the `.pub`;
 the author entry is `{key, email, name}`, inside the change hash, so the
 email in it cannot later be removed from history. Before your first change
 from a machine, the store records `.runes/keys/<key>-<person tag>.kdl` naming

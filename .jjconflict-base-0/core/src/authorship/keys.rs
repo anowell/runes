@@ -1,12 +1,12 @@
 //! A person's signing keys: one ed25519 key per person per machine, and the
 //! store files that say which person a key belongs to.
 //!
-//! - The secret key lives at `$RUNES_HOME/keys/<person>` as an unencrypted
-//!   OpenSSH private key (mode 0600, directory 0700), so `ssh` and
-//!   `ssh-agent` can use it too. Its public half sits beside it in
-//!   `<person>.pub`, and recording reads only that: it never opens the secret
-//!   key file.
-//! - Each store holds one file per key, `.runes/keys/<key, base32>.kdl`,
+//! - The secret key lives at `$RUNES_HOME/keys/<person>-<tag>`
+//!   ([`PersonKeys::file_stem`]) as an unencrypted OpenSSH private key
+//!   (mode 0600, directory 0700), so `ssh` and `ssh-agent` can use it too.
+//!   Its public half sits beside it in `<person>-<tag>.pub`, and recording
+//!   reads only that: it never opens the secret key file.
+//! - Each store holds one file per key, `.runes/keys/<key, base32>-<tag>.kdl`,
 //!   naming the person and the machine. A person with several machines has
 //!   several files; two machines adding theirs at once touch different
 //!   files, so their changes never conflict. The machine is a random label
@@ -151,12 +151,52 @@ impl PersonKeys {
         }
     }
 
+    /// `<slug>-<tag>`: the slug (at most 64 bytes) for people reading the
+    /// directory, the person's tag (as in claim file names) so that two
+    /// people whose slugs collide (the `_` mapping is lossy) never share a
+    /// file, and so that no secret key's name ends in `.pub` (a person
+    /// called `ana@example.com.pub` once owned Ana's public key path;
+    /// rn-zoy review finding 10).
+    pub fn file_stem(person: &Identity) -> String {
+        let mut slug = Self::slug(person);
+        slug.truncate(64);
+        format!("{slug}-{}", person_tag(&person.canonical()))
+    }
+
     pub fn secret_path(&self, person: &Identity) -> PathBuf {
-        self.dir.join(Self::slug(person))
+        self.dir.join(Self::file_stem(person))
     }
 
     pub fn public_path(&self, person: &Identity) -> PathBuf {
-        self.dir.join(format!("{}.pub", Self::slug(person)))
+        self.dir.join(format!("{}.pub", Self::file_stem(person)))
+    }
+
+    /// Adopt a key made before [`PersonKeys::file_stem`] (`<slug>` and
+    /// `<slug>.pub`): linked to the new names when its `.pub` names this
+    /// person exactly and its secret is a regular file. Nothing is removed.
+    fn adopt_legacy(&self, person: &Identity) -> Result<()> {
+        let slug = Self::slug(person);
+        let (old_secret, old_public) = (self.dir.join(&slug), self.dir.join(format!("{slug}.pub")));
+        let Ok(line) = fs::read_to_string(&old_public) else {
+            return Ok(());
+        };
+        let names_person =
+            line.trim_end().rsplit_once(' ').map(|(_, c)| c) == Some(person.canonical().as_str());
+        let regular = fs::symlink_metadata(&old_secret).is_ok_and(|m| m.file_type().is_file());
+        if !names_person || !regular || PublicKey::from_openssh(&line).is_none() {
+            return Ok(());
+        }
+        for (from, to) in [
+            (old_secret, self.secret_path(person)),
+            (old_public, self.public_path(person)),
+        ] {
+            match fs::hard_link(&from, &to) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 
     /// The public halves of every key on this machine, base64 as author
@@ -177,6 +217,9 @@ impl PersonKeys {
     /// The person's public key, if this machine has one. Reads the `.pub`
     /// file only.
     pub fn public(&self, person: &Identity) -> Result<Option<PublicKey>> {
+        if !self.public_path(person).exists() {
+            self.adopt_legacy(person)?;
+        }
         match fs::read_to_string(self.public_path(person)) {
             Ok(line) => PublicKey::from_openssh(&line).map(Some).ok_or_else(|| {
                 Error::new(format!(
@@ -238,22 +281,18 @@ impl PersonKeys {
     }
 
     /// The person's secret key, for signing. Refused when the file can be
-    /// read by anyone else, as `ssh` refuses it.
+    /// read by anyone else, as `ssh` refuses it, and when it is not a
+    /// regular file owned by this user: a symbolic link is never followed
+    /// (rn-zoy review finding 11). The bytes read are zeroed after use.
     pub fn secret(&self, person: &Identity) -> Result<SecretKey> {
         let path = self.secret_path(person);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path)?.permissions().mode();
-            if mode & 0o077 != 0 {
-                return Err(Error::new(format!(
-                    "{} is readable by others (mode {:o}); run `chmod 600` on it",
-                    path.display(),
-                    mode & 0o777
-                )));
-            }
-        }
-        let file = PrivateKeyFile::decode(&fs::read_to_string(&path)?)?;
+        let mut bytes = read_private(&path)?;
+        let file = std::str::from_utf8(&bytes)
+            .map_err(|_| Error::new(format!("{} is not a key file", path.display())))
+            .and_then(PrivateKeyFile::decode);
+        bytes.iter_mut().for_each(|b| *b = 0);
+        std::hint::black_box(&bytes);
+        let file = file?;
         if let Some(public) = self.public(person)? {
             if public != file.key.public() {
                 return Err(Error::new(format!(
@@ -265,6 +304,51 @@ impl PersonKeys {
         }
         Ok(file.key)
     }
+}
+
+/// Read a secret key file without following a symbolic link, refusing one
+/// that is not a regular file, not owned by this user, or readable by
+/// anyone else.
+#[cfg(unix)]
+fn read_private(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                Error::new(format!("{} is a symbolic link; refused", path.display()))
+            } else {
+                e.into()
+            }
+        })?;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if !meta.file_type().is_file() || meta.uid() != me {
+        return Err(Error::new(format!(
+            "{} is not a regular file owned by you; refused",
+            path.display()
+        )));
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o077 != 0 {
+        return Err(Error::new(format!(
+            "{} is readable by others (mode {:o}); run `chmod 600` on it",
+            path.display(),
+            mode & 0o777
+        )));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    file.take(64 * 1024).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_private(path: &Path) -> Result<Vec<u8>> {
+    Ok(fs::read(path)?)
 }
 
 /// Test hook: with `RUNES_TEST_KEY_BARRIER=<dir>`, a process that found no
@@ -602,9 +686,15 @@ mod tests {
         let again = keys.ensure(&ana()).unwrap();
         assert_eq!(first, again);
         assert_eq!(keys.secret(&ana()).unwrap().public(), first);
-        assert_eq!(
-            keys.secret_path(&ana()).file_name().unwrap(),
-            "ana@example.com"
+        let stem = keys
+            .secret_path(&ana())
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            stem.starts_with("ana@example.com-") && stem.len() == 32,
+            "{stem}"
         );
         let other = keys.ensure(&Identity::parse("bo@example.com")).unwrap();
         assert_ne!(other, first);
@@ -714,5 +804,81 @@ mod tests {
         assert_eq!(ana, KeyClaim::path(&a, " Ana@Example.com"));
         assert_ne!(ana, KeyClaim::path(&a, "mallory@example.com"));
         assert!(ana.starts_with(CLAIMS_DIR));
+    }
+
+    /// rn-zoy review finding 10: people whose slugs collide, or whose slug
+    /// ends in `.pub`, never share or take each other's key files.
+    #[test]
+    fn colliding_slugs_never_share_key_files() {
+        let home = temp_dir("slugs");
+        let keys = PersonKeys::new(&home);
+        let people = [
+            ana(),
+            Identity::parse("ana@example.com.pub"),
+            Identity::parse("a b@example.com"),
+            Identity::parse("a_b@example.com"),
+        ];
+        let got: Vec<PublicKey> = people.iter().map(|p| keys.ensure(p).unwrap()).collect();
+        for (i, p) in people.iter().enumerate() {
+            assert_eq!(keys.public(p).unwrap(), Some(got[i]));
+            assert_eq!(keys.secret(p).unwrap().public(), got[i]);
+            assert!(!keys.secret_path(p).to_string_lossy().ends_with(".pub"));
+            for q in &people[..i] {
+                assert_ne!(got[i], keys.public(q).unwrap().unwrap());
+            }
+        }
+        let _ = fs::remove_dir_all(home);
+    }
+
+    /// rn-zoy review finding 11: a secret key that is a symbolic link is
+    /// refused, wherever it points.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_secret_key_is_refused() {
+        let home = temp_dir("symlink");
+        let keys = PersonKeys::new(&home);
+        keys.ensure(&ana()).unwrap();
+        let real = home.join("elsewhere");
+        fs::rename(keys.secret_path(&ana()), &real).unwrap();
+        std::os::unix::fs::symlink(&real, keys.secret_path(&ana())).unwrap();
+        let err = keys.secret(&ana()).unwrap_err().to_string();
+        assert!(err.contains("symbolic link"), "{err}");
+        let _ = fs::remove_dir_all(home);
+    }
+
+    /// A key made under the old names (`<slug>`, `<slug>.pub`) is adopted,
+    /// not replaced; one whose `.pub` names someone else is not.
+    #[test]
+    fn legacy_key_files_are_adopted() {
+        let home = temp_dir("legacy");
+        let keys = PersonKeys::new(&home);
+        let key = keys.ensure(&ana()).unwrap();
+        let slug = PersonKeys::slug(&ana());
+        fs::rename(keys.secret_path(&ana()), keys.dir().join(&slug)).unwrap();
+        fs::rename(
+            keys.public_path(&ana()),
+            keys.dir().join(format!("{slug}.pub")),
+        )
+        .unwrap();
+        assert_eq!(keys.ensure(&ana()).unwrap(), key);
+        assert_eq!(keys.secret(&ana()).unwrap().public(), key);
+        // `bo`'s old `.pub` sitting at a name `bo` would adopt, but naming Ana.
+        let bo = Identity::parse("ana@example.com");
+        let other = temp_dir("legacy-other");
+        let theirs = PersonKeys::new(&other);
+        fs::create_dir_all(theirs.dir()).unwrap();
+        fs::copy(
+            keys.public_path(&ana()),
+            theirs.dir().join(format!("{}.pub", PersonKeys::slug(&bo))),
+        )
+        .unwrap();
+        fs::copy(
+            keys.secret_path(&ana()),
+            theirs.dir().join(PersonKeys::slug(&bo)),
+        )
+        .unwrap();
+        assert_eq!(theirs.public(&bo).unwrap(), None);
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(other);
     }
 }

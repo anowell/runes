@@ -76,7 +76,10 @@ impl Home {
     }
 
     fn public_key(&self, slug: &str) -> PublicKey {
-        let line = fs::read_to_string(self.keys_dir().join(format!("{slug}.pub"))).unwrap();
+        let person = runes_core::identity::Identity::parse(slug);
+        let path = runes_core::authorship::keys::PersonKeys::new(&self.env.runes_home())
+            .public_path(&person);
+        let line = fs::read_to_string(path).unwrap();
         PublicKey::from_openssh(&line).unwrap()
     }
 
@@ -278,7 +281,8 @@ fn record_never_reads_secret_key() {
     use std::os::unix::fs::PermissionsExt;
     let home = Home::new("never-reads-secret");
     home.new_rune(&user(ANA), "First");
-    let secret = home.keys_dir().join("ana@example.com");
+    let secret = runes_core::authorship::keys::PersonKeys::new(&home.env.runes_home())
+        .secret_path(&runes_core::identity::Identity::parse("ana@example.com"));
     fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
     let before = home.log().len();
     home.new_rune(&user(ANA), "Second, secret key unreadable");
@@ -303,15 +307,17 @@ fn key_created_once_per_person_per_machine() {
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .collect();
     names.sort();
+    let stems: Vec<&str> = names.iter().map(|n| n.split('-').next().unwrap()).collect();
     assert_eq!(
-        names,
+        stems,
         [
             "ana@example.com",
-            "ana@example.com.pub",
+            "ana@example.com",
             "bo@example.com",
-            "bo@example.com.pub"
+            "bo@example.com"
         ]
     );
+    assert_eq!(names.iter().filter(|n| n.ends_with(".pub")).count(), 2);
     // One claim per key in the store, recorded once.
     let claims = home.claims();
     assert_eq!(claims.len(), 2);
