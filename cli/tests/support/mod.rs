@@ -141,7 +141,11 @@ impl TestEnv {
 
     /// The runes binary under test, with a test identity set.
     pub fn runes(&self) -> Command {
-        let mut cmd = self.command(env!("CARGO_BIN_EXE_runes"));
+        // `RUNES_TEST_BIN`: a copy of the binary, so a soak is not changed
+        // by a rebuild while it runs.
+        let bin = std::env::var_os("RUNES_TEST_BIN")
+            .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_runes")));
+        let mut cmd = self.command(bin);
         cmd.env("RUNES_USER", "Test User <test@runes.dev>");
         cmd
     }
