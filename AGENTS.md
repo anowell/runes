@@ -26,13 +26,22 @@ record just that rune.
   `cargo clippy --fix` then `cargo fmt`.
 - `just ci` runs fmt, clippy, tests and the `small` benchmark tier
   (`cargo bench -p runes-bench -- --tier small`; targets in
-  `benches/targets.kdl`).
+  `benches/targets.kdl`). `just bench standard` runs the 100k tier (builds a
+  large fixture once; check free disk first). A gated target that misses
+  fails the run; a speed claim needs a target there.
+- The replica fuzz gate is `core/tests/replica_fuzz.rs` and runs in
+  `cargo test`. Reproduce a run with `RUNES_FUZZ_SEED` (printed on every
+  run); `RUNES_FUZZ_TRIALS` and `RUNES_FUZZ_BUDGET_SECS` size it. Known
+  engine bugs are counted against `core/tests/replica_fuzz.baseline.kdl`.
 - Tests never touch the real `~/.runes`: integration tests spawn every
   process through `cli/tests/support::TestEnv` (temp `HOME` and `RUNES_HOME`,
   `RUNES_TEST_GUARD=1`, which makes the binary exit 70 on the real home).
-- `cli/src/main.rs` holds the commands; `core/` holds the model, schema, cache,
-  and the storage engine (`core/src/engine/`, the only code that names
-  `pijul_core`).
+- `cli/src/main.rs` holds the commands; `core/` holds the model, schema,
+  layout (`core/src/layout.rs`), index (`core/src/index/`) and the storage
+  engine (`core/src/engine/`, the only code that names `pijul_core`).
+- Licence: GPL-3.0-or-later. Link no Pijul crate but `pijul-core`, and no
+  `thrussh*`; `core/tests/licences.rs` checks every dependency's licence.
+  Outside contributions need a contributor agreement.
 - Vocabulary: a *status* is a *state* (`todo`, `wip`, `closed`) plus an optional
   *substate*, written `state:substate`. Keep docs, help text, errors and
   comments to that split.
@@ -43,7 +52,8 @@ record just that rune.
 
 ## Docs
 
-- `README.md`: overview and install.
+- `README.md`: overview, install, store layout, benchmark targets, licence.
 - `docs/framing.md`: vision and guiding principles.
-- `docs/schema.md`: KDL frontmatter, ID rules, directory layout.
+- `docs/schema.md`: KDL frontmatter, ID rules, store layout, index
+  freshness, references, JSON output.
 - `docs/configuration.md`: global and local config keys.
