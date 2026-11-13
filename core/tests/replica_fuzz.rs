@@ -773,6 +773,21 @@ impl Trial {
             text = std::fs::read_to_string(self.rs[r].root.join(&path)).map_err(err("read"))?;
         }
         if has_markers(&text) {
+            if markers_outside_prose(&text)
+                && !self.deleted.contains(&id)
+                && self.people_alone_draw_outside_prose(r, &id)?
+            {
+                // rn-c3w case 7 (0x80a20155): the people's changes alone,
+                // in this replica's order with no Runes change, draw a
+                // deletion conflict there (around an untouched comment);
+                // a person resolves it like prose.
+                self.symptoms
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(Symptom::DrawnByApplyOrderAlone);
+                self.stat("people-drawn conflicts outside prose");
+                return self.resolve_prose(r, &path, &text, &who, secs);
+            }
             if markers_outside_prose(&text) && !self.deleted.contains(&id) {
                 let tracked = self.engine(r).tracked_files().unwrap_or_default();
                 let tracked: Vec<_> = tracked
@@ -1126,6 +1141,31 @@ impl Trial {
             }
         }
         Ok(())
+    }
+
+    /// Whether replica `r`'s log without Runes' resolutions (people's
+    /// changes and Runes' fixed-content store, project and bucket changes
+    /// only), applied in `r`'s order to a fresh store, draws rune `id` with
+    /// markers outside the prose: then pijul-core draws them from the
+    /// people's changes alone and no Runes change is involved.
+    fn people_alone_draw_outside_prose(&self, r: usize, id: &str) -> Res<bool> {
+        let src = &self.rs[r];
+        let mut people = Vec::new();
+        for h in src.log() {
+            let text = testing::change_text(&src.engine, h).map_err(err("change text"))?;
+            if !text.contains("message = \"runes: resolve") {
+                people.push(h);
+            }
+        }
+        let fresh = Replica::new(&format!("people{:x}", self.seed), "replay");
+        {
+            let lock = fresh.engine.lock_write().map_err(err("lock"))?;
+            testing::apply(&fresh.engine, &lock, &src.engine, &people)
+                .map_err(err("replay apply"))?;
+        }
+        Ok(checkout(&fresh)?
+            .into_iter()
+            .any(|(p, t)| layout::path_id(Path::new(&p)).as_deref() == Some(id) && markers_outside_prose(&t)))
     }
 
     /// Runes both renamed and deleted: their presence is a random choice.
@@ -1641,6 +1681,12 @@ fn soak_unknowns_replay_as_classified() {
         (0xc1a5_5165, Some("rn-c3w/6")),
         (0x60a3_018b, Some("rn-c3w/7")),
         (0x70a1_0171, Some("rn-c3w/2")),
+        // A comment-section deletion conflict around an untouched comment,
+        // drawn by three replicas' apply orders and not by the fourth's
+        // from people's changes alone (no Runes change; the deleting
+        // change never saw the comment): case 7's drawing, met mid-trial.
+        // A person resolves it like prose; the trial then ends as bug 2.
+        (0x80a2_0155, Some("rn-c3w/2")),
     ] {
         let mut stats = BTreeMap::new();
         let k = 3 + (seed % 2) as usize;

@@ -115,7 +115,8 @@ impl Replica {
 
 impl Drop for Replica {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
+        // `RUNES_FUZZ_KEEP=1` keeps every replica, to inspect a failure.
+        if !std::thread::panicking() && std::env::var_os("RUNES_FUZZ_KEEP").is_none() {
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
