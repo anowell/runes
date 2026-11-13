@@ -23,7 +23,15 @@ shown**.
   `cli/tests/remotes.rs::ssh_uses_batch_mode`, `cli/src/remote.rs` unit test
   `ssh_uses_batch_mode_and_quotes_the_path`.
 - `runes serve --stdio [--init] <path>` (hidden) serves one session. Shown:
-  `serve_stdio_roundtrip` (plain pipes, no ssh).
+  `serve_stdio_roundtrip` (plain pipes, no ssh). The path comes from the
+  client, so `serve` serves only a store its Runes home knows (one under
+  `$RUNES_HOME/stores/` or defined in the global config; a local config in
+  the working directory is ignored), and `--init` creates a store only as
+  `$RUNES_HOME/stores/<name>`, with a valid name, in an empty or missing
+  directory (Shown: `serve_is_scoped_to_known_stores`). A restricted ssh
+  key (`command="runes serve --stdio /srv/x"`) must still pin the path
+  itself. There is no authentication of the pusher in v1 beyond ssh's; a
+  hub needs its own (Not shown).
 - HTTP is the hub's, later, carrying the same messages (Not shown).
 
 Remote URLs: a path or `file://path`; `ssh://[user@]host[:port]/path`
@@ -38,8 +46,32 @@ frame that announces them. All the change files of one `put` or one `get`
 reply total at most 256 MiB, counted as they arrive. Anything else (a
 non-digit before `\n`, a length over its limit, a frame that is not a JSON
 object, an unknown `op`) ends the session: the server replies
-`{"error": "<why>"}` and closes. A session also ends when no byte arrives for
-`RUNES_EXCHANGE_TIMEOUT_MS` (default 120 s). Shown:
+`{"error": "<why>"}` and closes. Buffers grow as bytes arrive (64 KiB steps),
+never to an announced length up front.
+
+Both sides bound a session (rn-esd review findings 4, 5, 9), configurable by
+environment for tests and hubs:
+
+| bound | default | variable |
+| --- | --- | --- |
+| no byte arrives | 120 s | `RUNES_EXCHANGE_TIMEOUT_MS` |
+| one frame takes longer than the timeout + its length at the minimum rate | 4096 B/s | `RUNES_EXCHANGE_MIN_RATE` |
+| the whole session | 4 h | `RUNES_EXCHANGE_DEADLINE_S` |
+| change bytes moved in one session, either way | 4 GiB | `RUNES_EXCHANGE_MAX_BYTES` |
+| changes listed in one session's log | 10 000 000 | |
+| hashes or texts in one request or reply | 10 000, texts ≤ 4096 bytes | |
+| hunks in one change | 100 000 | |
+
+A server checks a `get` before reading any file (no duplicates, every hash
+held, the files' total ≤ 256 MiB) and streams the files one at a time. A
+client checks every reply: `log` pages must continue where asked
+(`next == from + len`), be non-empty until `done`, hold no duplicates and
+stop at the length the server claimed; a `get` must return as many files as
+asked; states must be well formed; a `lacks` reply may name only hashes it
+was asked about; an error text from the peer is truncated and its control
+characters escaped. Shown: `core/tests/hostile_server.rs` (a looping or lying
+log, bad `get` replies, push replies, bounded wire replies, slow peers cut
+off, the server's `get` bounded before reading). Shown also:
 `core/tests/exchange.rs` (`exchange_rejects_garbage_frames`,
 `exchange_rejects_oversized_frame`, `exchange_times_out_on_a_silent_peer`),
 `cli/tests/remotes.rs::serve_refuses_garbage`.
@@ -79,7 +111,11 @@ with the highest version both speak, or an error (Shown:
   pushed position, ask the server which it `lacks`, sign them (below), `put`
   them in batches of at most 1000 changes or 64 MiB.
 - **Clone**: `hello` without a store id, create the local store from the
-  server's id, then pull.
+  server's id, then pull. The new store is built in a hidden sibling,
+  `.<name>.partial-<pid>`, and renamed into place only when complete; a
+  failure removes it, and partials of dead processes are removed by the next
+  clone. Store discovery skips hidden directories (store names may not start
+  with `.`). Shown: `a_failed_clone_leaves_nothing_and_retries`.
 
 The write lock of the store being changed is held only to apply, never during
 transfer.
@@ -99,10 +135,64 @@ Every change file from a peer goes through one reader
 2. The hashed section is decompressed and hashed; it must be the hash the
    change was sent under. The contents must match the contents hash.
    Unparsable unhashed JSON is refused, not dropped.
-3. The names and paths the change would write are checked: plain names, no
-   `.`, `..`, `/`, `\`, NUL, nothing under `.pijul` (Shown:
-   `exchange_refuses_path_traversal`, with forged file names).
-4. The file is saved atomically under its hash.
+3. The names and paths the change would write are checked: plain printable
+   ASCII names, no `.`, `..`, `/`, `\`, NUL, nothing under `.pijul` in any
+   case (Shown: `exchange_refuses_path_traversal`, with forged file names).
+4. The file is saved under its hash: written to
+   `.pijul/runes-incoming/<pid>-<hash>.tmp`, fsynced (a plain `fsync`, not
+   `F_FULLFSYNC`), renamed. A file already held is never replaced, unless it
+   is damaged or the new copy adds a valid signature by the change's first
+   author (so a relay cannot strip or swap a signature; Shown:
+   `a_stored_signature_is_never_stripped_or_replaced`). Each receiving
+   process lists what it saved in `.pijul/runes-incoming/<pid>-….pending`;
+   files of a batch that is refused are removed (Shown:
+   `refused_pushes_leave_no_change_files`), and the next exchange sweeps what
+   a killed receiver left (Shown: `a_killed_receivers_leftovers_are_swept`).
+
+### The store allow-rule (Decided)
+
+What a change would create is decided from the graph after applying it,
+never from the hunks' own path fields (which a sender chooses; Shown:
+`forged_hunk_paths_change_nothing`): every new or moved path, and everything
+under a moved directory, must be one a store may hold
+(`core/src/engine/store_paths.rs`), or the whole batch is refused before any
+file is written:
+
+- `.mailmap`; `.runes`, `.runes/keys`, `.runes/keys/<KEY>-<tag>.kdl`
+- `.kinds`, `.kinds/schema.kdl`, `.kinds/<kind>.md`, at the root or in a
+  project
+- a project `[a-z0-9][a-z0-9_]{0,63}`, not a Windows device name; its
+  buckets (names of the store's epoch) and `_archive`
+- in those: rune files `<short>--<slug>.md` and milestone containers
+  `<short>--<slug>` holding `_milestone.md` and rune files (`short`
+  `[a-z0-9]{1,32}`, `slug` `[a-z0-9-]+`, at most 240 bytes)
+
+Every allowed name is lowercase ASCII from a fixed grammar (a key claim's key
+excepted, uppercase base32), so no two differ only in case or Unicode
+normalisation and none ends in a dot or space: `.PIJUL`, an NFD `.pijul`,
+`rn.` and `RN/` next to `rn/` are all refused. Runes directly in a project
+or `_archive` (the layout before buckets) stay allowed for migrated stores.
+The rule applies to what is received, not to what a person records locally.
+Shown: `received_paths_follow_the_store_allow_rule` (21 hostile names),
+`a_move_out_of_the_allowed_layout_is_refused`, the unit tests in
+`store_paths.rs`.
+
+### Bookkeeping (Decided)
+
+A change authored `runes` alone is bookkeeping only when it is byte for byte
+one Runes builds: a store root, or the creation of `.mailmap` (empty),
+`.runes`, `.runes/keys`, a project or a bucket, each with the message and
+timestamp Runes gives it (a project 1 January of the epoch year, a bucket its
+date, at 00:00 UTC). Anything else authored `runes` is listed in `log` and
+reported `NotBookkeeping` by verify; it is not refused. Shown:
+`bookkeeping_is_only_the_directories_runes_makes`.
+
+### Damaged change files
+
+A change file found unreadable (a crash can leave an applied change's file
+short) is noted in `.pijul/runes-damaged`; reading it is an error, not a
+panic, and the next pull fetches it again before anything else (`repaired`
+in the report). Shown: `a_truncated_change_file_is_repaired_by_pull`.
 
 Then the batch is applied in one transaction under the receiver's write lock,
 ordered by dependencies; a dependency neither held nor in the batch means
@@ -144,12 +234,26 @@ Folding the draft over pulled changes is rn-ghj's.
 
 `runes pull`, `runes push`, `runes sync` (pull, then push, whole store) take
 `--store`, `--remote` (default `origin`, else the only remote) and `--json`:
-`{"schema": 1, "remote", "pulled", "pushed", "signed", "conflicts": [ids],
-"drafts_kept": [ids], "signature_problems", "errors"}`. Exit codes: 0 done and
-clean; 2 no remote configured; 3 done with conflicts left; 1 failure, the
-report saying what succeeded (a failed push after a good pull reports the
-pull). Shown: `sync_no_remote_exits_2`, `sync_with_conflict_exits_3_and_lists_ids`,
-`sync_push_failure_after_pull_reports_partial`.
+`{"schema": 1, "remote", "pulled", "pushed", "signed", "repaired",
+"conflicts": [ids], "drafts_kept": [ids], "signature_problems", "errors",
+"error_kind"}`, printed on every failure, early ones (an unknown store or
+remote) included. Paths a peer names are only labels (by file name, control
+characters escaped); no file is opened for them. `conflicts` lists every
+conflict standing in the store, not only those this exchange made. Exit
+codes: 0 done and clean; 2 no remote configured; 3 done with conflicts left;
+4 the remote cannot be reached (ssh failed, exit 255, or connection refused);
+5 the far side has no `runes` (exit 126/127); 6 a protocol error (version,
+different stores, garbage); 7 the peer closed the connection (with its exit
+status and the tail of its stderr); 1 any other failure. The report says what
+succeeded (a failed push after a good pull reports the pull). Shown:
+`sync_no_remote_exits_2`, `sync_with_conflict_exits_3_and_lists_ids`,
+`sync_push_failure_after_pull_reports_partial`, `json_report_on_every_failure`,
+`ssh_failures_are_told_apart`.
+
+Change messages and paths from any peer have their control characters
+escaped before `log`, `show` or `blame` print them (lines stay lines; Shown:
+`peer_messages_are_escaped`). `runes commit --over-pulled` prints the recorded
+lines the commit removes.
 
 Remotes live in the store definition in the global config:
 
@@ -169,14 +273,28 @@ that store instead; Shown: `clone_from_local_path_is_identical_and_reuses_matchi
 
 Three replicas syncing in a fixed shuffled order through one hub, two of them
 over ssh, end with the same change set and the same bytes as the hub (Shown:
-`three_replica_sync_converges_over_both_transports`); two concurrent pushes
-both land (Shown: `concurrent_pushes_both_land`); the same bucket created on
-two replicas is one change after an exchange (Shown:
-`same_bucket_on_two_replicas_dedupes_over_exchange`).
+`three_replica_sync_converges_over_both_transports`); two pushes that meet at
+a barrier in the hub's `put`, one over a local path and one over ssh, both
+land (Shown: `concurrent_pushes_both_land`); the same bucket created on two
+replicas is one change after an exchange (Shown:
+`same_bucket_on_two_replicas_dedupes_over_exchange`). A seeded fuzz of three
+replicas (new runes, concurrent edits, pulls and pushes between random
+pairs) ends with one change set, the same standing conflicts everywhere, and
+every unconflicted file the same bytes as its recorded text everywhere
+(Shown: `seeded_replica_fuzz_converges`).
 
-Not shown: two replicas that first write the store's `.mailmap` (a person
-recorded with a display name) independently get a conflict on it; the CLI
-tests use email-only identities for that reason.
+`.mailmap` is created by a fixed-content change (empty, `runes: file
+.mailmap`), so two people whose first commits both write it make two edits
+of one file: a conflict with both names and markers on every replica,
+reported by every sync until resolved (Shown:
+`first_mailmap_writes_conflict_visibly`,
+`first_display_names_conflict_visibly_and_stay_reported`).
+
+Conflicted files do not have the same bytes on every replica: Pijul writes
+the sides of a conflict in each replica's local order, so two replicas show
+the same sides in different orders (Shown, same tests: equal once each side's
+order is set aside). Resolvers (rn-zzo) must give the same result whatever
+the order.
 
 ## Performance
 
@@ -190,9 +308,26 @@ p95 of 30 runs (`cargo bench -p runes-bench -- --tier small`), gated in
 | `pull.100` (100 one-rune changes) | 458, 426 ms | 690 ms |
 | `push.100` (100 one-rune changes, signed) | 569, 565 ms | 855 ms |
 
-Received change files are not fsynced (as Pijul does not fsync the ones it
-records): with it, `pull.100` took 991 ms on macOS, where `sync_all` is a full
-device flush. A crash can lose a received file not yet applied; the next
-exchange fetches it again. Standard tier (100k runes): Not shown (rn-4wp's
+After the rn-esd review fixes (2026-11-13, one run, while another
+workspace ran benchmarks on the same machine, so p95s are noisy): `sync.noop`
+p95 9.1 ms, `pull.100` 502 ms, `push.100` 970 ms (p50 108 ms; over its
+855 ms gate in this run), and two new scenarios, measured, not gated:
+
+| scenario | p50 | p95 | runs |
+| --- | --- | --- | --- |
+| `pull.500` (500 new runes, mostly one bucket, after earlier rounds filled it) | 13.4 s | 15.6 s | 3 |
+| `clone` (the whole small-tier store, 14 365 changes, `file://`) | 16.4 s | 21.3 s | 2 |
+
+A first `pull.500` round against an emptier bucket measured 1.7 s, so the
+cost still grows with the bucket's size (review finding 12: Not fixed).
+Sampling `clone`: about half the time goes to finding the path of each
+touched file (`find_path` opens each new file's change file once), the rest
+to applying and writing out. A larger change-file cache (4096 entries) did
+not change it (27.3 s against 26.9 s, single runs) and was not kept.
+
+Received change files get a plain `fsync` before they are renamed into
+place (a full `sync_all`, `F_FULLFSYNC` on macOS, took `pull.100` to 991 ms).
+A file a crash still loses or shortens is repaired by the next pull (see
+Damaged change files). Standard tier (100k runes): Not shown (rn-4wp's
 goal for `pull.100` there is 300 ms; small tier is already above it). Over
 ssh: Not shown.

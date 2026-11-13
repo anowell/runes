@@ -22,6 +22,11 @@ target "log.one" tier="small" p95-ms=45 gate=#true owner="rn-roa"
 target "sync.noop" tier="small" p95-ms=14 gate=#true owner="rn-esd"
 target "pull.100" tier="small" p95-ms=690 gate=#true owner="rn-esd"
 target "push.100" tier="small" p95-ms=855 gate=#true owner="rn-esd"
+// rn-esd review finding 12 (2026-11-13, noisy machine): pull.500 p95 15.6s
+// (3 runs), clone p95 21.3s (2 runs). Ungated until the cost no longer
+// grows with the bucket (docs/exchange-protocol.md, Performance).
+target "pull.500" tier="small" gate=#false owner="rn-esd"
+target "clone" tier="small" gate=#false owner="rn-esd"
 
 // standard. rn-cjn rows: the worse of two runs + 50%, within the rn-cjn caps (commit.one
 // stays at its 50ms cap; measured 42-52ms; startup ranged 3.8-7.2ms). Steady

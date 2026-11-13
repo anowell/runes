@@ -35,8 +35,10 @@ pub const NAMES: &[&str] = &[
     "fold.one",
     "merge.comment-resolve",
     "pull.100",
+    "pull.500",
     "push.100",
     "sync.noop",
+    "clone",
 ];
 
 pub const WARMUP_RUNS: usize = 3;
@@ -63,6 +65,7 @@ pub fn mutates(name: &str) -> bool {
             | "diff.one"
             | "restore.one"
             | "pull.100"
+            | "pull.500"
             | "push.100"
     )
 }
@@ -79,12 +82,19 @@ enum Prep {
     /// Record this many new runes, one change each, in the mirror
     /// (`true`) or in the store (`false`), after making sure of the mirror.
     Add(usize, bool),
+    /// Make sure of the mirror; remove the last run's clone and its store
+    /// definition, so `store clone` clones again.
+    FreshClone,
 }
 
 /// An argument that `REVISION` stands in for: the deep rune's change this
 /// many changes back in its own history.
 pub const REVISIONS_BACK: usize = 100;
 const REVISION: &str = "{revision}";
+/// Arguments standing in for the mirror's path and a clone's target.
+const MIRROR: &str = "{mirror}";
+const CLONE_TARGET: &str = "{clone}";
+const CLONE_NAME: &str = "bclone";
 
 enum Plan {
     Run {
@@ -205,9 +215,28 @@ fn plan(name: &str, spec: &Spec) -> Plan {
             args: args(&["pull"]),
             prep: Prep::Add(100, true),
         },
+        // A bucket-sized pull (review finding 12): 500 new runes, mostly in
+        // one bucket.
+        "pull.500" => Plan::Run {
+            args: args(&["pull"]),
+            prep: Prep::Add(500, true),
+        },
         "push.100" => Plan::Run {
             args: args(&["push"]),
             prep: Prep::Add(100, false),
+        },
+        // A whole-store clone over a local path.
+        "clone" => Plan::Run {
+            args: args(&[
+                "store",
+                "clone",
+                MIRROR,
+                "--name",
+                CLONE_NAME,
+                "--path",
+                CLONE_TARGET,
+            ]),
+            prep: Prep::FreshClone,
         },
         "sync.noop" => Plan::Run {
             args: args(&["sync"]),
@@ -268,6 +297,14 @@ impl Bench {
                 Ok(())
             }
             Prep::Mirror => self.ensure_mirror(),
+            Prep::FreshClone => {
+                self.ensure_mirror()?;
+                let target = self.clone_target();
+                if target.exists() {
+                    fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+                }
+                forget_store(&self.home.join(".runes").join("config.kdl"), CLONE_NAME)
+            }
             Prep::Add(n, in_mirror) => {
                 self.ensure_mirror()?;
                 let root = if *in_mirror {
@@ -344,6 +381,16 @@ impl Bench {
             Plan::Open => return self.run_open(),
             Plan::Run { args, prep } => (args, prep),
         };
+        let args: Vec<String> = args
+            .into_iter()
+            .map(|a| match a.as_str() {
+                // As a `file://` URL: the store's own `origin` names the
+                // bare path, and a URL a store has is pulled, not cloned.
+                MIRROR => format!("file://{}", self.mirror().display()),
+                CLONE_TARGET => self.clone_target().to_string_lossy().to_string(),
+                _ => a,
+            })
+            .collect();
         let args = if args.iter().any(|a| a == REVISION) {
             let revision = match self.deep_revision() {
                 Ok(rev) => rev,
@@ -397,6 +444,10 @@ impl Bench {
 impl Bench {
     fn mirror(&self) -> PathBuf {
         self.home.join("mirror")
+    }
+
+    fn clone_target(&self) -> PathBuf {
+        self.home.join("clone-target")
     }
 
     /// A replica of the store at `<home>/mirror`, the store's remote
@@ -539,6 +590,19 @@ pub fn age_runes(store: &Path) -> Result<usize, String> {
         return Err(format!("no runes to age under {}", store.display()));
     }
     Ok(aged)
+}
+
+/// Drop `store "<name>"` from the config file at `path`.
+fn forget_store(path: &Path, name: &str) -> Result<(), String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let mut doc: kdl::KdlDocument = text.parse().map_err(|e| format!("{e}"))?;
+    doc.nodes_mut().retain(|n| {
+        !(n.name().value() == "store"
+            && n.entries().first().and_then(|e| e.value().as_string()) == Some(name))
+    });
+    fs::write(path, doc.to_string()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
