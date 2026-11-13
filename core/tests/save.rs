@@ -252,3 +252,28 @@ fn stale_save_follows_a_move() {
     assert!(tracked.contains(&PathBuf::from(moved)), "{tracked:?}");
     assert!(!tracked.contains(&PathBuf::from(PATH)), "{tracked:?}");
 }
+
+/// rn-cjn under merge on save: a recorded change depends on the file's
+/// heads, and a stale edit's are the heads of the state it was made
+/// from, not of the store now. So an edit made from an older state, with
+/// an older clock, stays concurrent with what was recorded since and loses
+/// the pair by the ladder: it is not taken as causally later.
+#[test]
+fn stale_save_with_an_older_clock_loses_by_the_ladder() {
+    let rs = replicas("save-stale-ladder", 1);
+    let r = &rs[0];
+    let b = base(r);
+    let theirs = r.edit(|t| set_field(t, "status", "wip"), "other", T0 + 20);
+    let ours = set_field(&b.text, "status", "closed");
+    let saved = save(r, &b, Some(&ours), None, T0 + 10);
+    assert!(saved.merged);
+    let ours = saved.change.unwrap();
+    let deps = merge::testing::change_text(&r.engine, ours).unwrap();
+    assert!(
+        !deps.contains(&theirs.to_string()[..12]),
+        "the stale edit depends on the newer change:\n{deps}"
+    );
+    let text = r.read(PATH);
+    assert!(text.contains("  status \"wip\""), "{text}");
+    assert!(!has_markers(&text), "{text}");
+}
