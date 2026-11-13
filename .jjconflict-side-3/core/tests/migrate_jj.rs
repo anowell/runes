@@ -1109,3 +1109,44 @@ fn plan_classifies_duplicates() {
     ));
     assert!(plan.stale_paths().is_empty());
 }
+
+/// rn-uf6 review M1: a backups directory that cannot be written stops the
+/// run before anything is built, leaving no build behind.
+#[test]
+fn migrate_checks_backups_before_building() {
+    let home = Home::new("backups-file");
+    mixed_store(&home);
+    let before = tree_checksum(&home.store()).unwrap();
+    fs::write(home.backups(), "not a directory").unwrap();
+    let err = migrate(&home, Opts::default()).err().unwrap().to_string();
+    assert!(err.contains("cannot write the backup"), "{err}");
+    assert!(err.contains("nothing was built"), "{err}");
+    assert!(!cutover::migrating_path(&home.store()).exists());
+    assert_eq!(tree_checksum(&home.store()).unwrap(), before);
+}
+
+/// rn-uf6 review M2: while one run holds a store's run lock, a second
+/// refuses before touching anything (it would otherwise delete the first
+/// one's build as unfinished).
+#[test]
+fn migrate_refuses_while_another_run_holds_the_store() {
+    let home = Home::new("locked");
+    mixed_store(&home);
+    let before = tree_checksum(&home.store()).unwrap();
+    let held = cutover::lock_run(&home.store()).unwrap();
+    let err = migrate(&home, Opts::default()).err().unwrap().to_string();
+    assert!(err.contains("is running"), "{err}");
+    assert_eq!(tree_checksum(&home.store()).unwrap(), before);
+    // A dry run writes nothing and needs no lock.
+    migrate(
+        &home,
+        Opts {
+            dry_run: true,
+            ..Opts::default()
+        },
+    )
+    .unwrap();
+    drop(held);
+    let report = migrate(&home, Opts::default()).unwrap().verify.unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+}

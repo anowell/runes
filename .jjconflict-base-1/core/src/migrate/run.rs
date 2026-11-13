@@ -232,6 +232,12 @@ pub fn migrate(params: &Params, hooks: &mut Hooks) -> Result<Outcome> {
     if !store.join(".jj").is_dir() {
         return Err(Error::new(format!("{} is not a jj store", store.display())));
     }
+    // One run at a time per store (review M2); a dry run writes nothing.
+    let _lock = if params.dry_run {
+        None
+    } else {
+        Some(cutover::lock_run(store)?)
+    };
     if let Some(marker) = cutover::find_marker(store) {
         return Err(Error::new(format!(
             "a migration of this store was interrupted ({}); run `runes store doctor {}` to finish it, or add --rollback to undo it",
@@ -303,6 +309,42 @@ pub fn migrate(params: &Params, hooks: &mut Hooks) -> Result<Outcome> {
             seconds: started.elapsed().as_secs_f64(),
         });
     }
+    // The backups directory must take the backup before anything is built
+    // (review M1), not fail after a long build.
+    let made_backups = !params.backups.exists();
+    check_writable(params.backups)?;
+    let outcome = build_and_swap(
+        params,
+        hooks,
+        &jj,
+        &history,
+        &plan,
+        wc_step.as_ref(),
+        &disk,
+        plan_text,
+        started,
+    );
+    if outcome.is_err() && made_backups {
+        // Only if still empty: nothing was backed up.
+        let _ = fs::remove_dir(params.backups);
+    }
+    outcome
+}
+
+/// Build, verify and swap (the part of [`migrate`] after the plan).
+#[allow(clippy::too_many_arguments)]
+fn build_and_swap(
+    params: &Params,
+    hooks: &mut Hooks,
+    jj: &JjStore,
+    history: &History,
+    plan: &Plan,
+    wc_step: Option<&plan::Step>,
+    disk: &WithDisk,
+    plan_text: String,
+    started: Instant,
+) -> Result<Outcome> {
+    let store = params.store;
     let digest = disk_digest(store)?;
     let migrating = cutover::migrating_path(store);
     if migrating.exists() {
@@ -312,16 +354,7 @@ pub fn migrate(params: &Params, hooks: &mut Hooks) -> Result<Outcome> {
         ));
         fs::remove_dir_all(&migrating)?;
     }
-    let built = build_and_check(
-        params,
-        hooks,
-        &jj,
-        &history,
-        &plan,
-        wc_step.as_ref(),
-        &disk,
-        &migrating,
-    );
+    let built = build_and_check(params, hooks, jj, history, plan, wc_step, disk, &migrating);
     let (changes, report) = match built {
         Ok(x) => x,
         Err(e) => {
@@ -337,7 +370,6 @@ pub fn migrate(params: &Params, hooks: &mut Hooks) -> Result<Outcome> {
             "the store changed during the migration; stop all agents and run it again",
         ));
     }
-    fs::create_dir_all(params.backups)?;
     let swap = Swap {
         name: params.name.to_string(),
         store: store.to_path_buf(),
@@ -345,8 +377,15 @@ pub fn migrate(params: &Params, hooks: &mut Hooks) -> Result<Outcome> {
         backup: backup_dir(params.backups, params.name),
         config: params.config.map(Path::to_path_buf),
     };
-    fs::create_dir_all(&swap.backup)?;
-    write_backup_notes(&swap.backup, &history, &changes, &plan_text, &report)?;
+    let notes = fs::create_dir_all(&swap.backup)
+        .map_err(Error::from)
+        .and_then(|()| write_backup_notes(&swap.backup, history, &changes, &plan_text, &report));
+    if let Err(e) = notes {
+        // Nothing is swapped yet: leave no build and no half backup behind.
+        let _ = fs::remove_dir_all(&migrating);
+        let _ = fs::remove_dir_all(&swap.backup);
+        return Err(e);
+    }
     (hooks.say)(&format!(
         "swapping; the jj store goes to {}",
         swap.backup_store().display()
@@ -357,6 +396,19 @@ pub fn migrate(params: &Params, hooks: &mut Hooks) -> Result<Outcome> {
         verify: Some(report),
         swap: Some(swap),
         seconds: started.elapsed().as_secs_f64(),
+    })
+}
+
+/// Create `dir` if needed and check a file can be written in it.
+fn check_writable(dir: &Path) -> Result<()> {
+    let probe = dir.join(format!(".runes-write-check-{}", std::process::id()));
+    let result = fs::create_dir_all(dir).and_then(|()| fs::write(&probe, b""));
+    let _ = fs::remove_file(&probe);
+    result.map_err(|e| {
+        Error::new(format!(
+            "cannot write the backup to {} ({e}); nothing was built",
+            dir.display()
+        ))
     })
 }
 

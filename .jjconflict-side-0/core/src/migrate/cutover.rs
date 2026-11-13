@@ -119,6 +119,32 @@ pub fn find_marker(store: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Held for a whole migration, resume or rollback, so two runs never act
+/// on one store at once (rn-uf6 review M2). Released when dropped (or when
+/// the process dies).
+#[derive(Debug)]
+pub struct RunLock(#[allow(dead_code)] fs::File);
+
+/// Take the run lock for `store`: an exclusive lock on the directory that
+/// holds it (it never moves, unlike the store, and no file is left
+/// behind), so one run at a time per stores directory; or say another run
+/// holds it.
+pub fn lock_run(store: &Path) -> Result<RunLock> {
+    let dir = match store.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file = fs::File::open(dir)?;
+    match file.try_lock() {
+        Ok(()) => Ok(RunLock(file)),
+        Err(fs::TryLockError::WouldBlock) => Err(Error::new(format!(
+            "another migration, resume or rollback in {} is running; wait for it to finish",
+            dir.display()
+        ))),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 /// Read a marker: the swap and the step it records.
 pub fn read_marker(path: &Path) -> Result<(Swap, u32)> {
     Swap::parse(&fs::read_to_string(path)?)
@@ -242,6 +268,9 @@ fn finish(swap: &Swap, from: u32, rewrite_config: &dyn Fn(&Path) -> Result<()>) 
 
 /// Finish an interrupted swap from its marker.
 pub fn resume(marker: &Path, rewrite_config: &dyn Fn(&Path) -> Result<()>) -> Result<Swap> {
+    let (swap, _) = read_marker(marker)?;
+    let _lock = lock_run(&swap.store)?;
+    // Read again under the lock: another run may have moved on.
     let (swap, step) = read_marker(marker)?;
     finish(&swap, step, rewrite_config)?;
     Ok(swap)
@@ -276,6 +305,8 @@ fn changes_since(swap: &Swap, root: &Path) -> Result<Vec<crate::engine::ChangeHa
 /// the new store holds changes the migration did not make (rn-uf6 review
 /// H2): work recorded after a crash is never deleted by a rollback.
 pub fn rollback(marker: &Path) -> Result<Swap> {
+    let (swap, _) = read_marker(marker)?;
+    let _lock = lock_run(&swap.store)?;
     let (swap, _) = read_marker(marker)?;
     // Until the jj store is back, the new store may have been used.
     if !swap.store.join(".jj").is_dir() {
