@@ -460,11 +460,61 @@ fn dir_change(
     fixed_change(header, deps, hunk, contents)
 }
 
-/// Whether a change is Runes' own bookkeeping (store root, project or bucket
-/// directory): author `runes` alone and a `runes: ` message.
-fn is_bookkeeping(info: &ChangeInfo) -> bool {
+/// Whether a change's header claims to be Runes' own bookkeeping: author
+/// `runes` alone and a `runes: ` message. A claim only; see
+/// [`is_genuine_bookkeeping`].
+fn claims_bookkeeping(info: &ChangeInfo) -> bool {
     info.message.starts_with(BOOKKEEPING_PREFIX)
         && matches!(&info.authors[..], [a] if *a == Author::runes())
+}
+
+/// Whether `change`, named `hash`, is byte for byte a change Runes builds
+/// itself (rn-zoy review finding 4): a store root, or a directory change made
+/// by [`Engine::ensure_dir`]. It is rebuilt from what it says (its message,
+/// timestamp, path, dependency, and for a root its store id) and the hashes
+/// compared, so a content change authored `runes` never passes.
+pub(crate) fn is_genuine_bookkeeping(change: &Change, hash: &Hash) -> bool {
+    let header = &change.hashed.header;
+    let runes = Author::runes().to_pijul();
+    if header.authors != [runes] || !header.message.starts_with(BOOKKEEPING_PREFIX) {
+        return false;
+    }
+    let rebuilt = match (
+        change.hashed.changes.as_slice(),
+        &change.hashed.dependencies[..],
+    ) {
+        ([Hunk::AddRoot { .. }], []) => {
+            let Ok(bytes) = <[u8; 32]>::try_from(change.contents.as_slice()) else {
+                return false;
+            };
+            let year = header.timestamp.to_zoned(jiff::tz::TimeZone::UTC).year();
+            root_change(&StoreId::new(bytes, year))
+        }
+        (
+            [Hunk::FileAdd {
+                path,
+                add_name: Atom::NewVertex(name),
+                ..
+            }],
+            [dep],
+        ) => {
+            let basename = path.rsplit('/').next().unwrap_or_default();
+            // The parent's inode position is whatever the hunk names; the
+            // rebuilt change must still match it byte for byte.
+            let parent = match name.up_context.as_slice() {
+                [p] if p.change == Some(*dep) => *p,
+                _ => return false,
+            };
+            dir_change(
+                parent,
+                basename,
+                path,
+                fixed_header(&header.message, header.timestamp.as_second()),
+            )
+        }
+        _ => return false,
+    };
+    rebuilt.hash().ok().as_ref() == Some(hash)
 }
 
 /// Paths a change touches, from its hunks.
@@ -1099,11 +1149,18 @@ impl Engine {
         let mut out = Vec::new();
         for hash in hashes {
             let info = self.info(hash, with_paths)?;
-            if !is_bookkeeping(&info) {
+            if !(claims_bookkeeping(&info) && self.is_bookkeeping(info.hash)?) {
                 out.push(info);
             }
         }
         Ok(out)
+    }
+
+    /// Whether change `hash` is one of Runes' own bookkeeping changes, as
+    /// Runes would build it (see [`is_genuine_bookkeeping`]).
+    pub fn is_bookkeeping(&self, hash: ChangeHash) -> Result<bool> {
+        let change = e!("read change", self.changes.get_change(&hash.0))?;
+        Ok(is_genuine_bookkeeping(&change, &hash.0))
     }
 
     /// The store's id, read back from its root change (the first change of

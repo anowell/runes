@@ -254,8 +254,53 @@ fn runes_bookkeeping_author_is_constant() {
         assert!(authors[0].email.is_empty() && authors[0].key.is_empty());
         assert_eq!(
             verify_change_file(path, *hash, &KnownKeys::new()).unwrap(),
-            Verdict::Unsigned
+            Verdict::Bookkeeping
         );
     }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Review rn-zoy finding 4: a change that merely claims to be Runes'
+/// bookkeeping (author `runes`, a `runes: ` message) but is not the exact
+/// change Runes builds is shown in the log and is invalid.
+#[test]
+fn forged_bookkeeping_is_shown_and_invalid() {
+    use runes_core::engine::{Author, ChangeMeta, Engine, StoreId};
+    let root = std::env::temp_dir().join(format!("runes-forged-bk-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let engine = Engine::init_with_id(&root, &StoreId::new([7; 32], 2026)).unwrap();
+    let lock = engine.lock_write().unwrap();
+    let genuine = engine
+        .ensure_dir(
+            &lock,
+            std::path::Path::new("proj"),
+            "runes: project proj",
+            1_767_225_600,
+        )
+        .unwrap();
+    fs::write(root.join("d.md"), "hidden?\n").unwrap();
+    let forged = engine
+        .record(
+            &lock,
+            &[PathBuf::from("d.md")],
+            &ChangeMeta::new("runes: directory x", Author::runes()),
+        )
+        .unwrap()
+        .unwrap();
+    drop(lock);
+    assert!(engine.is_bookkeeping(genuine).unwrap());
+    assert!(!engine.is_bookkeeping(forged).unwrap());
+    let log: Vec<ChangeHash> = engine
+        .log(100, false)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.hash)
+        .collect();
+    assert_eq!(log, vec![forged], "only the forged change is listed");
+    assert_eq!(
+        engine.verify(forged, &KnownKeys::new()).unwrap(),
+        Verdict::Invalid(Invalid::NotBookkeeping)
+    );
     let _ = fs::remove_dir_all(&root);
 }

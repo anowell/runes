@@ -32,6 +32,9 @@ pub type KnownKeys = BTreeMap<String, String>;
 pub enum Verdict {
     /// No signature.
     Unsigned,
+    /// One of Runes' own bookkeeping changes, exactly as Runes builds it:
+    /// fixed content, never signed.
+    Bookkeeping,
     /// Signed by `key`, the first author's key, which belongs to `person`.
     Signed {
         key: String,
@@ -55,6 +58,8 @@ pub enum Invalid {
     SignerNotAuthor { signer: String },
     /// Valid and by the first author, whose key the verifier does not know.
     UnknownKey { signer: String },
+    /// Authored `runes`, but not a change Runes builds.
+    NotBookkeeping,
     /// The first author entry is an agent's, not a person's.
     FirstAuthorNotPerson,
     /// Valid and by the first author's key, but the entry's email is not
@@ -77,6 +82,7 @@ impl std::fmt::Display for Invalid {
                 write!(f, "signed by {signer}, which is not the first author's key")
             }
             Self::UnknownKey { signer } => write!(f, "signed by unknown key {signer}"),
+            Self::NotBookkeeping => f.write_str("authored by runes, but not a change Runes builds"),
             Self::FirstAuthorNotPerson => f.write_str("the first author is not a person"),
             Self::PersonMismatch {
                 claimed, person, ..
@@ -92,6 +98,14 @@ fn signature_of(change: &Change) -> Option<std::result::Result<&str, ()>> {
 
 /// Judge `change`, whose hash is `hash` (already checked).
 fn verdict(change: &Change, hash: &pc::Hash, known: &KnownKeys) -> Verdict {
+    let runes = Author::runes().to_pijul();
+    if change.hashed.header.authors.contains(&runes) {
+        return if super::is_genuine_bookkeeping(change, hash) {
+            Verdict::Bookkeeping
+        } else {
+            Verdict::Invalid(Invalid::NotBookkeeping)
+        };
+    }
     let armored = match signature_of(change) {
         None => return Verdict::Unsigned,
         Some(Err(())) => {
