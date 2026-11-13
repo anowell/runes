@@ -39,6 +39,15 @@ home lies inside the real user's `~/.runes` or `$HOME` is the real user's home
 (read from the password database, not `$HOME`). The test harness sets it for
 every process it spawns.
 
+### The store's write lock
+
+Commands that change a store take its write lock (`<store>/.pijul/runes.lock`)
+for the read-modify-record of the runes they touch, never across an editor
+session. A writer that waits more than 2 seconds says who holds it (the
+holder's pid and since when); after `RUNES_LOCK_TIMEOUT` seconds (default 60)
+it gives up with that in the error. A holder that exits, even by `kill -9`,
+releases the lock.
+
 ## Reading and writing config
 
 ```bash

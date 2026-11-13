@@ -215,6 +215,51 @@ pub struct InferredMove {
     pub to: PathBuf,
 }
 
+/// A writer waiting longer than this for the write lock says so.
+const LOCK_NOTICE: std::time::Duration = std::time::Duration::from_secs(2);
+/// A writer gives up after this long (`RUNES_LOCK_TIMEOUT` overrides it).
+const LOCK_TIMEOUT_SECS: u64 = 60;
+
+/// `flock(LOCK_EX | LOCK_NB)`: whether the lock was taken.
+fn try_lock(file: &fs::File) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: flock on a descriptor the caller owns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(false);
+        }
+        Err(err)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(true)
+    }
+}
+
+/// Who holds the write lock, as its lock file says.
+fn lock_holder(path: &Path) -> String {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let mut words = text.split_whitespace();
+    match (words.next(), words.next(), words.next(), words.next()) {
+        (Some("pid"), Some(pid), Some("since"), Some(secs)) => {
+            let since = secs
+                .parse::<i64>()
+                .ok()
+                .and_then(|s| jiff::Timestamp::from_second(s).ok())
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| secs.to_string());
+            format!("held by pid {pid} since {since}")
+        }
+        _ => "held by another process".to_string(),
+    }
+}
+
 /// Proof that the caller holds the store's write lock. Dropping the last
 /// guard releases the lock. Taking it again on the same engine while a guard
 /// lives is free, so a command can hold it around a read-modify-write and
@@ -601,30 +646,63 @@ impl Engine {
     }
 
     /// Take the store's write lock, waiting for another writer to finish.
+    ///
+    /// The holder writes `pid <pid> since <epoch seconds>` into the lock
+    /// file. A waiter says so on stderr after [`LOCK_NOTICE`], and gives up
+    /// after `RUNES_LOCK_TIMEOUT` seconds (default [`LOCK_TIMEOUT_SECS`])
+    /// with an error naming the holder. A holder that dies releases the
+    /// lock (the kernel drops its `flock`).
     pub fn lock_write(&self) -> Result<WriteLock> {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(file) = held.upgrade() {
             return Ok(WriteLock { _file: file });
         }
         let path = dot_dir(&self.root).join(LOCK_FILE);
-        let file = fs::OpenOptions::new()
+        let mut file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
+            .read(true)
             .write(true)
             .open(&path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            // SAFETY: flock on a descriptor this function owns.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if rc != 0 {
+        let timeout = std::env::var("RUNES_LOCK_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|secs| secs.is_finite() && *secs >= 0.0)
+            .map(std::time::Duration::from_secs_f64)
+            .unwrap_or(std::time::Duration::from_secs(LOCK_TIMEOUT_SECS));
+        let started = std::time::Instant::now();
+        let mut noticed = false;
+        let mut pause = std::time::Duration::from_millis(1);
+        loop {
+            match try_lock(&file) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(err) => return Err(Error::new(format!("lock {}: {err}", path.display()))),
+            }
+            let waited = started.elapsed();
+            if waited >= timeout {
                 return Err(Error::new(format!(
-                    "lock {}: {}",
+                    "gave up after {:.0?} waiting for the store's write lock ({}), {}. If that process is stuck, stop it: the lock is released when it exits.",
+                    waited,
                     path.display(),
-                    std::io::Error::last_os_error()
+                    lock_holder(&path)
                 )));
             }
+            if !noticed && waited >= LOCK_NOTICE {
+                eprintln!("waiting for the store's write lock, {}", lock_holder(&path));
+                noticed = true;
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(std::time::Duration::from_millis(20));
         }
+        {
+            use std::io::{Seek, Write};
+            let since = jiff::Timestamp::now().as_second();
+            file.set_len(0)?;
+            file.seek(std::io::SeekFrom::Start(0))?;
+            writeln!(file, "pid {} since {since}", std::process::id())?;
+        }
+        pause_point("locked");
         let file = Arc::new(file);
         *held = Arc::downgrade(&file);
         Ok(WriteLock { _file: file })

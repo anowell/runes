@@ -431,6 +431,41 @@ fn a_concurrent_comment_keeps_the_open_editors_draft() {
     assert!(err.contains("Your edits are saved in:"), "{err}");
 }
 
+/// Finding 9: a writer behind a stuck lock holder gives up with an error
+/// naming the holder, instead of waiting forever in silence.
+#[test]
+fn a_hung_lock_holder_times_out_with_its_pid() {
+    let s = setup("hung-holder");
+    let id = s.new_rune("Locked");
+    let target = format!("test:{id}");
+    let dir = s.env.home().join("pause-locked");
+    let mut holder = spawn_paused(&s, "locked", &dir, &["comment", &target, "-m", "holder"]);
+    let mut waiter = s
+        .cmd()
+        .env("RUNES_LOCK_TIMEOUT", "1")
+        .args(["comment", &target, "-m", "waiter"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let done = wait_child(&mut waiter, 10);
+    fs::write(dir.join("go"), "").unwrap();
+    assert!(holder.wait().unwrap().success());
+    let Some(status) = done else {
+        let _ = waiter.kill();
+        panic!("the waiter never gave up");
+    };
+    assert!(!status.success());
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut waiter.stderr.take().unwrap(), &mut err).unwrap();
+    assert!(
+        err.contains(&format!("held by pid {}", holder.id())),
+        "{err}"
+    );
+    // Once the holder is gone, writers proceed.
+    s.ok(&["comment", &target, "-m", "after"]);
+}
+
 /// Finding 8: `new --id` checks the id and creates the file under the write
 /// lock, so two racing creations of one id give one rune.
 #[test]
