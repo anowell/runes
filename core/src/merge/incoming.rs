@@ -774,6 +774,14 @@ fn execute(engine: &Engine, plan: &Plan) -> Result<Incoming> {
         }
     }
     raw::raw_crash_point("incoming-after-write");
+    let tree_ops = plan
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::TreeAdd(..) | Op::TreeMove(..) | Op::TreeDel(_)));
+    if !tree_ops {
+        raw::raw_crash_point("incoming-after-tree");
+        return Ok(out);
+    }
     let (txn, _) = engine.raw_txn()?;
     for op in &plan.ops {
         match op {

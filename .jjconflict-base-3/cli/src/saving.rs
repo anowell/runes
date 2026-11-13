@@ -28,6 +28,16 @@ pub fn start(store: &Store, path: &Path) -> Result<Option<(Base, String)>> {
 /// The recorded state of the rune at `path` and the draft on disk, when the
 /// file holds an unrecorded edit (a draft that is not the command's own).
 pub fn draft(store: &Store, path: &Path) -> Result<Option<(Base, String)>> {
+    // The recorded text first: the history behind a base is read only for
+    // a file that differs from it.
+    let rel = path.strip_prefix(&store.path).unwrap_or(path);
+    let engine = engine_for(store)?;
+    let Some(recorded) = engine.recorded_bytes(rel)? else {
+        return Ok(None);
+    };
+    if std::fs::read(path).ok().as_deref() == Some(&recorded[..]) {
+        return Ok(None);
+    }
     Ok(start(store, path)?.filter(|(base, disk)| *disk != base.text))
 }
 

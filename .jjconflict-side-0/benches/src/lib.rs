@@ -7,6 +7,7 @@
 //! target in `benches/targets.kdl` misses.
 
 pub mod fixture;
+pub mod incoming;
 pub mod merge;
 pub mod scenarios;
 pub mod targets;

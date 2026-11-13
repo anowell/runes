@@ -13,8 +13,6 @@
 //! - `commit.merge-clean`: both add a comment (one comment resolution).
 //! - `commit.merge-conflict`: both rewrite one paragraph (escalated; the
 //!   conflict is resolved untimed before the next run).
-//! - `fold.one`: the fold alone: a draft comment kept on top of one
-//!   incoming comment (nothing recorded).
 
 use crate::scenarios::{percentile, MEASURED_RUNS, WARMUP_RUNS};
 use crate::targets::Outcome;
@@ -37,7 +35,6 @@ pub enum Kind {
     Fields,
     SaveClean,
     SaveConflict,
-    Fold,
 }
 
 fn meta(who: &str) -> ChangeMeta {
@@ -131,7 +128,6 @@ pub fn run(work: &Path, kind: Kind) -> Outcome {
         Kind::Fields => "merge-fields",
         Kind::SaveClean => "merge-save-clean",
         Kind::SaveConflict => "merge-save-conflict",
-        Kind::Fold => "merge-fold",
     });
     let outcome = match kind {
         Kind::Comments | Kind::Fields => measure(&root, kind),
@@ -191,25 +187,17 @@ fn measure_save(root: &Path, kind: Kind) -> Result<Outcome, String> {
         };
         record(&engine, &lock, &theirs, "other")?;
         let m = meta("saver");
-        let edit = match kind {
-            Kind::Fold => Edit {
-                path,
-                result: None,
-                draft: Some((&ours, &base)),
-            },
-            _ => Edit {
-                path,
-                result: Some((&ours, &base, &m)),
-                draft: None,
-            },
+        let edit = Edit {
+            path,
+            result: Some((&ours, &base, &m)),
+            draft: None,
         };
         let started = Instant::now();
         let saved = merge::save(&engine, &lock, &edit).map_err(|e| e.to_string())?;
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         let ok = match kind {
             Kind::SaveClean => saved.merged && saved.conflicts.is_empty(),
-            Kind::SaveConflict => saved.conflicts.len() == 1,
-            _ => saved.draft_kept && saved.conflicts.is_empty(),
+            _ => saved.conflicts.len() == 1,
         };
         if !ok {
             return Err(format!("run {n}: unexpected save: {saved:?}"));
@@ -217,8 +205,6 @@ fn measure_save(root: &Path, kind: Kind) -> Result<Outcome, String> {
         // Untimed: leave the rune clean and recorded for the next run.
         if matches!(kind, Kind::SaveConflict) {
             record(&engine, &lock, &base.text, "resolver")?;
-        } else if matches!(kind, Kind::Fold) {
-            record(&engine, &lock, &saved.file, "drafter")?;
         }
         if n >= WARMUP_RUNS {
             samples.push(ms);

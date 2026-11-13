@@ -4487,7 +4487,8 @@ fn run_bulk_edit(
                 }
                 None => {
                     if rendered != text {
-                        write_atomic(&path, &rendered)?;
+                        // Recorded below, in this command: no fsync each.
+                        runes_core::write_replace(&path, &rendered)?;
                     }
                     plain.push(path);
                 }

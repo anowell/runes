@@ -422,3 +422,26 @@ fn fold_kill9_leaves_draft_unrecorded() {
         kill9_at(step);
     }
 }
+
+/// A draft comment and an incoming comment: ordered, the draft last.
+#[test]
+fn incoming_fold_orders_draft_comment_last() {
+    let rs = stores("fold-comments", 1);
+    let r = &rs[1];
+    let draft = comment(&r.read(PATH), "draft comment");
+    std::fs::write(r.root.join(PATH), &draft).unwrap();
+    rs[0].edit(|t| comment(t, "incoming comment"), "origin", T0 + 10);
+    let out = incoming(r, &rs[0]);
+    let text = r.read(PATH);
+    assert!(
+        out.report.conflicts.is_empty(),
+        "{:?}\n{text}",
+        out.report.conflicts
+    );
+    assert!(!has_markers(&text), "{text}");
+    let (i, d) = (
+        text.find("incoming comment").unwrap(),
+        text.find("draft comment").unwrap(),
+    );
+    assert!(i < d, "{text}");
+}

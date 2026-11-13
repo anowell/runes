@@ -151,6 +151,38 @@ pub fn amend(
     Ok(raw::change_hash(out))
 }
 
+/// A change made elsewhere, without a second replica: `text` recorded as
+/// the file at `path` (added to the tree when it is new) against the
+/// store's channel, in a transaction that is never committed. Its change
+/// file is saved; it is on no channel, so applying it brings it in as if it
+/// arrived from another replica (benchmarks of the incoming path).
+pub fn foreign_change(
+    engine: &Engine,
+    path: &str,
+    text: &str,
+    meta: &ChangeMeta,
+) -> Result<ChangeHash> {
+    let (txn, channel) = engine.raw_txn()?;
+    if !e!("tracked", txn.read().is_tracked(path))? {
+        let mut prefix = String::new();
+        let parts: Vec<&str> = path.split('/').collect();
+        for (i, part) in parts.iter().enumerate() {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if !e!("tracked", txn.read().is_tracked(&prefix))? {
+                e!("add", txn.write().add(&prefix, i + 1 < parts.len(), 0))?;
+            }
+        }
+    }
+    let h = engine
+        .raw_record_text(&txn, &channel, path, text.as_bytes(), meta)?
+        .ok_or_else(|| Error::new("the foreign change changes nothing"))?;
+    // Dropped uncommitted: the tree entry never existed.
+    Ok(raw::change_hash(h))
+}
+
 /// Make this thread's applies of incoming changes fail at `step` (see
 /// `merge::incoming`), or not with `None`.
 pub fn fail_at(step: Option<&str>) {
