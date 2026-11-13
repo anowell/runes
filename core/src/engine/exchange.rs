@@ -8,6 +8,7 @@
 //! are checked before it is applied, and a batch either applies whole or not
 //! at all.
 
+use super::batch_store::BatchStore;
 use super::{internal, ChangeHash, Engine, LineCapture, WriteLock};
 use crate::{Error, Result};
 use pc::change::{Atom, Change, Hunk};
@@ -23,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Under `.pijul`: change files a process saved and has not applied yet,
 /// and its temporary files.
@@ -56,6 +58,42 @@ pub struct LogPage {
     pub done: bool,
 }
 
+/// How received change files are saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Saving {
+    /// Written to a temporary file, synced, renamed into place: a reader
+    /// sees no part of a file.
+    Atomic,
+    /// Written in place, synced: for a store being built (a clone), which
+    /// no other process uses and which is removed whole on failure.
+    Building,
+}
+
+/// Write `bytes` to `path` and `fsync` it (a plain fsync, not F_FULLFSYNC:
+/// the bytes reach the device before the pristine that applies them
+/// commits, without a full cache flush per change; rn-esd review finding 7,
+/// pull.100). `new`: the file must not exist yet.
+fn write_synced(path: &Path, bytes: &[u8], new: bool) -> Result<()> {
+    let mut f = if new {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?
+    } else {
+        fs::File::create(path)?
+    };
+    f.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: fsync on a descriptor this function owns.
+        if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
 /// A received change, checked against its hash and saved.
 #[derive(Clone, Debug)]
 pub struct Received {
@@ -77,6 +115,20 @@ pub struct Applied {
     pub drafts_kept: Vec<PathBuf>,
     /// Touched files that hold a conflict after the apply.
     pub conflicts: Vec<PathBuf>,
+    /// The working-copy outputs the apply ran, in order: each prefix, and
+    /// whether it was the directory of several touched files (written
+    /// alone, see `Engine::output_prefixes`).
+    pub outputs: Vec<(PathBuf, bool)>,
+    /// The applied changes as read, checked against their hashes, for
+    /// [`Applied::parsed`].
+    parsed: HashMap<ChangeHash, Arc<Change>>,
+}
+
+impl Applied {
+    /// The applied change `hash` as the apply read it from its file.
+    pub(crate) fn parsed(&self, hash: ChangeHash) -> Option<&Change> {
+        self.parsed.get(&hash).map(|c| &**c)
+    }
 }
 
 /// Whether `state` is the empty channel's state.
@@ -254,7 +306,15 @@ impl Engine {
     /// Check `bytes` against `hash` (header bounds, the hash of the hashed
     /// section, the contents hash, the names and paths it would write) and
     /// save them as that change's file. A saved change is not applied until
-    /// [`Engine::apply_received`].
+    /// [`Engine::apply_received`]. One change of [`Engine::receive_changes`].
+    pub fn receive_change(&self, hash: ChangeHash, bytes: &[u8]) -> Result<Received> {
+        let mut out = self.receive_changes(&[(hash, bytes)], Saving::Atomic)?;
+        Ok(out.remove(0))
+    }
+
+    /// Check and save received change files, as [`Engine::receive_change`]
+    /// does for one, with the per-call work (the incoming list, the damaged
+    /// list, the channel lookup, directories) done once per call.
     ///
     /// A change file this store already has is kept (rn-esd review finding
     /// 3), so a peer cannot strip, replace or downgrade a signature by
@@ -266,74 +326,104 @@ impl Engine {
     /// A new file is noted in this process's incoming list first, so that
     /// a batch that fails to apply (or a process that dies before applying)
     /// leaves no change file behind ([`Engine::discard_received`]).
-    pub fn receive_change(&self, hash: ChangeHash, bytes: &[u8]) -> Result<Received> {
-        let change = super::change_file::parse(bytes, &hash.0)
-            .map_err(|e| Error::new(format!("change {hash}: {e}")))?;
-        check_change(&change).map_err(|e| Error::new(format!("change {hash}: {e}")))?;
-        let deps = change
-            .hashed
-            .dependencies
-            .iter()
-            .filter(|h| !matches!(h, Hash::None))
-            .map(|h| ChangeHash(*h))
-            .collect();
-        let dest = self.changes.filename(&hash.0);
-        let replace = match fs::read(&dest) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e.into()),
-            Ok(old) => match super::change_file::parse(&old, &hash.0) {
-                // Damaged: the received copy repairs it.
-                Err(_) => true,
-                Ok(old) => {
-                    !super::signatures::first_author_signed(&old, &hash.0)
-                        && super::signatures::first_author_signed(&change, &hash.0)
-                }
-            },
-        };
+    ///
+    /// Nothing is saved unless every change of the call checks out.
+    pub fn receive_changes(
+        &self,
+        changes: &[(ChangeHash, &[u8])],
+        saving: Saving,
+    ) -> Result<Vec<Received>> {
+        let mut checked = Vec::with_capacity(changes.len());
+        for (hash, bytes) in changes {
+            let change = crate::profile::time("receive.parse", || {
+                let change = super::change_file::parse(bytes, &hash.0)
+                    .map_err(|e| Error::new(format!("change {hash}: {e}")))?;
+                check_change(&change).map_err(|e| Error::new(format!("change {hash}: {e}")))?;
+                Ok::<_, Error>(change)
+            })?;
+            checked.push((*hash, *bytes, change));
+        }
+        let mut clock = crate::profile::clock();
+        let hashes: Vec<ChangeHash> = changes.iter().map(|(h, _)| *h).collect();
+        let lacking: HashSet<ChangeHash> = self.lacks(&hashes)?.into_iter().collect();
         let incoming = incoming_dir(&self.root);
         fs::create_dir_all(&incoming)?;
-        if !replace && (!dest.exists() || !self.lacks(&[hash])?.is_empty()) {
-            // Claimed by this process until applied: a sweep after a dead
-            // process that saved it first leaves it alone.
+        // (hash, bytes, change, replace an existing file)
+        let mut plan = Vec::with_capacity(checked.len());
+        let mut claim = String::new();
+        for (hash, bytes, change) in checked {
+            let dest = self.changes.filename(&hash.0);
+            let (exists, replace) = match fs::read(&dest) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, false),
+                Err(e) => return Err(e.into()),
+                Ok(old) => match super::change_file::parse(&old, &hash.0) {
+                    // Damaged: the received copy repairs it.
+                    Err(_) => (true, true),
+                    Ok(old) => (
+                        true,
+                        !super::signatures::first_author_signed(&old, &hash.0)
+                            && super::signatures::first_author_signed(&change, &hash.0),
+                    ),
+                },
+            };
+            if !replace && (!exists || lacking.contains(&hash)) {
+                // Claimed by this process until applied: a sweep after a
+                // dead process that saved it first leaves it alone.
+                claim.push_str(&format!("{hash}\n"));
+            }
+            plan.push((hash, bytes, change, dest, exists, replace));
+        }
+        if !claim.is_empty() {
             let mut list = fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(incoming.join(pending_name()))?;
-            list.write_all(format!("{hash}\n").as_bytes())?;
+            list.write_all(claim.as_bytes())?;
         }
-        if dest.exists() && !replace {
-            self.forget_damaged(&[hash])?;
-            return Ok(Received {
+        clock.lap("receive.held");
+        let mut dirs = HashSet::new();
+        let mut out = Vec::with_capacity(plan.len());
+        for (hash, bytes, change, dest, exists, replace) in plan {
+            let deps = change
+                .hashed
+                .dependencies
+                .iter()
+                .filter(|h| !matches!(h, Hash::None))
+                .map(|h| ChangeHash(*h))
+                .collect();
+            if exists && !replace {
+                out.push(Received {
+                    hash,
+                    deps,
+                    saved: false,
+                });
+                continue;
+            }
+            let dir = dest
+                .parent()
+                .ok_or_else(|| Error::new("change file has no directory"))?;
+            if dirs.insert(dir.to_path_buf()) {
+                fs::create_dir_all(dir)?;
+            }
+            match saving {
+                // A store being built, that no other process uses and that
+                // is removed whole if the build fails: written in place.
+                Saving::Building if !exists => write_synced(&dest, bytes, true)?,
+                _ => {
+                    let tmp = incoming.join(format!("{}-{hash}.tmp", std::process::id()));
+                    write_synced(&tmp, bytes, false)?;
+                    fs::rename(&tmp, &dest)?;
+                }
+            }
+            out.push(Received {
                 hash,
                 deps,
-                saved: false,
+                saved: !replace,
             });
         }
-        let dir = dest
-            .parent()
-            .ok_or_else(|| Error::new("change file has no directory"))?;
-        fs::create_dir_all(dir)?;
-        let tmp = incoming.join(format!("{}-{hash}.tmp", std::process::id()));
-        {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(bytes)?;
-            // A plain fsync (not F_FULLFSYNC): the bytes reach the device
-            // before the pristine that applies them commits, without a full
-            // cache flush per change (rn-esd review finding 7; pull.100).
-            #[cfg(unix)]
-            {
-                use std::os::unix::io::AsRawFd;
-                // SAFETY: fsync on a descriptor this function owns.
-                unsafe { libc::fsync(f.as_raw_fd()) };
-            }
-        }
-        fs::rename(&tmp, &dest)?;
-        self.forget_damaged(&[hash])?;
-        Ok(Received {
-            hash,
-            deps,
-            saved: !replace,
-        })
+        clock.lap("receive.write");
+        self.forget_damaged(&hashes)?;
+        Ok(out)
     }
 
     /// Remove the change files of `hashes` that this store saved but does
@@ -487,37 +577,51 @@ impl Engine {
     /// The other touched files are written out, and checked afterwards:
     /// each must hold exactly what the pristine now outputs.
     pub fn apply_received(&self, lock: &WriteLock, hashes: &[ChangeHash]) -> Result<Applied> {
+        let mut clock = crate::profile::clock();
         self.sweep_incoming()?;
         // The pristine as it was before the batch, to tell unrecorded edits
         // from files Runes wrote.
         let (before, before_channel) = self.read_txn()?;
         let (txn, channel) = self.txn()?;
         let epoch = self.store_id()?.epoch_year;
-        let mut pending: Vec<(Hash, Change)> = Vec::new();
+        let mut pending: Vec<(Hash, Arc<Change>)> = Vec::new();
         let mut seen = HashSet::new();
         for h in hashes {
             if !seen.insert(h.0) || e!("has", txn.read().has_change(&channel, &h.0))?.is_some() {
                 continue;
             }
-            let change = match self.changes.get_change(&h.0) {
-                Ok(c) => c,
+            // Runes' own reader: header bounds and both hashes checked, so
+            // the signatures can be judged on this parse afterwards.
+            let change = match super::change_file::read(&self.changes.filename(&h.0), &h.0) {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => return Err(self.note_damaged(*h, &e.to_string())),
                 Err(e) => return Err(self.note_damaged(*h, &e.to_string())),
             };
             check_change(&change)?;
-            pending.push((h.0, change));
+            pending.push((h.0, Arc::new(change)));
         }
+        clock.lap("apply.load");
         let ordered = self.order_by_deps(&txn, &channel, pending)?;
+        clock.lap("apply.order");
+        // Every read below goes through the batch, parsed once, and its
+        // remembered file names (rn-esd review finding 12).
+        let changes = BatchStore::new(
+            self.changes.clone(),
+            ordered.iter().map(|(h, c)| (*h, c.clone())).collect(),
+        );
         let mut applied = Vec::new();
         let mut ws = pc::ApplyWorkspace::new();
         for (hash, _) in &ordered {
             e!(
                 format!("apply {}", hash.to_base32()),
                 txn.write()
-                    .apply_change_ws(&self.changes, &mut *channel.write(), hash, &mut ws)
+                    .apply_change_ws(&changes, &mut *channel.write(), hash, &mut ws)
             )?;
             applied.push(ChangeHash(*hash));
         }
-        let touched = self.touched(&txn, &channel, &ordered)?;
+        clock.lap("apply.apply");
+        let touched = self.touched(&changes, &txn, &channel, &ordered)?;
+        clock.lap("apply.touched");
         // The allow-rule, on every path the batch creates or moves to.
         for t in &touched {
             let Some(new) = &t.new else { continue };
@@ -543,6 +647,7 @@ impl Engine {
                 }
             }
         }
+        clock.lap("apply.allow");
         // Unrecorded edits: disk bytes that are not what the pristine output
         // before the batch.
         let mut drafts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -569,38 +674,64 @@ impl Engine {
             }
         }
         drop(before);
+        clock.lap("apply.drafts");
         let is_draft = |t: &Touched| {
             t.old.as_ref().is_some_and(|p| drafts.contains_key(p))
                 || t.new.as_ref().is_some_and(|p| drafts.contains_key(p))
         };
-        // Output what changed, once per subtree.
-        let wc = WorkingCopy::from_root(&self.root);
-        let mut conflicts = BTreeSet::new();
-        let mut name_conflicts = BTreeSet::new();
-        let mut prefixes: Vec<&str> = touched
+        // Output what changed: the touched files Runes may write, grouped
+        // by directory where that is cheaper (see `output_prefixes`).
+        let writable: HashSet<&str> = touched
             .iter()
             .filter(|t| !is_draft(t))
             .filter_map(|t| t.new.as_deref())
             .collect();
-        prefixes.sort_unstable();
-        prefixes.dedup();
-        let mut done: Vec<&str> = Vec::new();
-        for p in prefixes {
-            if done
+        let dirs: Vec<&str> = touched
+            .iter()
+            .filter(|t| t.is_dir)
+            .filter_map(|t| t.new.as_deref())
+            .collect();
+        let files: Vec<(&str, bool)> = touched
+            .iter()
+            .filter(|t| !t.is_dir && !is_draft(t))
+            .filter_map(|t| Some((t.new.as_deref()?, t.old.is_none())))
+            .collect();
+        let moved: HashSet<&str> = touched
+            .iter()
+            .filter(|t| t.old.is_some() && t.old != t.new)
+            .filter_map(|t| t.new.as_deref())
+            .collect();
+        let new_dirs: Vec<&str> = touched
+            .iter()
+            .filter(|t| t.is_dir && t.old.is_none())
+            .filter_map(|t| t.new.as_deref())
+            .collect();
+        let prefixes = self.output_prefixes(&txn, &channel, &dirs, &new_dirs, &files, &moved)?;
+        clock.lap("apply.plan");
+        let mut conflicts = BTreeSet::new();
+        let mut name_conflicts = BTreeSet::new();
+        let writable = Arc::new(
+            writable
                 .iter()
-                .any(|d| p.len() > d.len() && p.starts_with(d) && p.as_bytes()[d.len()] == b'/')
-            {
-                continue;
-            }
-            done.push(p);
+                .map(|p| p.to_string())
+                .collect::<HashSet<_>>(),
+        );
+        for prefix in &prefixes {
+            // In the directory of several touched files, only those are
+            // written (or even rendered): the others, and any unrecorded
+            // edit among them, stay as they are.
+            let wc = Guarded {
+                wc: WorkingCopy::from_root(&self.root),
+                only: prefix.group.then(|| writable.clone()),
+            };
             let found = e!(
                 "output",
                 pc::output::output_repository_no_pending(
                     &wc,
-                    &self.changes,
+                    &changes,
                     &txn,
                     &channel,
-                    p,
+                    &prefix.path,
                     false,
                     None,
                     1,
@@ -608,13 +739,20 @@ impl Engine {
                 )
             )?;
             for c in found {
+                let path = conflict_path(&c);
+                if prefix.group && !writable.contains(path) && !under_any(path, &dirs) {
+                    // A standing conflict of a file the batch did not touch.
+                    continue;
+                }
                 if let pc::Conflict::Name { path, .. } = &c {
                     name_conflicts.insert(path.clone());
                 }
-                conflicts.insert(conflict_path(&c).to_string());
+                conflicts.insert(path.to_string());
             }
         }
+        clock.lap("apply.output");
         if touched.iter().any(|t| t.new.is_none() && t.old.is_some()) {
+            let wc = WorkingCopy::from_root(&self.root);
             e!(
                 "output deletions",
                 pc::output::output_deletions::<_, _, super::ChangeFiles>(&wc, &txn, &channel)
@@ -630,6 +768,7 @@ impl Engine {
                 }
             }
         }
+        clock.lap("apply.deletions");
         // The post-apply check: every touched file Runes wrote holds what
         // the pristine outputs.
         for t in touched.iter().filter(|t| !t.is_dir && !is_draft(t)) {
@@ -639,19 +778,19 @@ impl Engine {
             }
             let pos = Self::file_vertex(&txn, new)?;
             let want = match pos {
-                Some(pos) => render(&self.changes, &txn, &channel, pos)?,
+                Some(pos) => capture(&changes, &txn, &channel, pos)?,
                 None => {
                     return Err(Error::new(format!(
                         "after applying, {new} is not in the tree; nothing was applied"
                     )))
                 }
             };
-            if fs::read(self.root.join(new)).ok().as_deref() != Some(&want[..]) {
+            if fs::read(self.root.join(new)).ok().as_deref() != Some(&want.text[..]) {
                 return Err(Error::new(format!(
                     "after applying, {new} on disk differs from the pristine; nothing was applied"
                 )));
             }
-            if self.has_conflict(&txn, &channel, new)? {
+            if want.conflict {
                 conflicts.insert(new.clone());
             }
         }
@@ -660,7 +799,9 @@ impl Engine {
             paths.extend(t.old.iter().cloned());
             paths.extend(t.new.iter().cloned());
         }
+        clock.lap("apply.check");
         e!("commit", txn.commit())?;
+        clock.lap("apply.commit");
         let kept: Vec<PathBuf> = drafts.keys().map(PathBuf::from).collect();
         self.mark_drafts_behind(lock, &kept)?;
         let conflicts: Vec<PathBuf> = conflicts
@@ -670,8 +811,17 @@ impl Engine {
             .collect();
         self.note_conflicts(lock, &conflicts)?;
         let _ = fs::remove_file(incoming_dir(&self.root).join(pending_name()));
+        clock.lap("apply.marks");
         Ok(Applied {
+            parsed: ordered
+                .iter()
+                .map(|(h, c)| (ChangeHash(*h), c.clone()))
+                .collect(),
             applied,
+            outputs: prefixes
+                .iter()
+                .map(|p| (PathBuf::from(&p.path), p.group))
+                .collect(),
             paths: paths.into_iter().map(PathBuf::from).collect(),
             drafts_kept: kept,
             conflicts,
@@ -692,15 +842,133 @@ impl Engine {
         Ok(out)
     }
 
+    /// Where to output a batch from. pijul-core lists every entry of each
+    /// directory on a prefix's path (its output is O(directory) per
+    /// prefix), so a batch of k files in one directory of n entries costs
+    /// k × n output one by one. Several touched files in one directory are
+    /// output as that directory instead, writing only them, when
+    ///
+    /// - every entry the graph has there is in the tree or new in this
+    ///   batch (so no file outside the batch is created or forgotten; a
+    ///   kept draft of a new file, in the graph but not the tree, makes the
+    ///   directory output file by file),
+    /// - none of them moved (a moved file is output on its own), and
+    /// - the directory's whole subtree is no larger than k × n.
+    ///
+    /// Touched directories are output whole, as before; a prefix under
+    /// another is left out.
+    fn output_prefixes(
+        &self,
+        txn: &super::Txn,
+        channel: &super::Channel,
+        dirs: &[&str],
+        new_dirs: &[&str],
+        files: &[(&str, bool)],
+        moved: &HashSet<&str>,
+    ) -> Result<Vec<Prefix>> {
+        let parent = |p: &str| p.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+        let mut out: Vec<Prefix> = dirs
+            .iter()
+            .map(|d| Prefix {
+                path: d.to_string(),
+                group: false,
+            })
+            .collect();
+        let mut by_dir: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::new();
+        for &(f, new) in files {
+            let dir = f.rsplit_once('/').map_or("", |(d, _)| d);
+            if dir.is_empty() || moved.contains(f) {
+                out.push(Prefix {
+                    path: f.to_string(),
+                    group: false,
+                });
+            } else {
+                by_dir.entry(dir).or_default().push((f, new));
+            }
+        }
+        for (dir, group) in by_dir {
+            if group.len() > 1 && !under_any(dir, dirs) {
+                let fresh = group.iter().filter(|(_, new)| *new).count()
+                    + new_dirs.iter().filter(|d| parent(d) == dir).count();
+                if self.group_output_fits(txn, channel, dir, group.len(), fresh)? {
+                    out.push(Prefix {
+                        path: dir.to_string(),
+                        group: true,
+                    });
+                    continue;
+                }
+            }
+            out.extend(group.into_iter().map(|(f, _)| Prefix {
+                path: f.to_string(),
+                group: false,
+            }));
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out.dedup_by(|a, b| a.path == b.path);
+        let mut kept: Vec<Prefix> = Vec::new();
+        for p in out {
+            let covered = kept.iter().any(|k| {
+                !k.group
+                    && p.path.len() > k.path.len()
+                    && p.path.starts_with(&k.path)
+                    && p.path.as_bytes()[k.path.len()] == b'/'
+            });
+            if !covered {
+                kept.push(p);
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Whether directory `dir` may be output as a group of `touched` files,
+    /// `fresh` of them new (see [`Engine::output_prefixes`]).
+    fn group_output_fits(
+        &self,
+        txn: &super::Txn,
+        channel: &super::Channel,
+        dir: &str,
+        touched: usize,
+        fresh: usize,
+    ) -> Result<bool> {
+        let below = self.tree_below(txn, dir)?;
+        let direct = below
+            .iter()
+            .filter(|p| !p[dir.len() + 1..].contains('/'))
+            .count();
+        let Some(pos) = Self::file_vertex(txn, dir)? else {
+            return Ok(false);
+        };
+        let t = txn.read();
+        let ch = channel.read();
+        let graph = t.graph(&ch);
+        let mut names = 0;
+        for e in e!(
+            "graph",
+            pc::pristine::iter_adjacent(
+                &*t,
+                graph,
+                pos.inode_vertex(),
+                EdgeFlags::FOLDER,
+                EdgeFlags::FOLDER | EdgeFlags::PSEUDO | EdgeFlags::BLOCK
+            )
+        )? {
+            e!("graph", e)?;
+            names += 1;
+        }
+        Ok(names == direct + fresh && below.len() + fresh <= touched * names)
+    }
+
     /// The files and directories `changes` (just applied) touch, read from
     /// the graph: for each vertex a change adds and each edge it alters, the
     /// file whose content, name or inode that is.
     fn touched(
         &self,
+        store: &BatchStore,
         txn: &super::Txn,
         channel: &super::Channel,
-        changes: &[(Hash, Change)],
+        changes: &[(Hash, Arc<Change>)],
     ) -> Result<Vec<Touched>> {
+        let mut clock = crate::profile::clock();
         let t = txn.read();
         let ch = channel.read();
         let graph = t.graph(&ch);
@@ -763,6 +1031,7 @@ impl Engine {
             }
         }
         inodes.remove(&Position::ROOT);
+        clock.lap("touched.graph");
         let mut out = Vec::new();
         for pos in inodes {
             let inode_vertex = pos.inode_vertex();
@@ -771,9 +1040,10 @@ impl Engine {
                 None => None,
             };
             let alive = e!("graph", t.is_alive(&ch, &inode_vertex))?;
+            clock.lap("touched.old");
             let new = if alive {
                 let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    pc::fs::find_path(&self.changes, &*t, &*ch, true, pos)
+                    pc::fs::find_path(store, &*t, &*ch, true, pos)
                 }))
                 .map_err(|_| Error::new("a received change leaves a file with no path"))?;
                 match e!("find path", found)? {
@@ -785,58 +1055,16 @@ impl Engine {
             } else {
                 None
             };
+            clock.lap("touched.find_path");
             if old.is_none() && new.is_none() {
                 continue;
             }
-            let is_dir = match self.inode_meta(&*t, graph, pos)? {
-                Some(dir) => dir,
-                None => continue,
-            };
+            let is_dir = inode_meta(store, &*t, graph, pos)?;
+            clock.lap("touched.meta");
+            let Some(is_dir) = is_dir else { continue };
             out.push(Touched { old, new, is_dir });
         }
         Ok(out)
-    }
-
-    /// Whether the inode at `pos` is a directory, from its name's metadata
-    /// (`None` for an inode with no name).
-    fn inode_meta<T: GraphTxnT>(
-        &self,
-        t: &T,
-        graph: &T::Graph,
-        pos: Position<ChangeId>,
-    ) -> Result<Option<bool>> {
-        for edge in e!(
-            "graph",
-            pc::pristine::iter_adjacent(
-                t,
-                graph,
-                pos.inode_vertex(),
-                EdgeFlags::FOLDER | EdgeFlags::PARENT,
-                EdgeFlags::all()
-            )
-        )? {
-            let edge = e!("graph", edge)?;
-            if !edge.flag().contains(EdgeFlags::FOLDER | EdgeFlags::PARENT) {
-                continue;
-            }
-            let Ok(name) = t.find_block_end(graph, edge.dest()) else {
-                continue;
-            };
-            if name.start == name.end {
-                return Ok(Some(true));
-            }
-            let mut buf = vec![0u8; name.end - name.start];
-            let meta = e!(
-                "file name",
-                self.changes.get_file_meta(
-                    |c| t.get_external(&c).ok().map(|h| h.into()),
-                    *name,
-                    &mut buf
-                )
-            )?;
-            return Ok(Some(meta.metadata.is_dir()));
-        }
-        Ok(None)
     }
 
     /// `pending` ordered so each change follows its dependencies; a
@@ -845,8 +1073,8 @@ impl Engine {
         &self,
         txn: &super::Txn,
         channel: &super::Channel,
-        pending: Vec<(Hash, Change)>,
-    ) -> Result<Vec<(Hash, Change)>> {
+        pending: Vec<(Hash, Arc<Change>)>,
+    ) -> Result<Vec<(Hash, Arc<Change>)>> {
         let in_batch: HashSet<Hash> = pending.iter().map(|(h, _)| *h).collect();
         for (hash, change) in &pending {
             for dep in &change.hashed.dependencies {
@@ -1036,6 +1264,48 @@ fn owner<T: GraphTxnT>(
     Ok(found)
 }
 
+/// Whether the inode at `pos` is a directory, from its name's metadata
+/// (`None` for an inode with no name).
+fn inode_meta<T: GraphTxnT>(
+    store: &BatchStore,
+    t: &T,
+    graph: &T::Graph,
+    pos: Position<ChangeId>,
+) -> Result<Option<bool>> {
+    for edge in e!(
+        "graph",
+        pc::pristine::iter_adjacent(
+            t,
+            graph,
+            pos.inode_vertex(),
+            EdgeFlags::FOLDER | EdgeFlags::PARENT,
+            EdgeFlags::all()
+        )
+    )? {
+        let edge = e!("graph", edge)?;
+        if !edge.flag().contains(EdgeFlags::FOLDER | EdgeFlags::PARENT) {
+            continue;
+        }
+        let Ok(name) = t.find_block_end(graph, edge.dest()) else {
+            continue;
+        };
+        if name.start == name.end {
+            return Ok(Some(true));
+        }
+        let mut buf = vec![0u8; name.end - name.start];
+        let meta = e!(
+            "file name",
+            store.get_file_meta(
+                |c| t.get_external(&c).ok().map(|h| h.into()),
+                *name,
+                &mut buf
+            )
+        )?;
+        return Ok(Some(meta.metadata.is_dir()));
+    }
+    Ok(None)
+}
+
 /// The inodes a name vertex names.
 fn name_children<T: GraphTxnT>(
     t: &T,
@@ -1061,8 +1331,8 @@ fn name_children<T: GraphTxnT>(
 
 /// The bytes pijul-core's working-copy output writes for the file whose
 /// inode vertex is `pos` (see [`LineCapture`]).
-fn render<T: TreeTxnT + ChannelTxnT>(
-    changes: &super::ChangeFiles,
+fn render<T: TreeTxnT + ChannelTxnT, C: ChangeStore>(
+    changes: &C,
     txn: &ArcTxn<T>,
     channel: &ChannelRef<T>,
     pos: Position<ChangeId>,
@@ -1073,6 +1343,100 @@ fn render<T: TreeTxnT + ChannelTxnT>(
         pc::output::output_file(changes, txn, channel, pos, &mut out)
     )?;
     Ok(out.text)
+}
+
+/// A file's output, and whether it holds a conflict.
+struct Captured {
+    text: Vec<u8>,
+    conflict: bool,
+}
+
+fn capture<T: TreeTxnT + ChannelTxnT, C: ChangeStore>(
+    changes: &C,
+    txn: &ArcTxn<T>,
+    channel: &ChannelRef<T>,
+    pos: Position<ChangeId>,
+) -> Result<Captured> {
+    let mut out = LineCapture::default();
+    e!(
+        "output file",
+        pc::output::output_file(changes, txn, channel, pos, &mut out)
+    )?;
+    Ok(Captured {
+        conflict: out.conflict,
+        text: out.text,
+    })
+}
+
+/// Whether `path` is one of `dirs` or under one.
+fn under_any(path: &str, dirs: &[&str]) -> bool {
+    dirs.iter().any(|d| {
+        path == *d
+            || (path.len() > d.len() && path.starts_with(d) && path.as_bytes()[d.len()] == b'/')
+    })
+}
+
+/// One output of a batch: a touched file or directory, or (`group`) the
+/// directory of several touched files.
+#[derive(Debug, PartialEq, Eq)]
+struct Prefix {
+    path: String,
+    group: bool,
+}
+
+/// The working copy an apply outputs into. With `only`, files outside it
+/// are neither rendered nor written, nor have their permissions set.
+#[derive(Clone)]
+struct Guarded {
+    wc: WorkingCopy,
+    only: Option<Arc<HashSet<String>>>,
+}
+
+impl Guarded {
+    fn allows(&self, path: &str) -> bool {
+        self.only.as_ref().is_none_or(|o| o.contains(path))
+    }
+}
+
+impl pc::working_copy::WorkingCopyRead for Guarded {
+    type Error = std::io::Error;
+    fn file_metadata(&self, file: &str) -> std::io::Result<pc::pristine::InodeMetadata> {
+        self.wc.file_metadata(file)
+    }
+    fn read_file(&self, file: &str, buffer: &mut Vec<u8>) -> std::io::Result<()> {
+        self.wc.read_file(file, buffer)
+    }
+    fn modified_time(&self, file: &str) -> std::io::Result<std::time::SystemTime> {
+        self.wc.modified_time(file)
+    }
+    fn file_size(&self, file: &str) -> std::io::Result<u64> {
+        self.wc.file_size(file)
+    }
+}
+
+impl pc::working_copy::WorkingCopy for Guarded {
+    fn is_writable(&self, path: &str) -> std::io::Result<bool> {
+        Ok(self.allows(path) && self.wc.is_writable(path)?)
+    }
+    fn create_dir_all(&self, path: &str) -> std::io::Result<()> {
+        self.wc.create_dir_all(path)
+    }
+    fn remove_path(&self, name: &str, rec: bool) -> std::io::Result<()> {
+        self.wc.remove_path(name, rec)
+    }
+    fn rename(&self, former: &str, new: &str) -> std::io::Result<()> {
+        self.wc.rename(former, new)
+    }
+    fn set_permissions(&self, name: &str, permissions: u16) -> std::io::Result<()> {
+        if !self.allows(name) {
+            return Ok(());
+        }
+        self.wc.set_permissions(name, permissions)
+    }
+    type Writer = <WorkingCopy as pc::working_copy::WorkingCopy>::Writer;
+    fn write_file(&self, file: &str, inode: pc::Inode) -> std::io::Result<Self::Writer> {
+        self.wc.write_file(file, inode)
+    }
 }
 
 fn incoming_dir(root: &Path) -> PathBuf {

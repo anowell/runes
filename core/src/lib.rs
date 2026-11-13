@@ -11,6 +11,7 @@ pub mod layout;
 pub mod migrate;
 pub mod model;
 pub mod paths;
+pub mod profile;
 pub mod refs;
 pub mod schema;
 pub mod state;

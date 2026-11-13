@@ -1350,3 +1350,142 @@ fn seeded_replica_fuzz_converges() {
         }
     }
 }
+
+// rn-esd review finding 12: costs proportional to what is transferred.
+
+/// A pull of several runes into a bucket the receiver already has is output
+/// as that bucket once, writing only the touched files: an unrecorded edit
+/// of another rune there is left exactly as it is.
+#[test]
+fn a_pull_into_a_filled_bucket_outputs_the_bucket_once() {
+    let (a, b) = pair("group");
+    let old: Vec<PathBuf> = ["ga001", "ga002", "ga003", "ga004"]
+        .iter()
+        .map(|s| a.new_rune(s, "base"))
+        .collect();
+    pull(&b, &a);
+    let bucket = old[0].parent().unwrap().to_path_buf();
+    // An untouched rune with a draft, and one the batch edits in place.
+    let draft = rune("ga001", "my unrecorded edit");
+    fs::write(b.root.join(&old[0]), &draft).unwrap();
+    a.edit(&old[1], "edited over there");
+    let new: Vec<PathBuf> = ["gb001", "gb002", "gb003", "gb004", "gb005"]
+        .iter()
+        .map(|s| a.new_rune(s, "new"))
+        .collect();
+    let r = pull(&b, &a);
+    assert_eq!(r.outcome.applied.outputs, vec![(bucket, true)]);
+    assert!(r.outcome.applied.drafts_kept.is_empty());
+    assert_eq!(b.read(&old[0]), draft, "the draft is untouched");
+    for p in new.iter().chain([&old[1], &old[2]]) {
+        assert_eq!(b.read(p), a.read(p), "{}", p.display());
+    }
+    assert_eq!(a.changes(), b.changes());
+    // Recording the draft is an ordinary edit: nothing was pulled under it.
+    let lock = b.engine.lock_write().unwrap();
+    b.engine
+        .record(&lock, std::slice::from_ref(&old[0]), &meta("mine"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.engine.recorded_text(&old[0]).unwrap().unwrap(), draft);
+}
+
+/// A kept draft of a new file (an untracked file where a pulled rune
+/// lands) is in the graph but not the tree: a later batch into that bucket
+/// is output file by file, so the draft is neither overwritten nor tracked.
+#[test]
+fn a_kept_new_file_draft_makes_its_bucket_output_file_by_file() {
+    let (a, b) = pair("group-draft");
+    a.new_rune("gc001", "base");
+    pull(&b, &a);
+    let mine = "my own untracked file\n";
+    let x = a.new_rune("gc002", "theirs");
+    fs::write(b.root.join(&x), mine).unwrap();
+    let y = a.new_rune("gc003", "theirs too");
+    let r = pull(&b, &a);
+    assert_eq!(r.outcome.applied.drafts_kept, vec![x.clone()]);
+    assert_eq!(b.read(&x), mine);
+    assert_eq!(b.read(&y), a.read(&y));
+    let w: Vec<PathBuf> = ["gc004", "gc005", "gc006"]
+        .iter()
+        .map(|s| a.new_rune(s, "later"))
+        .collect();
+    let r = pull(&b, &a);
+    assert!(
+        r.outcome.applied.outputs.iter().all(|(_, group)| !group),
+        "{:?}",
+        r.outcome.applied.outputs
+    );
+    assert_eq!(b.read(&x), mine, "the kept draft is untouched");
+    for p in &w {
+        assert_eq!(b.read(p), a.read(p));
+    }
+}
+
+/// Received changes are all parsed and checked before any is saved: one
+/// bad file in a batch leaves no file of the batch behind.
+#[test]
+fn received_changes_are_all_checked_before_any_is_saved() {
+    let (a, b) = pair("recv-batch");
+    a.new_rune("gd001", "one");
+    a.new_rune("gd002", "two");
+    let mut batch = missing_bytes(&a, &b);
+    assert!(batch.len() >= 2);
+    let n = batch.last().unwrap().1.len();
+    batch.last_mut().unwrap().1[n - 3] ^= 0x55;
+    let refs: Vec<(ChangeHash, &[u8])> = batch.iter().map(|(h, v)| (*h, v.as_slice())).collect();
+    assert!(b
+        .engine
+        .receive_changes(&refs, runes_core::engine::Saving::Atomic)
+        .is_err());
+    for (h, _) in &batch {
+        assert!(b.engine.change_size(*h).is_err(), "{h} was saved");
+    }
+}
+
+/// A clone writes change files in place (its store is private until it is
+/// renamed into place): it leaves no temporary file and equals its source.
+#[test]
+fn a_clone_writes_change_files_in_place_and_leaves_no_temporaries() {
+    let (a, _) = pair("clone-direct");
+    for s in ["ge001", "ge002", "ge003"] {
+        a.new_rune(s, "one");
+    }
+    let to = a.root.with_extension("clone");
+    let _ = fs::remove_dir_all(&to);
+    exchange::clone(&to, &mut a.server(), "origin", &ReportConflicts).unwrap();
+    let cloned = Engine::open(&to).unwrap();
+    assert_eq!(cloned.checkout().unwrap(), a.engine.checkout().unwrap());
+    let incoming = to.join(".pijul").join("runes-incoming");
+    let left: Vec<_> = fs::read_dir(&incoming)
+        .map(|d| d.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
+    for h in a.changes() {
+        assert_eq!(
+            cloned.change_bytes(h).unwrap(),
+            a.engine.change_bytes(h).unwrap()
+        );
+    }
+    drop(cloned);
+    let _ = fs::remove_dir_all(&to);
+}
+
+/// The signatures of a pulled batch are judged on the files the apply
+/// read: an invalid one is reported by a pull as by a push.
+#[test]
+fn a_pull_reports_invalid_signatures() {
+    use runes_core::authorship::sshsig::{self, SecretKey};
+    let (a, b) = pair("pull-sigs");
+    pull(&b, &a);
+    a.new_rune("gf001", "one");
+    let h = *a.engine.change_set().unwrap().last().unwrap();
+    let lock = a.engine.lock_write().unwrap();
+    let other = SecretKey::from_seed(&[3; 32]);
+    let sig = sshsig::sign(&other, sshsig::NAMESPACE, &h.to_bytes());
+    a.engine.set_signature(&lock, h, Some(&sig)).unwrap();
+    drop(lock);
+    let r = pull(&b, &a);
+    assert_eq!(r.outcome.signatures.len(), 1, "{:?}", r.outcome.signatures);
+    assert_eq!(r.outcome.signatures[0].0, h);
+}

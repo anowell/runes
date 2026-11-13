@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+mod batch_store;
 pub mod diff;
 pub use diff::{DiffHunk, DiffLine, FileDiff};
 mod feed;
@@ -50,7 +51,7 @@ mod exchange;
 mod signatures;
 pub mod store_paths;
 pub use change_file::MAX_CHANGE_BYTES;
-pub use exchange::{is_state, process_alive, Applied, LogPage, Received};
+pub use exchange::{is_state, process_alive, Applied, LogPage, Received, Saving};
 pub use signatures::{change_file_authors, verify_change_file, Invalid, KnownKeys, Verdict};
 
 /// The engine pinned by this build (rn-j5m). Benchmark fixtures are cached
@@ -652,6 +653,8 @@ struct LineCapture {
     /// (byte offset where a vertex's bytes start, its change).
     starts: Vec<(usize, ChangeId)>,
     new_line: bool,
+    /// Whether a conflict marker was written.
+    conflict: bool,
 }
 
 impl Default for LineCapture {
@@ -660,6 +663,7 @@ impl Default for LineCapture {
             text: Vec::new(),
             starts: Vec::new(),
             new_line: true,
+            conflict: false,
         }
     }
 }
@@ -691,6 +695,7 @@ impl VertexBuffer for LineCapture {
         sides: Option<(&C, &[&Hash])>,
     ) -> std::result::Result<(), std::io::Error> {
         use std::io::Write;
+        self.conflict = true;
         if !self.new_line {
             self.text.push(b'\n');
         }

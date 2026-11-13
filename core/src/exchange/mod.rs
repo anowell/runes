@@ -18,8 +18,8 @@ pub mod wire;
 use crate::authorship::keys::load_claims;
 use crate::authorship::sshsig::SecretKey;
 use crate::engine::{
-    is_state, Applied, ChangeHash, Engine, KnownKeys, LogPage, LogPosition, StoreId, Verdict,
-    WriteLock,
+    is_state, Applied, ChangeHash, Engine, KnownKeys, LogPage, LogPosition, Saving, StoreId,
+    Verdict, WriteLock,
 };
 
 /// A state the peer sent, checked before it is kept or sent back.
@@ -119,9 +119,11 @@ pub fn receive_batch(
 ) -> Result<ApplyOutcome> {
     let mut saved = Vec::new();
     let result = (|| {
-        for (hash, bytes) in changes {
-            if engine.receive_change(*hash, bytes)?.saved {
-                saved.push(*hash);
+        let batch: Vec<(ChangeHash, &[u8])> =
+            changes.iter().map(|(h, b)| (*h, b.as_slice())).collect();
+        for r in engine.receive_changes(&batch, Saving::Atomic)? {
+            if r.saved {
+                saved.push(r.hash);
             }
         }
         let hashes: Vec<ChangeHash> = changes.iter().map(|(h, _)| *h).collect();
@@ -144,13 +146,16 @@ pub fn apply_batch(
 ) -> Result<ApplyOutcome> {
     let lock = engine.lock_write()?;
     let applied = engine.apply_received(&lock, hashes)?;
+    let mut clock = crate::profile::clock();
     let conflicts = if applied.applied.is_empty() {
         Vec::new()
     } else {
         hook.after_apply(engine, &lock, &applied)?
     };
+    clock.lap("batch.hook");
     drop(lock);
-    let signatures = signature_problems(engine, &applied.applied)?;
+    let signatures = signature_problems_of(engine, &applied)?;
+    clock.lap("batch.signatures");
     Ok(ApplyOutcome {
         applied,
         conflicts,
@@ -177,6 +182,30 @@ pub fn signature_problems(
     let mut out = Vec::new();
     for h in hashes {
         if let Verdict::Invalid(why) = engine.verify(*h, &known)? {
+            out.push((*h, why.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+/// [`signature_problems`] of an applied batch, judged on the change files
+/// the apply already read and checked against their hashes (rn-esd review
+/// finding 12: not read and parsed a second time).
+fn signature_problems_of(engine: &Engine, applied: &Applied) -> Result<Vec<(ChangeHash, String)>> {
+    if applied.applied.is_empty() {
+        return Ok(Vec::new());
+    }
+    let known: KnownKeys = load_claims(engine, &Default::default())
+        .into_iter()
+        .map(|(k, c)| (k, c.person))
+        .collect();
+    let mut out = Vec::new();
+    for h in &applied.applied {
+        let verdict = match applied.parsed(*h) {
+            Some(change) => engine.verdict_of(*h, change, &known)?,
+            None => engine.verify(*h, &known)?,
+        };
+        if let Verdict::Invalid(why) = verdict {
             out.push((*h, why.to_string()));
         }
     }
@@ -437,6 +466,16 @@ pub fn pull(
     remote: &str,
     hook: &dyn PostApply,
 ) -> Result<PullReport> {
+    pull_saving(engine, peer, remote, hook, Saving::Atomic)
+}
+
+fn pull_saving(
+    engine: &Engine,
+    peer: &mut dyn Peer,
+    remote: &str,
+    hook: &dyn PostApply,
+    saving: Saving,
+) -> Result<PullReport> {
     let root = engine.root().to_path_buf();
     let mut hints = Hints::load(&root, remote);
     engine.sweep_incoming()?;
@@ -489,16 +528,21 @@ pub fn pull(
     if !missing.iter().all(|h| seen.insert(*h)) {
         return Err(Error::new("exchange: the peer's log lists a change twice"));
     }
+    let mut clock = crate::profile::clock();
+    clock.lap("pull.log");
     for chunk in missing.chunks(GET_BATCH) {
-        let bytes = peer.get(chunk)?;
+        let bytes = crate::profile::time("pull.get", || peer.get(chunk))?;
         if bytes.len() != chunk.len() {
             return Err(Error::new(
                 "exchange: the peer sent the wrong number of changes",
             ));
         }
-        for (hash, bytes) in chunk.iter().zip(bytes) {
-            engine.receive_change(*hash, &bytes)?;
-        }
+        let batch: Vec<(ChangeHash, &[u8])> = chunk
+            .iter()
+            .zip(&bytes)
+            .map(|(h, b)| (*h, b.as_slice()))
+            .collect();
+        engine.receive_changes(&batch, saving)?;
     }
     peer.bye()?;
     let outcome = if missing.is_empty() {
@@ -508,6 +552,7 @@ pub fn pull(
     };
     hints.pulled = Some(end_state);
     hints.save(&root, remote)?;
+    crate::profile::dump();
     Ok(PullReport {
         fetched: missing.len(),
         repaired,
@@ -636,6 +681,7 @@ pub fn push(
     }
     flush(&mut batch, &mut report, peer)?;
     peer.bye()?;
+    crate::profile::dump();
     report.conflicts.sort();
     report.conflicts.dedup();
     hints.pushed = Some((end, report.state.clone()));
@@ -686,7 +732,7 @@ pub fn clone(
         fs::remove_dir_all(&partial)?;
     }
     let built = Engine::init_with_id(&partial, &id).and_then(|engine| {
-        let report = pull(&engine, peer, remote, hook)?;
+        let report = pull_saving(&engine, peer, remote, hook, Saving::Building)?;
         drop(engine);
         if root.exists() {
             fs::remove_dir(root)?;

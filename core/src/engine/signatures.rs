@@ -260,6 +260,17 @@ impl Engine {
     }
 
     /// Verify change `hash` of this store.
+    /// [`Engine::verify`] of `change`, the parsed file of `hash` (checked
+    /// against its hash when it was read).
+    pub(crate) fn verdict_of(
+        &self,
+        hash: ChangeHash,
+        change: &Change,
+        known: &KnownKeys,
+    ) -> Result<Verdict> {
+        Ok(verdict(change, &hash.0, known, self.store_id()?.epoch_year))
+    }
+
     pub fn verify(&self, hash: ChangeHash, known: &KnownKeys) -> Result<Verdict> {
         let epoch_year = self.store_id()?.epoch_year;
         verify_change_file(&self.change_file(hash), hash, known, epoch_year)
