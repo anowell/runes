@@ -128,6 +128,9 @@ runes new "Use SQLite for the index" --kind decision --status closed:accepted
 runes edit proj-a3xk7 --status closed
 runes edit proj-a3xk7 --label urgent --assignee alice
 
+# Same field edits on many runes, recorded in one commit
+runes edit proj-a3x proj-b7k proj-c2m --label q3
+
 # Edit body in $EDITOR
 runes edit proj-a3xk7 -e
 

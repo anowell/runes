@@ -96,8 +96,16 @@ target "commit.one" tier="smoke-1m" p95-ms=80 gate=#false owner="rn-6at"
 // rn-eg2: measured p95 22.9-38.5ms under load; gated at its 50ms cap.
 target "move.rewrite-refs" tier="standard" p95-ms=50 gate=#true owner="rn-eg2"
 target "comment.one" tier="standard" gate=#false owner="rn-ghj"
-target "fold.one" tier="standard" p95-ms=20 gate=#false owner="rn-ghj"
-target "bulk.1000" tier="standard" p95-ms=1000 gate=#false owner="rn-ghj"
+// rn-ghj, plan targets at standard (three runs, load 11-19; p95):
+// fold.one 13.2/13.2/40.6ms (the 40.6 at load ~19); apply.place-new
+// 3.2/3.7/3.7ms. bulk.1000 MISSES the plan's 1s: p95 2753/3031/3873ms, p50
+// 1427-1760ms (one transaction, one commit; the record and index catch-up
+// take ~650ms, writing and reading 1000 files the rest). Left gated at the
+// plan value, so the standard tier fails until the in-memory bulk channel
+// (rn-idn) lands. fold.detect-1000 is not built.
+target "fold.one" tier="standard" p95-ms=20 gate=#true owner="rn-ghj"
+target "apply.place-new" tier="standard" p95-ms=20 gate=#true owner="rn-ghj"
+target "bulk.1000" tier="standard" p95-ms=1000 gate=#true owner="rn-ghj"
 target "merge.comment-resolve" tier="standard" p95-ms=20 gate=#false owner="rn-zzo"
 // rn-zzo: `merge::resolve` in process on one rune with 300 changes, after two
 // concurrent comments / field edits (benches/src/merge.rs); store-size
@@ -109,13 +117,15 @@ target "merge.field-resolve" tier="small" p95-ms=31 gate=#true owner="rn-zzo"
 // rn-ghj: merge on save, `merge::save` in process on the same 300-change
 // rune, after one change another writer recorded meanwhile
 // (benches/src/merge.rs). The plan names no target for these, so they are
-// PROPOSED, SET AFTER MEASURING: one small-tier run at load ~12 measured
-// p50/p95 clean 32.7/155.4ms, conflict 186.1/332.7ms (the escalation report
-// replays the file's history), fold.one 34.3/36.0ms; gated at p95 + 50%.
-// fold.one misses the plan's 20ms (standard, ungated above); see rn-ghj.
-target "commit.merge-clean" tier="small" p95-ms=235 gate=#true owner="rn-ghj"
+// PROPOSED, SET AFTER MEASURING. fold.one is `merge::apply_incoming` of one
+// comment onto a rune holding a draft (benches/src/incoming.rs). Four
+// small-tier runs at load 11-23, p95: clean 43.3-51.0ms, conflict
+// 197.7-377.6ms (the escalation report replays the file's history),
+// fold.one 10.0-20.4ms. Gated at the worst p95 + 50%, rounded up, but no
+// looser than first proposed (235/500/55ms): conflict stays at 500ms.
+target "commit.merge-clean" tier="small" p95-ms=80 gate=#true owner="rn-ghj"
 target "commit.merge-conflict" tier="small" p95-ms=500 gate=#true owner="rn-ghj"
-target "fold.one" tier="small" p95-ms=55 gate=#true owner="rn-ghj"
+target "fold.one" tier="small" p95-ms=31 gate=#true owner="rn-ghj"
 target "sync.noop" tier="standard" p95-ms=50 gate=#false owner="rn-esd"
 target "pull.100" tier="standard" gate=#false owner="rn-esd"
 target "push.100" tier="standard" gate=#false owner="rn-esd"

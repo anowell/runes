@@ -104,6 +104,52 @@ Tests: `core/tests/save.rs`; `cli/tests/merge_on_save.rs`
 `draft_id_taken_meanwhile_is_reassigned`,
 `concurrent_mixed_writers_lose_nothing`).
 
+Commands that remove or move a file (`archive`, `delete`, `restore`,
+`move`) follow the same draft rule: they record their own edit on the
+recorded text and never record a draft that is not theirs; the draft is
+folded on top. A moved rune's draft is folded at its new path (backed up
+in the drafts directory first). Tests: `archive_keeps_unrecorded_draft`,
+`delete_keeps_unrecorded_draft`, `restore_keeps_unrecorded_draft`,
+`move_carries_unrecorded_draft`.
+
+`runes edit` takes several ids: one change per rune, all recorded in one
+transaction and one commit (`bulk_edit_one_transaction`). A rune holding a
+draft is saved on its own, under the rule above.
+
+### Incoming changes (rn-ghj)
+
+`merge::apply_incoming(engine, lock, hashes)` applies changes from
+elsewhere and updates the working copy. Exchanges that apply changes
+themselves call `merge::after_apply(engine, lock, applied)` once per batch,
+after the changes are on the channel and before anything is recorded; a
+second call on the same batch folds drafts again.
+
+- **Placement.** Files the changes touched are found from their hunks. A
+  new or moved file is written at the path Pijul's tree gives its vertex,
+  without a full output of the store; deletions remove the file. A file
+  whose name is in conflict (two alive names) is not placed and is listed
+  in `Incoming::unplaced`. `direct_placement_matches_full_output` checks
+  the result against Pijul's own output for adds, moves, deletes and a new
+  bucket directory.
+- **Drafts.** A touched file whose disk text differs from what was recorded
+  before the batch is a draft: it is folded onto the new recorded state as
+  on save (the draft comment orders last; a prose overlap leaves markers in
+  the draft only) and listed in `Incoming::folded`. A draft of a file the
+  batch deletes is kept on disk, untracked, in `Incoming::orphaned`. Files
+  the batch did not touch are not read or written.
+- **Crashes.** Before applying, a marker (`.pijul/runes-incoming`) records
+  the log position; every file write is planned into
+  `.pijul/runes-incoming.plan` before any is made. The next write lock
+  finishes or rolls back a batch a crash interrupted
+  (`fold_kill9_leaves_draft_unrecorded`, `fold_is_atomic_on_error`).
+- **Amended changes are refused.** A change that replaces earlier changes
+  (Pijul's `replaces` chain) is rejected before it is applied, with nothing
+  written: rewriting history would let a replica drop a change another
+  already merged on. A fixed change is a new change on top
+  (`amended_change_policy`; the replica fuzz attempts one every 12th op).
+
+Tests: `core/tests/incoming.rs`.
+
 ## The ladder
 
 Where the rules pick a winner among concurrent changes:
