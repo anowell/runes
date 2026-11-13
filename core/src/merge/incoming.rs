@@ -680,7 +680,7 @@ fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
         .filter(|t| !t.dir)
         .filter_map(|t| t.new.as_ref().map(|p| (PathBuf::from(p), t.v)))
         .collect();
-    resolve_vertices(engine, &files, &mut plan.out.report)?;
+    resolve_vertices(engine, &files, &mut plan.out.report, false)?;
     raw::raw_crash_point("incoming-after-resolve");
     let _ = lock;
     // The new texts.

@@ -372,7 +372,7 @@ pub(super) fn preview(
             txn.write()
                 .apply_change_rec(engine.raw_changes(), &mut *fork.write(), &h)
         )?;
-        resolve_file(&view, path, v0, &mut report)?;
+        resolve_file(&view, path, v0, &mut report, false)?;
     }
     let recorded = view.text(v0)?;
     let mut temporary = Vec::new();
@@ -385,7 +385,7 @@ pub(super) fn preview(
             txn.write()
                 .apply_change_rec(engine.raw_changes(), &mut *fork.write(), &t)
         )?;
-        let (_, stuck) = resolve_file(&view, path, v0, &mut report)?;
+        let (_, stuck) = resolve_file(&view, path, v0, &mut report, false)?;
         temporary.extend(
             report.resolutions[before..]
                 .iter()

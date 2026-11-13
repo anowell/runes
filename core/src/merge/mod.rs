@@ -18,6 +18,7 @@
 //! Like the engine, this module names `pijul_core`: it reads the graph and
 //! builds changes, which the engine's typed API does not expose.
 
+mod authority;
 mod build;
 mod comments;
 mod fields;
@@ -44,6 +45,7 @@ use pijul_core as pc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+pub use authority::Superseded;
 pub use comments::comments_heading;
 pub(crate) use incoming::{abandon_apply, begin_apply, refuse_if_amended};
 pub use incoming::{after_apply, apply_incoming, repair, Incoming};
@@ -206,6 +208,9 @@ pub enum ResolutionKind {
     Comments,
     /// `.mailmap` lines merged as a set (docs/merge-protocol.md, The mailmap).
     Mailmap,
+    /// Built only by the authority ([`resolve_as_authority`]): prose,
+    /// title, first comments, deletion conflicts.
+    Authority,
 }
 
 /// A resolution change built and applied by [`resolve`].
@@ -255,6 +260,8 @@ pub struct Report {
     /// Rune ids held by more than one file, with the files (never re-IDed
     /// automatically, rn-4wp decision 3).
     pub duplicate_ids: Vec<(String, Vec<PathBuf>)>,
+    /// Text an authority resolution removed: (file, resolution, what).
+    pub superseded: Vec<(PathBuf, ChangeHash, Superseded)>,
 }
 
 impl Report {
@@ -277,7 +284,32 @@ impl Report {
 /// pass current tracked names: a rune renamed concurrently to two names can
 /// be output under the other one by a later apply. Repeating it changes nothing: resolutions are a function of the changes
 /// the store holds.
-pub fn resolve(engine: &Engine, _lock: &WriteLock, paths: &[PathBuf]) -> Result<Report> {
+pub fn resolve(engine: &Engine, lock: &WriteLock, paths: &[PathBuf]) -> Result<Report> {
+    resolve_with(engine, lock, paths, false)
+}
+
+/// [`resolve`] as the store's authority (the hub, after it applied a
+/// push): the deterministic resolvers first, then the authority rules for
+/// what they leave (docs/merge-protocol.md, "Authority resolutions"): two
+/// edits to one prose block or title (the later side stays), two first
+/// comments (both stay), deletion conflicts (per line, the later of the
+/// deletion and the edit keeping it). The text a resolution removes is
+/// listed in [`Report::superseded`]. Only one replica of a store may call
+/// this: two authorities resolving concurrently would conflict again.
+pub fn resolve_as_authority(
+    engine: &Engine,
+    lock: &WriteLock,
+    paths: &[PathBuf],
+) -> Result<Report> {
+    resolve_with(engine, lock, paths, true)
+}
+
+fn resolve_with(
+    engine: &Engine,
+    _lock: &WriteLock,
+    paths: &[PathBuf],
+    authority: bool,
+) -> Result<Report> {
     let mut report = Report::default();
     let paths: BTreeSet<PathBuf> = paths.iter().cloned().collect();
     let mut files = Vec::new();
@@ -289,7 +321,7 @@ pub fn resolve(engine: &Engine, _lock: &WriteLock, paths: &[PathBuf]) -> Result<
             }
         }
     }
-    let writes = resolve_vertices(engine, &files, &mut report)?;
+    let writes = resolve_vertices(engine, &files, &mut report, authority)?;
     for (path, before, after) in writes {
         let full = engine.root().join(&path);
         match std::fs::read(&full) {
@@ -321,6 +353,7 @@ pub(crate) fn resolve_vertices(
     engine: &Engine,
     files: &[(PathBuf, Position<pc::ChangeId>)],
     report: &mut Report,
+    authority: bool,
 ) -> Result<Vec<(PathBuf, String, String)>> {
     let mut writes: Vec<(PathBuf, String, String)> = Vec::new();
     let mut to_report: Vec<(PathBuf, Position<pc::ChangeId>, BTreeMap<Area, String>)> = Vec::new();
@@ -333,7 +366,7 @@ pub(crate) fn resolve_vertices(
                 continue;
             }
             let before = view.text(*v0)?;
-            let (built, stuck) = resolve_file(&view, path, *v0, report)?;
+            let (built, stuck) = resolve_file(&view, path, *v0, report, authority)?;
             to_report.push((path.clone(), *v0, stuck));
             if !built.is_empty() {
                 changed = true;
@@ -411,7 +444,13 @@ fn settle(view: &View, path: &Path, file: &FileRef, pending: Pass) -> Result<Pas
     }
 }
 
-fn pass(view: &View, path: &Path, file: &FileRef, apply_built: bool) -> Result<Pass> {
+fn pass(
+    view: &View,
+    path: &Path,
+    file: &FileRef,
+    apply_built: bool,
+    authority: bool,
+) -> Result<Pass> {
     let hist = History::read(view, file)?;
     let items = view.items(file.v0)?;
     let mut stuck = BTreeMap::new();
@@ -443,6 +482,16 @@ fn pass(view: &View, path: &Path, file: &FileRef, apply_built: bool) -> Result<P
         }
         Outcome::Nothing => {}
     }
+    // The authority settles what the deterministic resolvers leave, apart
+    // from a frontmatter they escalate.
+    if authority
+        && !stuck.contains_key(&Area::Frontmatter)
+        && crate::layout::path_id(path).is_some()
+    {
+        if let Outcome::Built(b, _) = authority::build(view, file, &hist, &items)? {
+            return done(ResolutionKind::Authority, b, None);
+        }
+    }
     Ok(Pass::Stuck(stuck))
 }
 
@@ -450,11 +499,17 @@ fn pass(view: &View, path: &Path, file: &FileRef, apply_built: bool) -> Result<P
 /// touching it and what they depend on, in [`replay::order`]), so what is
 /// built depends on the set of changes alone. A resolution built is saved
 /// and checked on the replay, then applied to `view`'s channel.
-fn canonical_pass(view: &View, path: &Path, file: &FileRef, order: &[Hash]) -> Result<Pass> {
+fn canonical_pass(
+    view: &View,
+    path: &Path,
+    file: &FileRef,
+    order: &[Hash],
+    authority: bool,
+) -> Result<Pass> {
     let scratch = replay::channel(view.changes, view.txn, replay::BUILD_CHANNEL, order)?;
     let out = {
         let canon = View::new(view.changes, view.txn, &scratch);
-        pass(&canon, path, file, true)
+        pass(&canon, path, file, true, authority)
     };
     replay::drop(view.txn, replay::BUILD_CHANNEL, scratch)?;
     if let Ok(Pass::Built(_, h)) = &out {
@@ -473,6 +528,7 @@ fn resolve_file(
     path: &Path,
     v0: Position<pc::ChangeId>,
     report: &mut Report,
+    authority: bool,
 ) -> Result<(Vec<Hash>, BTreeMap<Area, String>)> {
     let file = FileRef::new(view, v0)?;
     let id = crate::layout::path_id(path);
@@ -496,7 +552,7 @@ fn resolve_file(
         // order, its drawing is the replay's. Otherwise its drawing decides
         // only whether there is work: when the resolvers find nothing in
         // it, no replay is made.
-        let probe = pass(view, path, &file, false)?;
+        let probe = pass(view, path, &file, false, authority)?;
         if matches!(&probe, Pass::Stuck(s) if s.is_empty()) {
             return Ok((built, BTreeMap::new()));
         }
@@ -505,10 +561,18 @@ fn resolve_file(
         let step = if replay::applied_in_order(view, &order, &touching)? {
             settle(view, path, &file, probe)?
         } else {
-            canonical_pass(view, path, &file, &order)?
+            canonical_pass(view, path, &file, &order, authority)?
         };
         match step {
             Pass::Built(kind, h) => {
+                if kind == ResolutionKind::Authority {
+                    let c = view.change(&h)?;
+                    for s in authority::superseded(view, &c)? {
+                        report
+                            .superseded
+                            .push((path.to_path_buf(), raw::change_hash(h), s));
+                    }
+                }
                 report.resolutions.push(Resolution {
                     path: path.to_path_buf(),
                     kind,
@@ -961,6 +1025,7 @@ fn rebuild_resolution(
         fields::KIND => fields::build(&view, &file, &hist, &items)?,
         comments::KIND => comments::build(&view, &file, &hist, &items)?,
         mailmap::KIND => mailmap::build(&view, &file, &hist, &items)?,
+        authority::KIND => authority::build(&view, &file, &hist, &items)?,
         _ => return Err(Error::new(format!("unknown resolution kind {kind}"))),
     };
     // Dropped uncommitted: the scratch channel never existed.
@@ -969,4 +1034,23 @@ fn rebuild_resolution(
         Outcome::Nothing => Err(Error::new("its inputs leave nothing to resolve")),
         Outcome::Escalate(why) => Err(Error::new(format!("its inputs escalate: {why}"))),
     }
+}
+
+/// The text authority resolution `change` removed, by the change that
+/// wrote it (docs/merge-protocol.md, "Authority resolutions"); empty for
+/// any other change. Read from the change alone, so every replica holding
+/// it gives the same record.
+pub fn superseded(engine: &Engine, change: ChangeHash) -> Result<Vec<Superseded>> {
+    let c = e!(
+        "read change",
+        engine.raw_changes().get_change(&raw::pijul_hash(change))
+    )?;
+    if !history::is_runes_author(&c)
+        || build::parse_message(&c.header.message).is_none_or(|(k, _)| k != authority::KIND)
+    {
+        return Ok(Vec::new());
+    }
+    let (txn, channel): (RawTxn, RawChannel) = engine.raw_txn()?;
+    let view = View::new(engine.raw_changes(), &txn, &channel);
+    authority::superseded(&view, &c)
 }

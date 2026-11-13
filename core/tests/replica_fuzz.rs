@@ -116,6 +116,10 @@ struct Config {
     replicas: Option<usize>,
     steps: usize,
     file_deletes: bool,
+    /// One authority (replica 0, the hub) and clients that only sync with
+    /// it; the hub settles what the clients' resolvers leave
+    /// (`merge::resolve_as_authority`), and nobody resolves by hand.
+    authority: bool,
 }
 
 impl Config {
@@ -138,6 +142,7 @@ impl Config {
             steps: var("RUNES_FUZZ_STEPS")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(40),
+            authority: var("RUNES_FUZZ_TOPOLOGY").is_some_and(|t| t == "authority"),
         }
     }
 }
@@ -260,6 +265,28 @@ fn rune_text(id: &str, comments: bool) -> String {
     t
 }
 
+/// A rune with no comment section yet (the authority topology's runes
+/// without a first comment).
+fn rune_text_bare(id: &str) -> String {
+    rune_text(id, false).replace("\n## Comments\n", "")
+}
+
+/// Append a comment as `runes comment` does: under `## Comments`, made
+/// when the rune has none.
+fn add_comment(text: &str, body: &str) -> String {
+    if merge::comments_heading(text.lines()).is_some() {
+        comment(text, body)
+    } else {
+        format!("{}\n\n## Comments\n\n{body}\n", text.trim_end())
+    }
+}
+
+/// Replace the `# ` title line.
+fn retitle(text: &str, tag: &str) -> Option<String> {
+    let line = text.lines().find(|l| l.starts_with("# "))?;
+    Some(text.replacen(&format!("{line}\n"), &format!("# Title by {tag}\n"), 1))
+}
+
 /// `runes delete` of a committed rune: `archived #true` and `deleted #true`.
 fn tombstone(text: &str) -> String {
     let mut t = text.to_string();
@@ -346,9 +373,14 @@ fn person_resolves(text: &str, policy: usize) -> String {
 }
 
 /// Rewrite, split, insert, remove or extend one description paragraph.
-fn prose_edit(text: &str, rng: &mut Rng, tag: &str) -> Option<String> {
+/// `bare`: the rune may have no comment section (authority topology).
+fn prose_edit(text: &str, rng: &mut Rng, tag: &str, bare: bool) -> Option<String> {
     let (head, rest) = text.split_once("## Description\n\n")?;
-    let i = rest.find("\n## Comments")?;
+    let i = match rest.find("\n## Comments") {
+        Some(i) => i,
+        None if bare => rest.len(),
+        None => return None,
+    };
     let (desc, tail) = (&rest[..i], &rest[i..]);
     let mut paras: Vec<String> = desc
         .trim_end_matches('\n')
@@ -546,10 +578,15 @@ struct Trial {
     opn: usize,
     /// Delete runes by deleting their file (else by tombstone).
     file_deletes: bool,
+    /// The authority replica (authority topology), else every replica
+    /// pulls from every other.
+    hub: Option<usize>,
+    /// Files the hub resolved as the authority.
+    authority_resolved: BTreeSet<String>,
 }
 
 impl Trial {
-    fn new(seed: u64, k: usize, file_deletes: bool) -> Res<Self> {
+    fn new(seed: u64, k: usize, file_deletes: bool, authority: bool) -> Res<Self> {
         let mut t = Self {
             rng: Rng::new(seed),
             seed,
@@ -568,6 +605,8 @@ impl Trial {
             step: 0,
             opn: 0,
             file_deletes,
+            hub: authority.then_some(0),
+            authority_resolved: BTreeSet::new(),
         };
         for n in 0..2 {
             let with_comment = t.rng.chance(70);
@@ -575,7 +614,11 @@ impl Trial {
                 t.comments
                     .push((format!("rn-b{n}"), "first comment".to_string()));
             }
-            let text = rune_text(&format!("rn-b{n}"), with_comment);
+            let text = if authority && !with_comment {
+                rune_text_bare(&format!("rn-b{n}"))
+            } else {
+                rune_text(&format!("rn-b{n}"), with_comment)
+            };
             t.record(
                 0,
                 &format!("rn/0bc/b{n}--base-{n}.md"),
@@ -650,9 +693,16 @@ impl Trial {
     }
 
     fn resolve(&mut self, r: usize, paths: &[PathBuf]) -> Res<merge::Report> {
+        if self.hub == Some(r) {
+            self.hub_shapes(r, paths)?;
+        }
         let e = self.engine(r);
         let lock = e.lock_write().map_err(err("lock"))?;
-        let rep = merge::resolve(e, &lock, paths).map_err(err("resolve"))?;
+        let rep = if self.hub == Some(r) {
+            merge::resolve_as_authority(e, &lock, paths).map_err(err("authority resolve"))?
+        } else {
+            merge::resolve(e, &lock, paths).map_err(err("resolve"))?
+        };
         if std::env::var("RUNES_FUZZ_TRACE").is_ok() && !rep.is_quiet() {
             eprintln!("=== r{r} resolve {paths:?}: {rep:#?}");
         }
@@ -661,9 +711,61 @@ impl Trial {
                 merge::ResolutionKind::Fields => "field_resolutions",
                 merge::ResolutionKind::Comments => "comment_resolutions",
                 merge::ResolutionKind::Mailmap => "mailmap_resolutions",
+                merge::ResolutionKind::Authority => "authority_resolutions",
             });
         }
+        let superseded = rep.superseded.len() as u64;
+        *self.stats.entry("superseded_texts").or_default() += superseded;
+        for res in &rep.resolutions {
+            if res.kind == merge::ResolutionKind::Authority {
+                self.authority_resolved
+                    .insert(file_key(&res.path.to_string_lossy()));
+            }
+        }
         Ok(rep)
+    }
+
+    /// What the hub is about to settle, counted by shape (stats only).
+    fn hub_shapes(&mut self, r: usize, paths: &[PathBuf]) -> Res<()> {
+        for p in paths {
+            let Ok(text) = std::fs::read_to_string(self.rs[r].root.join(p)) else {
+                continue;
+            };
+            if !has_markers(&text) {
+                continue;
+            }
+            self.stat("hub_conflicted_files");
+            let kinds =
+                testing::conflict_kinds(self.engine(r), p).map_err(err("conflict kinds"))?;
+            if kinds.contains(&0) {
+                self.stat("hub_order_conflicts");
+            }
+            if kinds.contains(&1) {
+                self.stat("hub_deletion_conflicts");
+            }
+            if kinds.contains(&2) {
+                self.stat("hub_cycle_conflicts");
+            }
+            let (_, inside) = fuzz_classify::split_conflicts(&text);
+            if inside.iter().any(|l| l.starts_with("# ")) {
+                self.stat("hub_title_conflicts");
+            }
+            if inside.iter().filter(|l| *l == "## Comments").count() >= 2 {
+                self.stat("hub_first_comment_conflicts");
+            }
+            if inside.iter().any(|l| l.contains(" comment ")) {
+                self.stat("hub_conflicts_holding_comments");
+            }
+            if self
+                .authority_resolved
+                .contains(&file_key(&p.to_string_lossy()))
+            {
+                // A conflict again after an earlier authority resolution of
+                // the file (a client edit raced it).
+                self.stat("hub_conflicts_after_a_resolution");
+            }
+        }
+        Ok(())
     }
 
     fn flush(&mut self, r: usize) -> Res<()> {
@@ -727,6 +829,24 @@ impl Trial {
         Ok(moved)
     }
 
+    /// Client `c` pushes to the hub: the hub applies what it lacks and
+    /// resolves at once, as the authority. The hub is then never left in
+    /// a conflict (outside a frontmatter the field resolver escalates).
+    fn push(&mut self, c: usize) -> Res<usize> {
+        let hub = self.hub.expect("authority topology");
+        let moved = self.pull(hub, c, true)?;
+        let rounds = self.stats.entry("authority_rounds").or_default();
+        *rounds += u64::from(moved > 0);
+        for (path, text) in checkout(&self.rs[hub])? {
+            if has_markers(&text) {
+                return Err(format!(
+                    "the hub is left in a conflict after resolving {path}:\n{text}"
+                ));
+            }
+        }
+        Ok(moved)
+    }
+
     fn op(&mut self, r: usize) -> Res<()> {
         if self.rng.chance(90) {
             self.flush(r)?;
@@ -754,7 +874,11 @@ impl Trial {
                 self.comments
                     .push((format!("rn-{name}"), "first comment".to_string()));
             }
-            let text = rune_text(&format!("rn-{name}"), with_comment);
+            let text = if self.hub.is_some() && !with_comment {
+                rune_text_bare(&format!("rn-{name}"))
+            } else {
+                rune_text(&format!("rn-{name}"), with_comment)
+            };
             self.record(r, &path, &text, &who, secs)?;
             self.stat("new_runes");
             self.log.push(format!("{}: r{r} new {path}", self.step));
@@ -771,6 +895,11 @@ impl Trial {
             // A postponed resolution: `runes` resolves before an edit.
             self.flush(r)?;
             text = std::fs::read_to_string(self.rs[r].root.join(&path)).map_err(err("read"))?;
+        }
+        if has_markers(&text) && self.hub.is_some() {
+            // A client never resolves: the rune waits for the hub.
+            self.stat("awaiting_hub");
+            return Ok(());
         }
         if has_markers(&text) {
             if markers_outside_prose(&text)
@@ -882,7 +1011,7 @@ impl Trial {
                 let mut now = text;
                 for c in 0..n {
                     let body = format!("{tag} comment {c}");
-                    now = comment(&now, &body);
+                    now = add_comment(&now, &body);
                     self.record(r, &path, &now, &who, secs + c as i64)?;
                     self.comments.push((id.clone(), body));
                 }
@@ -891,7 +1020,14 @@ impl Trial {
                     .push(format!("{}: r{r} {n} comment(s) on {path}", self.step));
                 return Ok(());
             }
-            _ => match prose_edit(&text, &mut self.rng, &tag) {
+            _ if self.hub.is_some() && self.rng.chance(30) => {
+                self.stat("retitles");
+                match retitle(&text, &tag) {
+                    Some(t) => t,
+                    None => return Ok(()),
+                }
+            }
+            _ => match prose_edit(&text, &mut self.rng, &tag, self.hub.is_some()) {
                 Some(t) => t,
                 None => return Ok(()),
             },
@@ -1052,6 +1188,22 @@ impl Trial {
         let k = self.rs.len();
         for step in 0..steps {
             self.step = step as i64;
+            if self.hub.is_some() {
+                // Clients 1..k edit; a client syncs with the hub (push,
+                // pull or both).
+                let c = 1 + self.rng.below(k - 1);
+                if self.rng.chance(55) {
+                    self.op(c)?;
+                } else {
+                    match self.rng.below(3) {
+                        0 => self.push(c)?,
+                        1 => self.pull(c, 0, false)?,
+                        _ => self.push(c)? + self.pull(c, 0, false)?,
+                    };
+                }
+                self.trace()?;
+                continue;
+            }
             if self.rng.chance(55) {
                 let r = self.rng.below(k);
                 self.op(r)?;
@@ -1092,6 +1244,26 @@ impl Trial {
         let k = self.rs.len();
         for r in 0..k {
             self.flush(r)?;
+        }
+        if let Some(hub) = self.hub {
+            // Every client pushes, then every client pulls, until a round
+            // moves nothing.
+            for round in 1..=10 {
+                let mut clients: Vec<usize> = (0..k).filter(|c| *c != hub).collect();
+                self.rng.shuffle(&mut clients);
+                let mut moved = 0;
+                for &c in &clients {
+                    moved += self.push(c)?;
+                }
+                self.rng.shuffle(&mut clients);
+                for &c in &clients {
+                    moved += self.pull(c, hub, true)?;
+                }
+                if moved == 0 {
+                    return Ok(Some(round));
+                }
+            }
+            return Ok(None);
         }
         for round in 1..=10 {
             let mut pairs: Vec<(usize, usize)> = (0..k)
@@ -1227,6 +1399,23 @@ impl Trial {
         let diverged = (!differ.is_empty())
             .then(|| self.failure(FailureKind::Divergence, differ.clone(), detail));
         let out = checkout(&self.rs[0])?;
+        if self.hub.is_some() && diverged.is_none() {
+            // No conflict remains anywhere.
+            for r in &self.rs {
+                let marked: BTreeMap<String, String> = checkout(r)?
+                    .into_iter()
+                    .filter(|(_, t)| has_markers(t))
+                    .collect();
+                if !marked.is_empty() {
+                    let files = marked.keys().map(|f| file_key(f)).collect();
+                    let detail = marked
+                        .iter()
+                        .map(|(f, t)| format!("--- {} {f}\n{t}", r.name))
+                        .collect();
+                    return Ok(Some(self.failure(FailureKind::NotSettled, files, detail)));
+                }
+            }
+        }
         let marked: BTreeSet<String> = out
             .iter()
             .filter(|(f, t)| {
@@ -1475,9 +1664,10 @@ fn trial(
     k: usize,
     steps: usize,
     file_deletes: bool,
+    authority: bool,
     stats: &mut BTreeMap<&'static str, u64>,
 ) -> Result<Option<(Failure, Ops)>, (String, Ops)> {
-    let mut t = Trial::new(seed, k, file_deletes).map_err(|e| (e, Vec::new()))?;
+    let mut t = Trial::new(seed, k, file_deletes, authority).map_err(|e| (e, Vec::new()))?;
     let res = t.run(steps).and_then(|_| t.check());
     for (key, v) in &t.stats {
         let e = stats.entry(key).or_default();
@@ -1504,7 +1694,14 @@ fn run(config: &Config) -> Report {
         let k = config.replicas.unwrap_or(3 + (seed % 2) as usize);
         report.trials += 1;
         *report.replicas.entry(k).or_default() += 1;
-        match trial(seed, k, config.steps, config.file_deletes, &mut report.stats) {
+        match trial(
+            seed,
+            k,
+            config.steps,
+            config.file_deletes,
+            config.authority,
+            &mut report.stats,
+        ) {
             Ok(None) => {}
             Ok(Some((f, log))) => match classify(&f) {
                 Some(bug) => report.known.entry(bug.id).or_default().push(seed),
@@ -1541,13 +1738,33 @@ fn replica_fuzz() {
     }
 }
 
+/// The authority topology (one hub, 2 or 3 clients that only sync with
+/// it, nobody resolving by hand): after everyone syncs to quiescence, every
+/// replica holds the same bytes and no conflict remains. Its own seed, so
+/// it never shifts the main gate's trials.
+#[test]
+fn replica_fuzz_authority() {
+    let mut config = Config::from_env();
+    config.authority = true;
+    if std::env::var("RUNES_FUZZ_SEED").is_err() {
+        config.seed = 0xa07_0001;
+    }
+    let started = Instant::now();
+    let report = run(&config);
+    report.print(config.seed, started.elapsed());
+    assert!(report.trials > 0);
+    if let Err(e) = gate(&report, config.seed, &baseline()) {
+        panic!("{e}");
+    }
+}
+
 /// What a trial produced: its op log, its outcome, every change on every
 /// replica (message, time, authors) and every file every replica renders
 /// (by id for renamed runes, see [`compare`]); then the change hashes; and
 /// whether one rune was renamed on two replicas.
 fn fingerprint(seed: u64, steps: usize) -> (String, String, bool) {
     let k = 3 + (seed % 2) as usize;
-    let mut t = Trial::new(seed, k, false).expect("a trial");
+    let mut t = Trial::new(seed, k, false, false).expect("a trial");
     let res = t.run(steps).and_then(|_| t.check());
     // A renamed rune's path by id: the name a name conflict is output
     // under is pijul-core's draw (see the test below).
@@ -1683,7 +1900,7 @@ fn soak_unknowns_replay_as_classified() {
     ] {
         let mut stats = BTreeMap::new();
         let k = 3 + (seed % 2) as usize;
-        let got = match trial(seed, k, 40, false, &mut stats) {
+        let got = match trial(seed, k, 40, false, false, &mut stats) {
             Ok(None) => None,
             Ok(Some((f, _))) => Some(classify(&f).map_or_else(
                 || format!("unknown {:?} {:?}: {}", f.kind, f.files, f.detail),
@@ -2208,14 +2425,14 @@ fn known_file_deletes_diverge() {
     let mut diverged = Vec::new();
     for &seed in SEEDS {
         let k = 3 + (seed % 2) as usize;
-        if let Ok(Some((f, _))) = trial(seed, k, 40, true, &mut stats) {
+        if let Ok(Some((f, _))) = trial(seed, k, 40, true, false, &mut stats) {
             // Rendered by apply order alone: rn-c3w case 7 names it now.
             if f.kind == FailureKind::Divergence && classify(&f).is_none_or(|b| b.id == "rn-c3w/7")
             {
                 diverged.push(seed);
             }
         }
-        let tomb = trial(seed, k, 40, false, &mut stats);
+        let tomb = trial(seed, k, 40, false, false, &mut stats);
         assert!(
             matches!(tomb, Ok(None)),
             "0x{seed:x} with tombstones: {:?}",

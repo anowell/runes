@@ -450,6 +450,7 @@ fn resolution_message_carries_protocol_version() {
             runes_core::merge::ResolutionKind::Fields => "fields",
             runes_core::merge::ResolutionKind::Comments => "comments",
             runes_core::merge::ResolutionKind::Mailmap => "mailmap",
+            runes_core::merge::ResolutionKind::Authority => "authority",
         };
         assert_eq!(shape.info.message, format!("runes: resolve {kind} v1"));
         assert_eq!(runes_core::merge::PROTOCOL_VERSION, 1);
