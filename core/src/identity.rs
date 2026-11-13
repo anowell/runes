@@ -290,6 +290,11 @@ impl Mailmap {
     }
 }
 
+/// The lowercased commit email a mailmap line maps, if it maps one.
+pub fn mailmap_key(line: &str) -> Option<String> {
+    parse_mailmap_line(line).map(|(key, _)| key)
+}
+
 /// Parse one mailmap line into (lowercased commit email, canonical identity).
 /// Supports the git forms `Proper Name <commit@email>`,
 /// `<proper@email> <commit@email>`, and

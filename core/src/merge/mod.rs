@@ -22,6 +22,7 @@ mod fields;
 mod graph;
 mod history;
 mod incoming;
+mod mailmap;
 mod save;
 #[doc(hidden)]
 pub mod testing;
@@ -57,6 +58,8 @@ const MAX_PASSES: usize = 6;
 pub enum ResolutionKind {
     Fields,
     Comments,
+    /// `.mailmap` lines merged as a set (docs/merge-protocol.md, The mailmap).
+    Mailmap,
 }
 
 /// A resolution change built and applied by [`resolve`].
@@ -265,6 +268,20 @@ fn resolve_file(
             return Ok((built, BTreeMap::new()));
         }
         let items = view.items(v0)?;
+        if mailmap::is_mailmap(path) {
+            if let Outcome::Built(mut b, _) = mailmap::build(view, &file, &hist, &items)? {
+                apply(view, &mut b)?;
+                report.resolutions.push(Resolution {
+                    path: path.to_path_buf(),
+                    kind: ResolutionKind::Mailmap,
+                    change: raw::change_hash(b.hash),
+                });
+                built.push(b.hash);
+                continue;
+            }
+            settled = true;
+            break;
+        }
         match fields::build(view, &file, &hist, &items)? {
             Outcome::Built(mut b, want) => {
                 apply(view, &mut b)?;
@@ -360,11 +377,15 @@ fn report_conflicts(
     // Why the resolvers stop, read from the replay too (built changes are
     // dropped; this only describes).
     let mut reasons = stuck.clone();
-    if let Outcome::Escalate(why) = fields::build(&view, &file.0, &hist, &items)? {
+    if id.is_none() {
+        // Not a rune: no field or comment rules apply.
+    } else if let Outcome::Escalate(why) = fields::build(&view, &file.0, &hist, &items)? {
         reasons.insert(Area::Frontmatter, why);
     }
-    if let Outcome::Escalate(why) = comments::build(&view, &file.0, &hist, &items)? {
-        reasons.insert(Area::Comments, why);
+    if id.is_some() {
+        if let Outcome::Escalate(why) = comments::build(&view, &file.0, &hist, &items)? {
+            reasons.insert(Area::Comments, why);
+        }
     }
     // Dropped uncommitted: the scratch channel never existed.
     conflicts_of(&view, path, id, &hist, &items, &reasons)
@@ -434,7 +455,11 @@ fn conflicts_of(
     let heading = comments::heading(items);
     let mut by_area: BTreeMap<Area, Vec<(usize, usize)>> = BTreeMap::new();
     for (b, e) in spans {
-        let area = if fence.is_none_or(|f| b < f) {
+        // A file that is not a rune (`.mailmap`, `.kinds/...`) has no
+        // frontmatter or comments: all of it is text.
+        let area = if id.is_none() {
+            Area::Prose
+        } else if fence.is_none_or(|f| b < f) {
             Area::Frontmatter
         } else if heading.is_some_and(|h| b > h) {
             Area::Comments
@@ -453,6 +478,11 @@ fn conflicts_of(
     for (area, spans) in by_area {
         let mut prompt = String::new();
         let lead = match area {
+            Area::Prose if id.is_none() => format!(
+                "File {} has {} conflict(s). It is not a rune; Runes does not resolve it (merge protocol v{PROTOCOL_VERSION}).\n",
+                path.display(),
+                spans.len()
+            ),
             Area::Prose => format!(
                 "Rune {name} ({}) has {} conflict(s) in its text. Runes does not resolve prose (merge protocol v{PROTOCOL_VERSION}).\n",
                 path.display(),
@@ -475,8 +505,13 @@ fn conflicts_of(
             prompt.push_str(&describe(view, hist, &items[*b..=*e])?);
         }
         prompt.push_str(&format!(
-            "\nTo resolve: edit {} so it says what every side meant, remove the conflict markers (lines starting with >>>>>>>, ======= or <<<<<<<), then run `{commit}`. If you cannot tell what was meant, keep both versions and say so in a comment on the rune; do not guess.\n",
-            path.display()
+            "\nTo resolve: edit {} so it says what every side meant, remove the conflict markers (lines starting with >>>>>>>, ======= or <<<<<<<), then run `{commit}`. {}\n",
+            path.display(),
+            if id.is_some() {
+                "If you cannot tell what was meant, keep both versions and say so in a comment on the rune; do not guess."
+            } else {
+                "If you cannot tell what was meant, keep both versions; do not guess."
+            }
         ));
         out.push(Conflict {
             path: path.to_path_buf(),
@@ -774,6 +809,7 @@ fn rebuild_resolution(
     let outcome = match kind {
         fields::KIND => fields::build(&view, &file, &hist, &items)?,
         comments::KIND => comments::build(&view, &file, &hist, &items)?,
+        mailmap::KIND => mailmap::build(&view, &file, &hist, &items)?,
         _ => return Err(Error::new(format!("unknown resolution kind {kind}"))),
     };
     // Dropped uncommitted: the scratch channel never existed.

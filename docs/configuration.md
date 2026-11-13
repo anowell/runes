@@ -224,6 +224,8 @@ assignee passed as `"Ana Ruiz <ana@example.com>"` — it records
 alongside the change. A value that carries only an email, or only a handle,
 records nothing. Both `.mailmap` forms git supports are read, including
 `Proper Name <new@email> <old@email>` for someone whose address changed.
+Names written on two replicas at once merge as a set of lines, sorted; one
+email given two names keeps the later one ([merge protocol](merge-protocol.md#the-mailmap)).
 
 The rune doc itself keeps only the email:
 

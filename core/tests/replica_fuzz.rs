@@ -660,6 +660,7 @@ impl Trial {
             self.stat(match res.kind {
                 merge::ResolutionKind::Fields => "field_resolutions",
                 merge::ResolutionKind::Comments => "comment_resolutions",
+                merge::ResolutionKind::Mailmap => "mailmap_resolutions",
             });
         }
         Ok(rep)

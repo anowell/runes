@@ -242,7 +242,9 @@ paths a pull accepts):
 
 - `.mailmap`: canonical email to display name. Its first version is a
   fixed-content change (empty, `runes: file .mailmap`), the same on every
-  replica, so two first writes conflict visibly instead of adding two files.
+  replica, so two first writes are two edits of one file, never two files.
+  Concurrent edits merge as a set of lines (docs/merge-protocol.md, The
+  mailmap): no conflict, the same sorted bytes on every replica.
 - `.runes/keys/<KEY>-<tag>.kdl`: one key claim per person and machine (the
   person and a random machine label), recorded with that person's first
   change from the machine; `.runes` and `.runes/keys` are fixed-content

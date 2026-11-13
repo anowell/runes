@@ -315,10 +315,14 @@ every unconflicted file the same bytes as its recorded text everywhere
 
 `.mailmap` is created by a fixed-content change (empty, `runes: file
 .mailmap`), so two people whose first commits both write it make two edits
-of one file: a conflict with both names and markers on every replica,
-reported by every sync until resolved (Shown:
-`first_mailmap_writes_conflict_visibly`,
-`first_display_names_conflict_visibly_and_stay_reported`).
+of one file. The mailmap resolver (docs/merge-protocol.md, The mailmap)
+merges them as a set of lines with no conflict, and every replica ends with
+the same bytes and change set; a further sync moves nothing (Shown:
+`core/tests/exchange.rs::first_mailmap_writes_merge_as_a_set`,
+`cli/tests/remotes.rs::first_display_names_merge_as_a_set` for two and
+three replicas in different sync orders,
+`same_person_on_two_machines_is_one_mailmap_line`,
+`one_email_two_names_takes_the_later_name`).
 
 Conflicted files do not have the same bytes on every replica: Pijul writes
 the sides of a conflict in each replica's local order, so two replicas show

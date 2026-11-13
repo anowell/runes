@@ -184,7 +184,7 @@ impl Machine {
 /// A hub machine with store `s` and one shared rune, and `n` other
 /// machines that clone it: even ones over a local path, odd ones over ssh.
 /// People are named by email alone, so no `.mailmap` is written (see
-/// `first_display_names_conflict_visibly_and_stay_reported`).
+/// `first_display_names_merge_as_a_set`).
 fn network(name: &str, n: usize) -> (Machine, Vec<Machine>, String) {
     let hub = Machine::new(&format!("{name}-hub"), "hub@example.com");
     hub.init();
@@ -737,37 +737,123 @@ fn serve_is_scoped_to_known_stores() {
     assert!(fresh.join(".pijul").is_dir());
 }
 
-/// rn-esd review finding 8 through the CLI: two people whose first commits
-/// both write `.mailmap` get one conflicted file with both names and
-/// markers on every replica, reported by every later sync until resolved,
-/// and the same change set everywhere.
-#[test]
-fn first_display_names_conflict_visibly_and_stay_reported() {
-    let (hub, mut others, _) = network("names", 2);
-    others[0].user = "Ana A <u0@example.com>".into();
-    others[1].user = "Bo B <u1@example.com>".into();
-    others[0].new_rune("From Ana");
-    others[1].new_rune("From Bo");
-    assert_eq!(others[0].sync_json(&["sync"]).0, 0);
-    let (code, json) = others[1].sync_json(&["sync"]);
-    assert_eq!(code, 3, "{json}");
-    assert!(json["conflicts"].to_string().contains(".mailmap"), "{json}");
-    let (code, json) = others[0].sync_json(&["sync"]);
-    assert_eq!(code, 3, "{json}");
-    for _ in 0..2 {
-        // Reported again: a standing conflict is never forgotten.
-        let (code, json) = others[1].sync_json(&["sync"]);
-        assert_eq!(code, 3, "{json}");
-        assert!(json["conflicts"].to_string().contains(".mailmap"), "{json}");
+/// Sync every machine in `order` until a whole round pulls and pushes
+/// nothing; every sync must exit 0. Returns the rounds it took.
+fn sync_until_quiet(machines: &[&Machine], order: &[usize]) -> usize {
+    for round in 1..=6 {
+        let mut moved = 0;
+        for &i in order {
+            let (code, json) = machines[i].sync_json(&["sync"]);
+            assert_eq!(code, 0, "round {round}, machine {i}: {json}");
+            assert_eq!(json["conflicts"], serde_json::json!([]), "{json}");
+            moved += json["pulled"].as_u64().unwrap() + json["pushed"].as_u64().unwrap();
+        }
+        if moved == 0 {
+            return round;
+        }
     }
-    for m in [&hub, &others[0], &others[1]] {
+    panic!("syncs did not settle in 6 rounds");
+}
+
+/// The mailmap's bytes on every machine, which must be equal; and the same
+/// change set everywhere.
+fn one_mailmap(hub: &Machine, others: &[Machine]) -> String {
+    let text = fs::read_to_string(hub.store().join(".mailmap")).unwrap();
+    for m in others {
         assert_eq!(m.changes(), hub.changes());
-        let text = fs::read_to_string(m.store().join(".mailmap")).unwrap();
-        assert!(
-            text.contains("Ana A") && text.contains("Bo B") && text.contains(">>>>>>>"),
-            "{text}"
+        assert_eq!(
+            fs::read_to_string(m.store().join(".mailmap")).unwrap(),
+            text
         );
+        let status = m.ok(&["store", "doctor", "s"]);
+        assert!(!status.contains(".mailmap"), "{status}");
     }
+    text
+}
+
+/// e2e H1 (and rn-esd review finding 8): people whose first commits on
+/// different replicas each write `.mailmap` make concurrent inserts into
+/// one shared empty file. The mailmap resolver merges them as a set of
+/// sorted lines (docs/merge-protocol.md, The mailmap): every sync exits 0,
+/// two and three replicas syncing in different orders end with the same
+/// bytes, and a further sync moves nothing.
+#[test]
+fn first_display_names_merge_as_a_set() {
+    let names = [
+        "Cy C <u2@example.com>",
+        "Ana A <u0@example.com>",
+        "Bo B <u1@example.com>",
+    ];
+    let mut texts = Vec::new();
+    for (n, order) in [
+        (2, vec![0, 1]),
+        (2, vec![1, 0]),
+        (3, vec![0, 1, 2]),
+        (3, vec![2, 0, 1]),
+    ] {
+        let tag = format!(
+            "names{n}-{}",
+            order.iter().map(|i| i.to_string()).collect::<String>()
+        );
+        let (hub, mut others, _) = network(&tag, n);
+        for (i, m) in others.iter_mut().enumerate() {
+            m.user = names[i].into();
+        }
+        for m in &others {
+            m.new_rune("First");
+        }
+        let all: Vec<&Machine> = others.iter().collect();
+        assert!(sync_until_quiet(&all, &order) <= 3);
+        let text = one_mailmap(&hub, &others);
+        let mut want: Vec<&str> = names[..n].to_vec();
+        want.sort();
+        assert_eq!(text, format!("{}\n", want.join("\n")), "{tag}");
+        texts.push((n, text));
+    }
+    assert_eq!(texts[0].1, texts[1].1);
+    assert_eq!(texts[2].1, texts[3].1);
+}
+
+/// e2e H1: one person on two machines writes the same mailmap line twice,
+/// concurrently. It is kept once.
+#[test]
+fn same_person_on_two_machines_is_one_mailmap_line() {
+    let (hub, mut others, _) = network("same-person", 2);
+    for m in others.iter_mut() {
+        m.user = "Ana A <ana@example.com>".into();
+    }
+    for m in &others {
+        m.new_rune("First");
+    }
+    let all: Vec<&Machine> = others.iter().collect();
+    sync_until_quiet(&all, &[0, 1]);
+    assert_eq!(one_mailmap(&hub, &others), "Ana A <ana@example.com>\n");
+}
+
+/// e2e H1: one email given two names concurrently is a real disagreement.
+/// Decided: the later of the two person changes by the ladder wins
+/// (timestamp, then lower hash), like any single value; no conflict.
+#[test]
+fn one_email_two_names_takes_the_later_name() {
+    let (hub, mut others, _) = network("two-names", 2);
+    others[0].user = "Ana A <ana@example.com>".into();
+    others[1].user = "Ana Ruiz <ana@example.com>".into();
+    others[0].new_rune("First");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    others[1].new_rune("Second");
+    let all: Vec<&Machine> = others.iter().collect();
+    sync_until_quiet(&all, &[0, 1]);
+    assert_eq!(one_mailmap(&hub, &others), "Ana Ruiz <ana@example.com>\n");
+    // Either order of syncing ends the same.
+    let (hub, mut others, _) = network("two-names-rev", 2);
+    others[0].user = "Ana A <ana@example.com>".into();
+    others[1].user = "Ana Ruiz <ana@example.com>".into();
+    others[0].new_rune("First");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    others[1].new_rune("Second");
+    let all: Vec<&Machine> = others.iter().collect();
+    sync_until_quiet(&all, &[1, 0]);
+    assert_eq!(one_mailmap(&hub, &others), "Ana Ruiz <ana@example.com>\n");
 }
 
 /// Changes a pull applies reach the index through its channel catch-up

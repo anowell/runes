@@ -1104,12 +1104,13 @@ fn peer_messages_are_escaped() {
         .all(|p| !p.chars().any(char::is_control)));
 }
 
-/// rn-esd review finding 8: two replicas that both write `.mailmap` first
-/// share the change that creates it (fixed bytes), so their entries are
-/// two edits of one file: an order conflict, shown with markers on both and
-/// reported as standing, never a name conflict that hides one side.
+/// rn-esd review finding 8, e2e H1: two replicas that both write
+/// `.mailmap` first share the change that creates it (fixed bytes), so
+/// their entries are two edits of one file. The mailmap resolver merges
+/// them as a set of lines (docs/merge-protocol.md, The mailmap): both
+/// names, sorted, no conflict, and the same change set and bytes on both.
 #[test]
-fn first_mailmap_writes_conflict_visibly() {
+fn first_mailmap_writes_merge_as_a_set() {
     use runes_core::engine::store_paths::{bookkeeping_entry, CLAIMS_DIR_TIMESTAMP};
     use runes_core::engine::{KnownKeys, Verdict};
     let (a, b) = pair("mailmap");
@@ -1158,28 +1159,12 @@ fn first_mailmap_writes_conflict_visibly() {
     sb.sort();
     assert_eq!(sa, sb);
     for s in [&a, &b] {
-        let text = s.read(&mailmap);
-        assert!(
-            text.contains("Ana A") && text.contains("Bo B") && text.contains(">>>>>>>"),
-            "{text}"
-        );
-        assert_eq!(
-            s.engine.standing_conflicts().unwrap(),
-            vec![mailmap.clone()]
-        );
+        assert_eq!(s.read(&mailmap), "Ana A <a@x.org>\nBo B <b@x.org>\n");
+        assert!(s.engine.standing_conflicts().unwrap().is_empty());
     }
-    // The bytes match once each side's marker order is set aside: Pijul
-    // writes the sides in each replica's local order (see
-    // docs/exchange-protocol.md, Conflicts).
-    let sorted = |t: String| {
-        let mut l: Vec<String> = t
-            .lines()
-            .map(|l| l.split(' ').next().unwrap().to_string())
-            .collect();
-        l.sort();
-        l
-    };
-    assert_eq!(sorted(a.read(&mailmap)), sorted(b.read(&mailmap)));
+    // A further exchange is a no-op.
+    assert_eq!(pull(&a, &b).fetched, 0);
+    assert_eq!(pull(&b, &a).fetched, 0);
 }
 
 /// rn-esd review finding 7: a change file lost at a crash (truncated after

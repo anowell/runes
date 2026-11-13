@@ -333,6 +333,46 @@ such trials in 2,400 (`known_file_deletes_diverge`). A tombstone is an edit
 of one frontmatter line and cannot conflict that way. Removing a
 tombstoned file from disk is a local purge, never recorded.
 
+## The mailmap
+
+A separate rule of protocol v1 (e2e finding H1), for the store's
+`.mailmap`, which is not a rune. Its lines are a set: order means nothing.
+Each person's first name on a replica is an insert into the shared empty
+file (its creating change has fixed bytes), so two people starting on two
+replicas make an order conflict at the same place. The field and comment
+resolvers never run on `.mailmap`; this one does
+(`core/src/merge/mailmap.rs`), whenever the file is in a conflict or holds
+the same line twice or two names for one email.
+
+- **Canonical text:** every rendered line (each side of any conflict),
+  blank lines dropped, each distinct line once, sorted by bytes, each ending
+  in a newline.
+- **One email, two names** (a mailmap line's commit email, lowercased): a
+  real disagreement, settled as a single value, not escalated (Decided).
+  Among the person changes that inserted one of the competing lines, the
+  frontier (none depending on another) and then the ladder pick one; its
+  line stays, the others go. A line no person inserted loses to one a
+  person did; with none, the greatest line by bytes stays.
+- **The change:** a resolution as in [Resolution changes](#resolution-changes),
+  message `runes: resolve mailmap v1`, timestamp the latest person change
+  touching the file. It deletes every rendered vertex but the file's own
+  (parent edges already deleted are skipped) and inserts one vertex holding
+  the canonical text, right under the file's inode vertex. `rebuild` and
+  `verify` cover it like the other kinds.
+
+Replicas that resolve independently build the same change; eager and lazy
+resolving give the same bytes. Shown: `core/tests/mailmap.rs`
+(`three_first_names_resolve_to_one_change_in_every_order`,
+`same_line_twice_is_kept_once`,
+`one_email_two_names_later_change_wins_in_every_order`),
+`cli/tests/remotes.rs::first_display_names_merge_as_a_set`.
+
+A conflict left in any file that is not a rune (a hand edit of a
+`.kinds` template on two replicas) is reported as the file's, never as a
+rune's: `File <path> has N conflict(s). It is not a rune...`, resolved by
+editing it and running the project-wide `runes commit`
+(`a_non_rune_conflict_prompt_names_the_file`).
+
 ## Versions
 
 The message carries the protocol version. A replica never overrides a
