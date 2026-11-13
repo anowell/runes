@@ -63,7 +63,9 @@ Index (not canonical, rebuildable; `core/src/index/`):
 The index is the read path of `list`, `search`, `show`, `log <id>` and ID
 lookups. Deleting it is always safe; a missing, corrupt, older- or
 newer-schema file is rebuilt from the store (`cli/tests/index.rs`,
-`cache_schema_mismatch_rebuilds`).
+`cache_schema_mismatch_rebuilds`). A damaged page that only shows when a
+command reads it (sqlite reports the file as corrupt) drops the file, and the
+command runs again on a rebuilt index (`corrupt_data_page_rebuilds`).
 
 Freshness contract (Shown by the tests in `cli/tests/index.rs`):
 
@@ -77,10 +79,19 @@ Freshness contract (Shown by the tests in `cli/tests/index.rs`):
   update their rows in the same command.
 - **Direct file edits are expected.** Each row keeps the ingested size,
   mtime (ns) and content hash. A read `stat`s only the rows it returns,
-  hashes a file only when size or mtime differ, and re-reads it when the hash
-  differs, before printing: a returned row never shows stale fields. A file
-  that is gone is looked up again by its ID's file name (a shell `mv`) or
-  dropped. History is never consulted.
+  hashes a file only when size or mtime differ, re-reads it when the hash
+  differs (an unchanged hash only updates the stat), and queries again until
+  no returned row has drifted, before printing: a returned row never shows
+  stale fields. When drifted rows keep replacing each other (a bulk edit
+  that moves rows out of the filter), the read stats the whole scope after
+  four rounds. A file that is gone is looked up again by its ID's file name
+  (a shell `mv`) or dropped. History is never consulted.
+- **Limit: an edit that keeps size and mtime is not seen.** Detection rests
+  on the stat: a same-size edit that keeps the file's mtime (`cp -p`,
+  `rsync -t`, `touch -r`, or two writes within one tick of a coarse clock;
+  APFS and ext4 record nanoseconds) is missed by every read, `--fresh`
+  included, until `runes commit` of it or `store doctor` re-reads it
+  (`same_size_edit_with_the_same_mtime_is_missed_until_reread`).
 - **Filtered reads match what was last read.** After a direct edit that
   changes a field, `list --status …` or `search` without `--fresh` can miss
   the rune, or still find it (it then drops out when re-read), until it is
@@ -90,16 +101,22 @@ Freshness contract (Shown by the tests in `cli/tests/index.rs`):
   Runes). Agents that edit files directly run `runes commit <id>` or pass
   `--fresh`.
 - **Modified.** A row is `modified` when its content differs from what was
-  last recorded (known from the hash at record time, or checked once against
-  the recorded text for changes ingested from the channel). Drafts (never
-  recorded) are `uncommitted`.
+  last recorded: known from the hash at record time, read from the channel
+  for every tracked file during a rebuild, or checked once against the
+  recorded text for changes ingested from the channel. A file's mtime is
+  never taken as proof that it holds what was recorded. Drafts (never
+  recorded) are `draft`.
 - **History.** A per-file history (keyed by the file's inode vertex, so it
-  follows moves) serves `log <id>` and created/updated times. Attribution in
-  `show` comes from the engine's line credits of the recorded text.
+  follows moves) serves `log <id>` and created/updated times: the earliest
+  and the latest time of the file's changes, the same in a rebuilt index as
+  in one ingested change by change. Attribution in `show` comes from the
+  engine's line credits of the recorded text.
 - **Identities.** When the index sees a file's ID change (`move` to another
-  project), it maps the old ID to the new one; `show <old-id>` follows it with
-  a note. Not shown: rebuilding this table after the index is deleted (a cold
-  rebuild starts it empty).
+  project, by Runes or by any other writer of the channel), it maps the old
+  ID to the new one; `show <old-id>` follows it with a note. A rebuild
+  (schema bump, `store doctor`, a rewritten history) carries the table over
+  from the index it replaces. Lost when the index file is deleted or
+  unreadable: old IDs are not derived from history.
 - **Conflicts.** Files with Pijul's conflict markers (`>>>>>>>` …
   `<<<<<<<`), files that do not parse, and fragments with no frontmatter are
   indexed and listed with status `conflict` (or `conflict (fragment)`); they

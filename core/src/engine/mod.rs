@@ -147,6 +147,8 @@ pub struct ChangeMeta {
     /// Tag shared by the changes of one multi-rune command (one change per
     /// rune, rn-4gx); stored in the change description as `batch <tag>`.
     pub batch: Option<String>,
+    /// The change's time (seconds since the epoch); `None` is now.
+    pub timestamp: Option<i64>,
 }
 
 impl ChangeMeta {
@@ -155,6 +157,7 @@ impl ChangeMeta {
             message: message.into(),
             authors: vec![author],
             batch: None,
+            timestamp: None,
         }
     }
 }
@@ -755,16 +758,70 @@ impl Engine {
     /// The text `path` holds in the channel, or `None` when it is not tracked
     /// or was never recorded.
     pub fn recorded_text(&self, path: &Path) -> Result<Option<String>> {
+        Ok(self
+            .recorded_bytes(path)?
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    /// The bytes `path` holds in the channel, or `None` when it is not
+    /// tracked or was never recorded.
+    pub fn recorded_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         let (txn, channel) = self.read_txn()?;
-        let Some(pos) = Self::file_vertex(&txn, &internal(path)?)? else {
+        self.recorded_in(&txn, &channel, path)
+    }
+
+    fn recorded_in(
+        &self,
+        txn: &ArcTxn<pc::pristine::sanakirja::Txn>,
+        channel: &ChannelRef<pc::pristine::sanakirja::Txn>,
+        path: &Path,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(pos) = Self::file_vertex(txn, &internal(path)?)? else {
             return Ok(None);
         };
         let mut out = LineCapture::default();
         e!(
             "output file",
-            pc::output::output_file(&self.changes, &txn, &channel, pos, &mut out)
+            pc::output::output_file(&self.changes, txn, channel, pos, &mut out)
         )?;
-        Ok(Some(String::from_utf8_lossy(&out.text).into_owned()))
+        Ok(Some(out.text))
+    }
+
+    /// [`Engine::recorded_bytes`] of many paths, mapped through `f` (so the
+    /// texts need not all be held), in one read transaction shared by a few
+    /// threads. Results come in the order of `paths`.
+    pub fn recorded_map<R: Send>(
+        &self,
+        paths: &[String],
+        f: impl Fn(Option<Vec<u8>>) -> R + Sync,
+    ) -> Result<Vec<R>> {
+        let (txn, channel) = self.read_txn()?;
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8);
+        let chunk = paths.len().div_ceil(threads).max(1);
+        let (txn, channel, f) = (&txn, &channel, &f);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = paths
+                .chunks(chunk)
+                .map(|part| {
+                    s.spawn(move || {
+                        part.iter()
+                            .map(|p| Ok(f(self.recorded_in(txn, channel, Path::new(p))?)))
+                            .collect::<Result<Vec<R>>>()
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(paths.len());
+            for h in handles {
+                out.extend(
+                    h.join()
+                        .map_err(|_| Error::new("reading recorded files panicked"))??,
+                );
+            }
+            Ok(out)
+        })
     }
 
     /// The file's inode vertex, looked up through the tree table.
@@ -782,10 +839,10 @@ impl Engine {
     /// file that exists counts as modified; a missing tracked one too).
     pub fn is_modified(&self, path: &Path) -> Result<bool> {
         let disk = fs::read(self.root.join(path)).ok();
-        let recorded = self.recorded_text(path)?;
+        let recorded = self.recorded_bytes(path)?;
         Ok(match (disk, recorded) {
             (None, None) => false,
-            (Some(disk), Some(rec)) => disk != rec.as_bytes(),
+            (Some(disk), Some(rec)) => disk != rec,
             _ => true,
         })
     }
@@ -908,7 +965,10 @@ impl Engine {
         let header = ChangeHeader {
             message: meta.message.clone(),
             description: meta.batch.as_ref().map(|tag| format!("batch {tag}")),
-            timestamp: jiff::Timestamp::now(),
+            timestamp: match meta.timestamp {
+                Some(secs) => timestamp(secs),
+                None => jiff::Timestamp::now(),
+            },
             authors: meta.authors.iter().map(Author::to_pijul).collect(),
         };
         let mut change = e!(

@@ -10,17 +10,22 @@
 //!   changes since; an unrecorded checkpoint means a cold rebuild.
 //! - Drift: each row keeps the ingested size, mtime (ns) and content hash. A
 //!   read stats the rows it returns, hashes a file only when size or mtime
-//!   differ, re-ingests it when the hash differs, and queries again, so a
-//!   returned row never shows stale fields. `fresh` reads (`--fresh`,
+//!   differ, re-ingests it when the hash differs (or updates the stat alone
+//!   when it does not), and queries again until nothing it returns drifted,
+//!   so a returned row never shows stale fields. `fresh` reads (`--fresh`,
 //!   `list --all`) stat every file of the scope first, picking up files
-//!   created, moved or deleted outside Runes.
+//!   created, moved or deleted outside Runes. An edit that keeps both size
+//!   and mtime is not seen (docs/schema.md).
 //! - Without `fresh`, filters and full-text search match the last-ingested
 //!   content: a file edited outside Runes can be missed by a filtered read,
 //!   or still match it, until something re-ingests it.
 //! - A row is `modified` when its content differs from what was last
-//!   recorded; that is known from the hash Runes saw at record time, or, for
-//!   changes it ingested from the channel, checked against the recorded text
-//!   the first time the row is returned.
+//!   recorded; that is known from the hash Runes saw at record time, read
+//!   from the channel for every file in a rebuild, or, for changes ingested
+//!   from the channel, checked against the recorded text the first time the
+//!   row is returned.
+//! - A sqlite "corrupt" error from any statement drops the file and runs the
+//!   call again on a rebuilt index ([`healing`]).
 //! - Writers (ingest) take a sidecar file lock, then `BEGIN IMMEDIATE`
 //!   (busy timeout 5 s), and re-read the checkpoint inside the transaction,
 //!   so concurrent readers ingest each change once.
@@ -595,8 +600,24 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
             eprintln!("index rebuild: {what} at {:?}", clock.elapsed());
         }
     };
+    // Old names are not derivable from the files: carry them over from
+    // the index being replaced, when it is readable.
+    let identities: Vec<(String, String)> = conn
+        .prepare("SELECT old_id, new_id FROM identities")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default();
     conn.execute_batch(DROP)?;
     conn.execute_batch(SCHEMA)?;
+    {
+        let mut stmt =
+            conn.prepare("INSERT OR REPLACE INTO identities (old_id, new_id) VALUES (?1, ?2)")?;
+        for (old, new) in &identities {
+            stmt.execute([old, new])?;
+        }
+    }
     // One big transaction: keep its pages in memory rather than spilling.
     conn.execute_batch("PRAGMA cache_size = -262144")?;
     let feed = engine.changes_since(0)?;
@@ -609,16 +630,36 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
     lap("files scanned");
     insert_changes(conn, &feed.changes)?;
     lap("history inserted");
-    // Created/updated per file key, from the feed (oldest first).
+    // Created/updated per file key: the earliest and the latest change
+    // time, as [`key_times`] computes them.
     let mut times: HashMap<&str, (i64, i64)> = HashMap::new();
     for c in &feed.changes {
         for key in &c.files {
             times
                 .entry(key.as_str())
-                .and_modify(|t| t.1 = c.timestamp)
+                .and_modify(|t| {
+                    t.0 = t.0.min(c.timestamp);
+                    t.1 = t.1.max(c.timestamp);
+                })
                 .or_insert((c.timestamp, c.timestamp));
         }
     }
+    // What was recorded for each tracked file, read now rather than
+    // guessed from mtimes (a restored or synced file can be older than
+    // its last change and still differ from it).
+    let tracked: Vec<String> = scanned
+        .iter()
+        .filter(|s| keys.contains_key(&s.rel))
+        .map(|s| s.rel.clone())
+        .collect();
+    let recorded: HashMap<&str, String> = tracked
+        .iter()
+        .map(String::as_str)
+        .zip(engine.recorded_map(&tracked, |bytes| {
+            bytes.map(|b| scan::hash(&b)).unwrap_or_default()
+        })?)
+        .collect();
+    lap("recorded read");
     {
         let mut ins = Inserter::new(conn)?;
         for s in &scanned {
@@ -627,8 +668,8 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
                 .and_then(|k| times.get(k))
                 .map(|(c, u)| (Some(*c), Some(*u)))
                 .unwrap_or((None, None));
-            let recorded = vertex.map(|_| guess_recorded(s, updated));
-            ins.insert(s, vertex, created, updated, recorded.as_deref())?;
+            let recorded = vertex.and(recorded.get(s.rel.as_str()).map(String::as_str));
+            ins.insert(s, vertex, created, updated, recorded)?;
         }
     }
     lap("rows inserted");
@@ -651,16 +692,6 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
     conn.execute_batch("PRAGMA cache_size = -2000")?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
-}
-
-/// What was last recorded for a file the channel wrote: its own hash when
-/// the file is older than its last change (nothing rewrote it since),
-/// otherwise unknown until a read checks it.
-fn guess_recorded(s: &Scanned, updated: Option<i64>) -> String {
-    match updated {
-        Some(ts) if s.stat.mtime_ns / 1_000_000_000 < ts => s.hash.clone(),
-        _ => UNKNOWN.to_string(),
-    }
 }
 
 const TOUCHED_SQL: &str = "touched = CASE
@@ -775,7 +806,7 @@ impl<'c> Inserter<'c> {
 enum Recorded {
     /// Runes just recorded the file as it is on disk.
     Now,
-    /// The channel wrote it: [`guess_recorded`].
+    /// The channel wrote it: unknown until a read checks the recorded text.
     FromChannel,
     /// Unchanged: the row's earlier value (an edit made outside Runes, or a
     /// draft save).
@@ -873,7 +904,7 @@ fn ingest_path(
     };
     let recorded = match rule {
         Recorded::Now => Some(s.hash.clone()),
-        Recorded::FromChannel => vertex.as_ref().map(|_| guess_recorded(&s, updated)),
+        Recorded::FromChannel => vertex.as_ref().map(|_| UNKNOWN.to_string()),
         Recorded::Keep => match carried {
             Some(p) => p.recorded.clone(),
             None => vertex.as_ref().map(|_| UNKNOWN.to_string()),
@@ -931,8 +962,12 @@ fn ingest_feed(
             paths.insert(p?);
         }
     }
+    // Files that exist first: a moved file's new path must find its old
+    // row (to record the old id) before the old path's row is dropped.
+    let (present, gone): (Vec<&String>, Vec<&String>) =
+        paths.iter().partition(|rel| root.join(rel).is_file());
     let mut ids = Vec::new();
-    for rel in &paths {
+    for rel in present.into_iter().chain(gone) {
         ids.extend(ingest_path(conn, engine, root, rel, Recorded::FromChannel)?);
     }
     update_blocked(conn, &ids)
@@ -946,6 +981,10 @@ fn rel_string(rel: &Path) -> String {
 /// store-relative paths. `updated` is `Some` when they were just recorded
 /// (their content is the recorded content), `None` for a draft save.
 pub fn refresh(store: &Store, paths: &[PathBuf], updated: Option<i64>) -> Result<()> {
+    healing(store, || refresh_in(store, paths, updated))
+}
+
+fn refresh_in(store: &Store, paths: &[PathBuf], updated: Option<i64>) -> Result<()> {
     let index = get(store)?;
     let rule = if updated.is_some() {
         Recorded::Now
@@ -970,6 +1009,10 @@ pub fn refresh(store: &Store, paths: &[PathBuf], updated: Option<i64>) -> Result
 /// Re-ingest one rune file if it drifted (what `show`, `diff` and `commit`
 /// of it do). Returns its row.
 pub fn settle_path(store: &Store, rel: &Path) -> Result<Option<CacheRow>> {
+    healing(store, || settle_path_in(store, rel))
+}
+
+fn settle_path_in(store: &Store, rel: &Path) -> Result<Option<CacheRow>> {
     let index = get(store)?;
     let rel = rel_string(rel);
     let rows = query(
@@ -1019,6 +1062,9 @@ fn settle(index: &Index, rows: &[RawRow]) -> Result<bool> {
         let mut ids = Vec::new();
         for row in &drifted {
             let path = &row.row.path;
+            if restat(tx, &index.root, path)? {
+                continue;
+            }
             if index.root.join(path).is_file() {
                 ids.extend(ingest_path(
                     tx,
@@ -1056,8 +1102,8 @@ fn settle(index: &Index, rows: &[RawRow]) -> Result<bool> {
             let rel = Path::new(&row.row.path);
             let recorded = index
                 .engine
-                .recorded_text(rel)?
-                .map(|text| scan::hash(text.as_bytes()));
+                .recorded_bytes(rel)?
+                .map(|bytes| scan::hash(&bytes));
             tx.execute(
                 "UPDATE runes SET recorded = ?1 WHERE rowid = ?2 AND recorded = '?'",
                 params![recorded.unwrap_or_default(), row.rowid],
@@ -1069,6 +1115,29 @@ fn settle(index: &Index, rows: &[RawRow]) -> Result<bool> {
         }
         update_blocked(tx, &ids)
     })?;
+    Ok(true)
+}
+
+/// A file whose stat changed but whose content did not (a touch, a copy, a
+/// restore): update its stat and sort time alone. True when that was all.
+fn restat(conn: &Connection, root: &Path, rel: &str) -> Result<bool> {
+    let full = root.join(rel);
+    // Stat before reading: a write racing the read leaves a stale stat,
+    // which the next read heals.
+    let Some(st) = scan::stat(&full) else {
+        return Ok(false);
+    };
+    let Ok(bytes) = std::fs::read(&full) else {
+        return Ok(false);
+    };
+    let updated = conn
+        .prepare_cached("UPDATE runes SET size = ?1, mtime_ns = ?2 WHERE path = ?3 AND hash = ?4")?
+        .execute(params![st.size, st.mtime_ns, rel, scan::hash(&bytes)])?;
+    if updated == 0 {
+        return Ok(false);
+    }
+    conn.prepare_cached(&format!("UPDATE runes SET {TOUCHED_SQL} WHERE path = ?1"))?
+        .execute([rel])?;
     Ok(true)
 }
 
@@ -1112,6 +1181,9 @@ fn fresh_scan(index: &Index, project: Option<&str>) -> Result<()> {
     index.write(|tx| {
         let mut ids = Vec::new();
         for rel in changed.iter().chain(gone.iter()) {
+            if restat(tx, &index.root, rel)? {
+                continue;
+            }
             ids.extend(ingest_path(
                 tx,
                 &index.engine,
@@ -1122,6 +1194,24 @@ fn fresh_scan(index: &Index, project: Option<&str>) -> Result<()> {
         }
         update_blocked(tx, &ids)
     })
+}
+
+/// Run a read or write of the index; when sqlite finds the file damaged
+/// (a bad page that the open-time check cannot see), drop the file and run
+/// it once more against a rebuilt index.
+fn healing<R>(store: &Store, f: impl Fn() -> Result<R>) -> Result<R> {
+    match f() {
+        Err(e) if e.is_corrupt_db() => {
+            OPEN.with(|m| m.borrow_mut().remove(&store.path));
+            let db_path = cache_path(store)?;
+            {
+                let _guard = write_guard(&db_path)?;
+                remove_db_files(&db_path);
+            }
+            f()
+        }
+        other => other,
+    }
 }
 
 /// A cold rebuild, now (what `store doctor` does).
@@ -1336,17 +1426,30 @@ fn limit_sql(page: &Page) -> String {
     }
 }
 
-/// Run a listing query until the rows it returns no longer drift (at most
-/// a few rounds: each re-ingests what the previous one returned).
+/// Rounds of page-by-page settling before the whole scope is scanned.
+const SETTLE_ROUNDS: usize = 4;
+/// Rounds after which a read gives up: files kept changing under it.
+const SETTLE_LIMIT: usize = 1000;
+
+/// Run a listing query until no row it returns has drifted, so a returned
+/// row never shows stale fields. Each round re-ingests the rows the last
+/// one returned; when drifted rows keep replacing each other (a bulk edit
+/// moving rows out of the filter), the scope is scanned once instead.
 fn settled_rows(
     index: &Index,
     sql: &str,
     params: &[Box<dyn rusqlite::types::ToSql>],
     check_stat: bool,
+    project: Option<&str>,
 ) -> Result<Vec<CacheRow>> {
     let refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
     let mut rows = query(&index.conn, sql, &refs)?;
-    for _ in 0..4 {
+    for round in 1.. {
+        if round > SETTLE_LIMIT {
+            return Err(Error::new(
+                "the store kept changing during the read; run it again",
+            ));
+        }
         let changed = if check_stat {
             settle(index, &rows)?
         } else {
@@ -1366,6 +1469,9 @@ fn settled_rows(
         if !changed {
             break;
         }
+        if round == SETTLE_ROUNDS {
+            fresh_scan(index, project)?;
+        }
         rows = query(&index.conn, sql, &refs)?;
     }
     Ok(rows.into_iter().map(|r| r.row).collect())
@@ -1373,6 +1479,10 @@ fn settled_rows(
 
 /// One page of runes matching `filter`.
 pub fn list(store: &Store, filter: &CacheFilter, page: &Page) -> Result<Listing> {
+    healing(store, || list_in(store, filter, page))
+}
+
+fn list_in(store: &Store, filter: &CacheFilter, page: &Page) -> Result<Listing> {
     let index = get(store)?;
     let fresh = page.fresh || page.limit.is_none();
     if fresh {
@@ -1396,7 +1506,13 @@ pub fn list(store: &Store, filter: &CacheFilter, page: &Page) -> Result<Listing>
         sort.order_sql(),
         limit_sql(page)
     );
-    let rows = settled_rows(&index, &sql, &parts.params, !fresh)?;
+    let rows = settled_rows(
+        &index,
+        &sql,
+        &parts.params,
+        !fresh,
+        filter.project.as_deref(),
+    )?;
     let short_page = page.limit.is_some_and(|l| rows.len() < l);
     let total = if (page.limit.is_none() && page.offset == 0) || (short_page && !rows.is_empty()) {
         page.offset + rows.len()
@@ -1454,6 +1570,10 @@ fn fts_match_expr(term: &str) -> Option<String> {
 /// status is searched unless `filter` narrows it. The default order is
 /// relevance, title matches weighted above body matches.
 pub fn search(store: &Store, term: &str, filter: &CacheFilter, page: &Page) -> Result<Listing> {
+    healing(store, || search_in(store, term, filter, page))
+}
+
+fn search_in(store: &Store, term: &str, filter: &CacheFilter, page: &Page) -> Result<Listing> {
     let Some(match_expr) = fts_match_expr(term) else {
         return Ok(Listing {
             rows: Vec::new(),
@@ -1481,7 +1601,7 @@ pub fn search(store: &Store, term: &str, filter: &CacheFilter, page: &Page) -> R
     );
     let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(match_expr)];
     params.extend(parts.params);
-    let rows = settled_rows(&index, &sql, &params, !fresh)?;
+    let rows = settled_rows(&index, &sql, &params, !fresh, filter.project.as_deref())?;
     let total = if page.limit.is_none() && page.offset == 0 {
         rows.len()
     } else {
@@ -1507,6 +1627,10 @@ pub fn search_cache(store: &Store, term: &str, filter: &CacheFilter) -> Result<V
 /// Where the index last saw rune `id`, store-relative. Never rebuilds: no
 /// usable index is `None`, and the caller checks the file still holds `id`.
 pub fn lookup_path(store: &Store, id: &str) -> Result<Option<PathBuf>> {
+    healing(store, || lookup_path_in(store, id))
+}
+
+fn lookup_path_in(store: &Store, id: &str) -> Result<Option<PathBuf>> {
     let Some(index) = peek(store) else {
         return Ok(None);
     };
@@ -1521,6 +1645,10 @@ pub fn lookup_path(store: &Store, id: &str) -> Result<Option<PathBuf>> {
 /// Every (id, path) the index holds for a bare short id, across projects.
 /// Never rebuilds: no usable index is `None`.
 pub fn lookup_short(store: &Store, short: &str) -> Result<Option<Vec<(String, PathBuf)>>> {
+    healing(store, || lookup_short_in(store, short))
+}
+
+fn lookup_short_in(store: &Store, short: &str) -> Result<Option<Vec<(String, PathBuf)>>> {
     let Some(index) = peek(store) else {
         return Ok(None);
     };
@@ -1539,6 +1667,10 @@ pub fn lookup_short(store: &Store, short: &str) -> Result<Option<Vec<(String, Pa
 /// How many runes the index holds for `project`. Never rebuilds: no
 /// usable index is `None`.
 pub fn project_count(store: &Store, project: &str) -> Result<Option<usize>> {
+    healing(store, || project_count_in(store, project))
+}
+
+fn project_count_in(store: &Store, project: &str) -> Result<Option<usize>> {
     let Some(index) = peek(store) else {
         return Ok(None);
     };
@@ -1551,6 +1683,10 @@ pub fn project_count(store: &Store, project: &str) -> Result<Option<usize>> {
 }
 
 pub fn lookup_status(store: &Store, id: &str) -> Result<Option<String>> {
+    healing(store, || lookup_status_in(store, id))
+}
+
+fn lookup_status_in(store: &Store, id: &str) -> Result<Option<String>> {
     let index = get(store)?;
     let status = index
         .conn
@@ -1563,6 +1699,10 @@ pub fn lookup_status(store: &Store, id: &str) -> Result<Option<String>> {
 /// What an old id is now called, and where: from the identity table
 /// (renames and project moves the index has ingested).
 pub fn renamed(store: &Store, old_id: &str) -> Result<Option<(String, PathBuf)>> {
+    healing(store, || renamed_in(store, old_id))
+}
+
+fn renamed_in(store: &Store, old_id: &str) -> Result<Option<(String, PathBuf)>> {
     let index = get(store)?;
     let mut id = old_id.to_string();
     let mut seen = HashSet::new();
@@ -1605,6 +1745,10 @@ pub struct Referrer {
 /// [`crate::refs::rewrite`]). Rows match what was last ingested; the caller
 /// re-reads each file before acting on it.
 pub fn referrers(store: &Store, id: &str) -> Result<Vec<Referrer>> {
+    healing(store, || referrers_in(store, id))
+}
+
+fn referrers_in(store: &Store, id: &str) -> Result<Vec<Referrer>> {
     let index = get(store)?;
     let mut stmt = index.conn.prepare_cached(
         "SELECT r.id, r.path, 'dep' FROM rune_deps d JOIN runes r ON r.rowid = d.rune WHERE d.dep_id = ?1
@@ -1625,6 +1769,10 @@ pub fn referrers(store: &Store, id: &str) -> Result<Vec<Referrer>> {
 /// The changes of the file at `rel`, newest first, from the history index
 /// (the file's key, so moves are followed). Empty for an untracked file.
 pub fn file_history(store: &Store, rel: &Path, limit: usize) -> Result<Vec<HistoryEntry>> {
+    healing(store, || file_history_in(store, rel, limit))
+}
+
+fn file_history_in(store: &Store, rel: &Path, limit: usize) -> Result<Vec<HistoryEntry>> {
     let index = get(store)?;
     let Some(key) = index.engine.file_key(rel)? else {
         return Ok(Vec::new());
@@ -1647,6 +1795,10 @@ pub fn file_history(store: &Store, rel: &Path, limit: usize) -> Result<Vec<Histo
 
 /// One change from the history index, by hash.
 pub fn change(store: &Store, hash: &str) -> Result<Option<HistoryEntry>> {
+    healing(store, || change_in(store, hash))
+}
+
+fn change_in(store: &Store, hash: &str) -> Result<Option<HistoryEntry>> {
     let index = get(store)?;
     let entry = index
         .conn

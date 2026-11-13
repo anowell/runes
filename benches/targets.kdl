@@ -28,6 +28,12 @@ target "restore.one" tier="small" p95-ms=53 gate=#true owner="rn-cjn"
 // move rewrites their deps and records them in its change. Worse of two
 // runs (18.2ms) + 50%.
 target "move.rewrite-refs" tier="small" p95-ms=28 gate=#true owner="rn-eg2"
+// rn-xzr review (H3): the first read after a rebuild with every file newer
+// than its change, and a fresh read after every mtime moved (content kept).
+// Each run pays the one-time cost; the worse of two runs + 50% (after-rebuild
+// p95 830 and 1815ms, after-touch 863 and 189ms, load 6-9).
+target "list.all.after-rebuild" tier="small" p95-ms=2700 gate=#true owner="rn-xzr"
+target "list.fresh.after-touch" tier="small" p95-ms=1300 gate=#true owner="rn-xzr"
 
 // standard. rn-cjn rows: the worse of two runs + 50%, within the rn-cjn caps (commit.one
 // stays at its 50ms cap; measured 42-52ms; startup ranged 3.8-7.2ms). Steady
@@ -59,6 +65,11 @@ target "search.one-match" tier="standard" p95-ms=12 gate=#true owner="rn-xzr"
 target "search.page-all-match" tier="standard" p95-ms=93 gate=#true owner="rn-xzr"
 target "cache.cold-rebuild" tier="standard" p95-ms=10000 gate=#true owner="rn-xzr"
 target "cache.catch-up-1000" tier="standard" p95-ms=130 gate=#true owner="rn-xzr"
+// rn-xzr review (H3): rebuild now reads every tracked file's recorded text
+// (no mtime guess), so the first `list --all` after it verifies nothing more;
+// measured p95 10.8s (4 runs, load ~8) and after-touch 4.3s (5 runs): + 50%.
+target "list.all.after-rebuild" tier="standard" p95-ms=16200 gate=#true owner="rn-xzr"
+target "list.fresh.after-touch" tier="standard" p95-ms=6400 gate=#true owner="rn-xzr"
 // rn-6at rows (bucketed layout): resolve.nocache 35-47ms and diff.one 6-10ms
 // stay at their caps. new.one measured 25-30ms quiet but 52ms at load ~7, so
 // its gate is that worst + 50% (78ms, rounded to 80) rather than the 50ms

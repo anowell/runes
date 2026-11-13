@@ -19,13 +19,21 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub struct Error {
     message: String,
+    /// sqlite said a database file is damaged (the index heals itself).
+    corrupt: bool,
 }
 
 impl Error {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            corrupt: false,
         }
+    }
+
+    /// A damaged sqlite file: the index rebuilds on this.
+    pub fn is_corrupt_db(&self) -> bool {
+        self.corrupt
     }
 }
 
@@ -51,7 +59,14 @@ impl From<std::string::FromUtf8Error> for Error {
 
 impl From<rusqlite::Error> for Error {
     fn from(value: rusqlite::Error) -> Self {
-        Self::new(value.to_string())
+        let corrupt = matches!(
+            value.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+        );
+        Self {
+            message: value.to_string(),
+            corrupt,
+        }
     }
 }
 

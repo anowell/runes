@@ -35,6 +35,8 @@ pub const NAMES: &[&str] = &[
     "move.rewrite-refs",
     "bulk.1000",
     "cache.cold-rebuild",
+    "list.all.after-rebuild",
+    "list.fresh.after-touch",
     "cache.catch-up-1000",
     "fold.one",
     "merge.comment-resolve",
@@ -67,6 +69,8 @@ pub fn mutates(name: &str) -> bool {
             | "diff.one"
             | "restore.one"
             | "move.rewrite-refs"
+            | "list.all.after-rebuild"
+            | "list.fresh.after-touch"
     )
 }
 
@@ -77,6 +81,11 @@ enum Prep {
     Touch(Vec<usize>),
     /// Delete the store's cache.
     DropCache,
+    /// Delete the store's cache and set every rune's mtime to now (a
+    /// checkout, clone or migration: files newer than their changes).
+    DropCacheTouchAll,
+    /// Set every rune's mtime to now, content unchanged (a touch, a copy).
+    TouchAll,
     /// Move the index's checkpoint this many changes back.
     RewindIndex(u64),
     /// Before the first run only: give [`MOVED_RUNE`] these referrers (a
@@ -234,6 +243,19 @@ fn plan(name: &str, spec: &Spec) -> Plan {
             args: args(&["list"]),
             prep: Prep::DropCache,
         },
+        // The first full listing after a rebuild, every file newer than its
+        // last change: each row's recorded content is read (rn-xzr review
+        // H3). Every run pays it; there is no warm state.
+        "list.all.after-rebuild" => Plan::Run {
+            args: args(&["list", "--all"]),
+            prep: Prep::DropCacheTouchAll,
+        },
+        // Every file's mtime moved, no content changed: the fresh read
+        // stats, reads and hashes each one.
+        "list.fresh.after-touch" => Plan::Run {
+            args: args(&["list", "--fresh"]),
+            prep: Prep::TouchAll,
+        },
         "bulk.1000" => Plan::Unsupported("no bulk edit command yet (rn-ghj)"),
         // The last 1000 changes, ingested again by the next `list`.
         "cache.catch-up-1000" => Plan::Run {
@@ -316,6 +338,13 @@ impl Bench {
                     .join(format!("{STORE_NAME}.sqlite"));
                 runes_core::index::rewind_checkpoint(&db, &self.store, *n)
                     .map_err(|e| e.to_string())
+            }
+            Prep::DropCacheTouchAll => {
+                self.prepare(&Prep::DropCache, round)?;
+                set_rune_mtimes(&self.store, std::time::SystemTime::now()).map(|_| ())
+            }
+            Prep::TouchAll => {
+                set_rune_mtimes(&self.store, std::time::SystemTime::now()).map(|_| ())
             }
             Prep::DropCache => {
                 let cache = self.home.join(".runes").join("cache");
@@ -555,7 +584,14 @@ pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// same second as their commit look modified to today's cache. Walks the
 /// whole project, so bucketed layouts are aged too; aging nothing is an error.
 pub fn age_runes(store: &Path) -> Result<usize, String> {
-    let past = std::time::SystemTime::now() - Duration::from_secs(3600);
+    set_rune_mtimes(
+        store,
+        std::time::SystemTime::now() - Duration::from_secs(3600),
+    )
+}
+
+/// Set every rune's mtime to `when`; how many were set.
+fn set_rune_mtimes(store: &Path, when: std::time::SystemTime) -> Result<usize, String> {
     let mut aged = 0;
     let mut dirs = vec![store.join(PROJECT)];
     while let Some(dir) = dirs.pop() {
@@ -568,7 +604,7 @@ pub fn age_runes(store: &Path) -> Result<usize, String> {
                 fs::File::options()
                     .write(true)
                     .open(entry.path())
-                    .and_then(|f| f.set_modified(past))
+                    .and_then(|f| f.set_modified(when))
                     .map_err(|e| e.to_string())?;
                 aged += 1;
             }

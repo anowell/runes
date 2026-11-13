@@ -227,6 +227,8 @@ fn dump(s: &S) -> Vec<String> {
         "SELECT seq, hash, timestamp, authors, message, batch FROM changes ORDER BY seq",
         "SELECT vertex, seq FROM history ORDER BY vertex, seq",
         "SELECT r.path, d.dep_id FROM rune_deps d JOIN runes r ON r.rowid = d.rune ORDER BY 1, 2",
+        "SELECT r.path, l.kind, l.target FROM rune_links l JOIN runes r ON r.rowid = l.rune ORDER BY 1, 2, 3",
+        "SELECT old_id, new_id FROM identities ORDER BY 1",
     ] {
         let mut stmt = conn.prepare(sql).unwrap();
         let n = stmt.column_count();
@@ -304,10 +306,13 @@ fn cache_ingests_changes_made_outside_this_process() {
 // ---- drift (rn-7qd's cases) ----
 
 #[test]
-fn drift_same_second_edit_detected() {
+fn drift_same_second_edit_detected_by_ns_mtime() {
     let s = setup("idx-same-second");
     let id = s.new_rune("Same second");
-    // Same size, written right after the commit (same second).
+    // Same size, written right after the commit (same second): the
+    // nanosecond mtime differs, so the read hashes the file again. Without
+    // that (a coarse clock, a kept mtime) the edit is missed:
+    // `same_size_edit_with_the_same_mtime_is_missed_until_reread`.
     s.edit_file(&id, "# Same second", "# Same secoNd");
     let row = s.row(&[], &id).unwrap();
     assert_eq!(row["title"], "Same secoNd");
@@ -809,6 +814,7 @@ fn check_against_truth(s: &S, step: usize, exact: bool) {
                 .collect()
         };
     let want_rows = simple(&want);
+    let engine = s.engine();
     let normalize = |m: BTreeMap<String, (String, String)>| -> BTreeMap<String, (String, String)> {
         m.into_iter()
             .map(|(k, (st, t))| {
@@ -820,10 +826,23 @@ fn check_against_truth(s: &S, step: usize, exact: bool) {
             })
             .collect()
     };
-    // Fresh: exactly the files.
-    let fresh = normalize(rows(&["all", "--fresh", "--limit", "1000"]));
-    assert_eq!(fresh, want_rows, "step {step}: list --fresh");
-    // Not fresh: every row returned exists and shows current fields.
+    // Not fresh, first (before any fresh read re-ingests everything):
+    // every row returned exists and shows current fields, and is
+    // modified exactly when the engine says so. The default page too.
+    for args in [&["all", "--limit", "1000"][..], &[][..]] {
+        let listed = items(&s.list(args));
+        for r in &listed {
+            let id = r["id"].as_str().unwrap();
+            let rel = Path::new(r["relPath"].as_str().unwrap());
+            if engine.is_tracked(rel).unwrap() && r["conflict"].is_null() {
+                assert_eq!(
+                    uncommitted(r),
+                    engine.is_modified(rel).unwrap(),
+                    "step {step}: {args:?} modified of {id}"
+                );
+            }
+        }
+    }
     let paged = normalize(rows(&["all", "--limit", "1000"]));
     for (id, fields) in &paged {
         assert_eq!(
@@ -832,9 +851,21 @@ fn check_against_truth(s: &S, step: usize, exact: bool) {
             "step {step}: list row {id}"
         );
     }
+    let page = normalize(rows(&[]));
+    for (id, fields) in &page {
+        assert_eq!(
+            Some(fields),
+            want_rows.get(id),
+            "step {step}: default page row {id}"
+        );
+        assert!(!fields.0.starts_with("closed"), "step {step}: {id} closed");
+    }
     if exact {
         assert_eq!(paged, want_rows, "step {step}: list after commit");
     }
+    // Fresh: exactly the files.
+    let fresh = normalize(rows(&["all", "--fresh", "--limit", "1000"]));
+    assert_eq!(fresh, want_rows, "step {step}: list --fresh");
     // Filters: open runes.
     let open = normalize(rows(&["--fresh", "--limit", "1000"]));
     let want_open: BTreeMap<_, _> = want_rows
@@ -896,7 +927,7 @@ fn check_against_truth(s: &S, step: usize, exact: bool) {
 #[test]
 fn index_answers_match_a_scan_of_the_files() {
     let s = setup("idx-oracle");
-    // RUNES_ORACLE_SEED explores other sequences; the suite runs one.
+    // RUNES_ORACLE_SEED explores other sequences; the suite runs one seed.
     let seed = std::env::var("RUNES_ORACLE_SEED")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1020,4 +1051,294 @@ fn index_answers_match_a_scan_of_the_files() {
         eprintln!("step {step} done");
         check_against_truth(&s, step, exact);
     }
+}
+
+// ---- rn-xzr review findings ----
+
+impl S {
+    /// `n` runes written by hand next to `beside`'s file and recorded in one
+    /// `commit --store`; returns their ids.
+    fn bulk(&self, beside: &str, prefix: char, n: usize, status: &str) -> Vec<String> {
+        let dir = self.file(beside).parent().unwrap().to_path_buf();
+        let ids: Vec<String> = (0..n)
+            .map(|i| {
+                let short = format!("{prefix}{i:04}");
+                fs::write(
+                    dir.join(format!("{short}--bulk-{i}.md")),
+                    format!(
+                        "---\ntask \"proj-{short}\" {{\n  status \"{status}\"\n}}\n---\n\n# Bulk {i}\n"
+                    ),
+                )
+                .unwrap();
+                format!("proj-{short}")
+            })
+            .collect();
+        self.ok(&["commit", "--store", "test"]);
+        ids
+    }
+}
+
+fn set_mtime(path: &Path, when: std::time::SystemTime) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+}
+
+/// H1: a page whose rows keep drifting out of the filter is settled until
+/// no row it returns drifted, however many rounds that takes.
+#[test]
+fn listing_settles_every_round_after_a_bulk_direct_edit() {
+    let s = setup("idx-bulk-drift");
+    let first = s.new_rune("First");
+    let ids = s.bulk(&first, 'b', 260, "todo");
+    s.list(&[]);
+    for id in &ids[..250] {
+        s.edit_file(id, "status \"todo\"", "status \"closed\"");
+    }
+    let listing = s.list(&[]);
+    for row in items(&listing) {
+        let id = row["id"].as_str().unwrap();
+        let text = fs::read_to_string(s.file(id)).unwrap();
+        let want = if text.contains("status \"closed\"") {
+            "closed"
+        } else {
+            "todo"
+        };
+        assert_eq!(status(&row), want, "{id}");
+        assert_eq!(want, "todo", "{id}: a closed rune in the open view");
+    }
+    // 10 bulk runes and `first` are still open.
+    assert_eq!(items(&listing).len(), 11);
+    assert_eq!(listing["total"], 11);
+}
+
+/// H2: a move to a project that sorts after the source keeps the old id
+/// resolvable, whether the next read is this process or another one.
+#[test]
+fn old_id_lookup_after_move_to_a_later_project() {
+    let s = setup("idx-old-id-later");
+    let id = s.new_rune("Wanderer");
+    s.list(&[]);
+    s.ok(&["move", &id, "--project", "zzz"]);
+    let shown = s.run(&["show", &id]);
+    assert!(shown.status.success(), "{}", text(&shown.stderr));
+    assert!(
+        text(&shown.stderr).contains(&format!("{id} is now zzz-")),
+        "{}",
+        text(&shown.stderr)
+    );
+    // The same rename recorded by another process (the library alone).
+    let id2 = s.new_rune("Second wanderer");
+    s.list(&[]);
+    let rel = s.file(&id2).strip_prefix(&s.path).unwrap().to_path_buf();
+    let short = id2.strip_prefix("proj-").unwrap();
+    let text_now = fs::read_to_string(s.path.join(&rel)).unwrap();
+    let new_rel = PathBuf::from("zzz").join(format!("{short}--second-wanderer.md"));
+    fs::create_dir_all(s.path.join("zzz")).unwrap();
+    let engine = s.engine();
+    let lock = engine.lock_write().unwrap();
+    engine.move_path(&lock, &rel, &new_rel).unwrap();
+    fs::write(
+        s.path.join(&new_rel),
+        text_now.replace(&format!("\"{id2}\""), &format!("\"zzz-{short}\"")),
+    )
+    .unwrap();
+    engine
+        .record(
+            &lock,
+            &[rel.clone(), new_rel.clone()],
+            &ChangeMeta::new("moved elsewhere", Author::new("Other", "other@x")),
+        )
+        .unwrap()
+        .unwrap();
+    drop(lock);
+    drop(engine);
+    let shown = s.run(&["show", &id2]);
+    assert!(shown.status.success(), "{}", text(&shown.stderr));
+    assert!(
+        text(&shown.stderr).contains(&format!("{id2} is now zzz-{short}")),
+        "{}",
+        text(&shown.stderr)
+    );
+}
+
+/// M1: a file restored with an older mtime is not taken as recorded by a
+/// cold rebuild.
+#[test]
+fn rebuild_does_not_trust_an_old_mtime() {
+    let s = setup("idx-old-mtime");
+    let id = s.new_rune("Recorded title");
+    s.edit_file(&id, "# Recorded title", "# Restored other text");
+    set_mtime(
+        &s.file(&id),
+        std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+    );
+    s.remove_index();
+    let row = s.row(&[], &id).unwrap();
+    assert_eq!(row["title"], "Restored other text");
+    assert_eq!(row["modified"], true);
+    assert!(s
+        .engine()
+        .is_modified(s.file(&id).strip_prefix(&s.path).unwrap())
+        .unwrap());
+}
+
+/// M2: old ids survive a cold rebuild (a deleted index, a schema bump).
+#[test]
+fn old_id_lookup_survives_a_rebuild() {
+    let s = setup("idx-old-id-rebuild");
+    let id = s.new_rune("Wanderer");
+    s.ok(&["move", &id, "--project", "other"]);
+    s.list(&[]);
+    s.db().pragma_update(None, "user_version", 5).unwrap();
+    let shown = s.run(&["show", &id]);
+    assert!(shown.status.success(), "{}", text(&shown.stderr));
+    assert!(
+        text(&shown.stderr).contains(&format!("{id} is now other-")),
+        "after a schema bump: {}",
+        text(&shown.stderr)
+    );
+    s.ok(&["store", "doctor", "test"]);
+    let shown = s.run(&["show", &id]);
+    assert!(
+        text(&shown.stderr).contains(&format!("{id} is now other-")),
+        "after store doctor: {}",
+        text(&shown.stderr)
+    );
+}
+
+/// M3: a damaged data page is rebuilt, not reported on every command.
+#[test]
+fn corrupt_data_page_rebuilds() {
+    let s = setup("idx-corrupt-page");
+    let first = s.new_rune("First");
+    s.bulk(&first, 'c', 2000, "todo");
+    assert_eq!(items(&s.list(&["--all"])).len(), 2001);
+    s.db()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    let len = fs::metadata(s.db_path()).unwrap().len();
+    assert!(len > 64 * 1024, "index of {len} bytes");
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = fs::File::options().write(true).open(s.db_path()).unwrap();
+        // Page-aligned, past the header and schema pages: a quarter, half
+        // and three quarters into the file.
+        for at in [len / 4, len / 2, len / 4 * 3] {
+            f.seek(SeekFrom::Start(at & !4095)).unwrap();
+            f.write_all(&[0xA5; 4096]).unwrap();
+        }
+    }
+    assert_eq!(items(&s.list(&["--all"])).len(), 2001);
+    assert_eq!(items(&s.search("Bulk", &["--all"])).len(), 2000);
+    assert!(s.ok(&["show", &first]).contains("First"));
+}
+
+/// M4: created/updated are the earliest and latest change times, the same
+/// in a rebuilt index as in one built change by change.
+#[test]
+fn rebuild_and_catch_up_agree_on_times() {
+    let s = setup("idx-times");
+    let id = s.new_rune("Timed");
+    s.list(&[]);
+    let rel = s.file(&id).strip_prefix(&s.path).unwrap().to_path_buf();
+    let engine = s.engine();
+    let lock = engine.lock_write().unwrap();
+    for (n, ts) in [(1, 2_000_000_000i64), (2, 1_000_000_000)] {
+        let path = s.path.join(&rel);
+        let mut body = fs::read_to_string(&path).unwrap();
+        body.push_str(&format!("\nline {n}\n"));
+        fs::write(&path, body).unwrap();
+        let mut meta = ChangeMeta::new(format!("dated {n}"), Author::new("Other", "o@x"));
+        meta.timestamp = Some(ts);
+        engine
+            .record(&lock, std::slice::from_ref(&rel), &meta)
+            .unwrap()
+            .unwrap();
+    }
+    drop(lock);
+    drop(engine);
+    s.list(&["--all"]);
+    let incremental = dump(&s);
+    s.remove_index();
+    s.list(&["--all"]);
+    assert_eq!(incremental, dump(&s));
+    let row = s.row(&[], &id).unwrap();
+    assert!(row["created"].as_str() <= row["updated"].as_str(), "{row}");
+}
+
+/// M5, a documented limit: a same-size edit that keeps the file's mtime
+/// (`cp -p`, `rsync -t`, or two writes inside one mtime tick) is not seen
+/// by reads, `--fresh` included, until something re-reads the file
+/// (`commit`, `store doctor`).
+#[test]
+fn same_size_edit_with_the_same_mtime_is_missed_until_reread() {
+    let s = setup("idx-same-mtime");
+    let id = s.new_rune("Same mtime");
+    s.list(&[]);
+    let path = s.file(&id);
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    s.edit_file(&id, "# Same mtime", "# Same mtimE");
+    set_mtime(&path, before);
+    assert_eq!(s.row(&[], &id).unwrap()["title"], "Same mtime");
+    assert_eq!(s.row(&["--fresh"], &id).unwrap()["title"], "Same mtime");
+    s.ok(&["store", "doctor", "test"]);
+    let row = s.row(&[], &id).unwrap();
+    assert_eq!(row["title"], "Same mtimE");
+    assert_eq!(row["modified"], true);
+}
+
+/// The oracle over a store larger than a page, edited in bulk by hand
+/// between reads (multi-round settling, M6 of the rn-xzr review).
+#[test]
+fn index_answers_match_after_bulk_direct_edits() {
+    let s = setup("idx-oracle-bulk");
+    let first = s.new_rune("First tok0x");
+    let ids = s.bulk(&first, 'd', 150, "todo");
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let statuses = ["todo", "wip", "closed"];
+    for step in 0..4 {
+        for _ in 0..90 {
+            let id = &ids[rng.below(ids.len())];
+            let path = s.file(id);
+            let text = fs::read_to_string(&path).unwrap();
+            let line = text
+                .lines()
+                .find(|l| l.trim_start().starts_with("status "))
+                .unwrap()
+                .to_string();
+            let st = statuses[rng.below(3)];
+            fs::write(
+                &path,
+                text.replacen(&line, &format!("  status \"{st}\""), 1),
+            )
+            .unwrap();
+        }
+        check_against_truth(&s, step, false);
+        if step == 2 {
+            s.ok(&["commit", "--store", "test"]);
+            check_against_truth(&s, step, true);
+        }
+    }
+}
+
+/// L2: a recorded file that is not valid UTF-8 is clean, in the engine and
+/// in a rebuilt index (recorded bytes are compared, not lossy text).
+#[test]
+fn invalid_utf8_rune_is_clean_once_recorded() {
+    let s = setup("idx-bytes");
+    let id = s.new_rune("Bytes");
+    let path = s.file(&id);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.extend_from_slice(b"\nraw \xff\xfe bytes\n");
+    fs::write(&path, bytes).unwrap();
+    s.ok(&["commit", &id]);
+    let rel = path.strip_prefix(&s.path).unwrap().to_path_buf();
+    assert!(!s.engine().is_modified(&rel).unwrap());
+    assert_eq!(s.row(&[], &id).unwrap()["modified"], false);
+    s.remove_index();
+    assert_eq!(s.row(&[], &id).unwrap()["modified"], false);
 }
