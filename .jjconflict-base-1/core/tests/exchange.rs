@@ -469,6 +469,62 @@ fn push_into_store_with_draft_keeps_draft() {
     assert_eq!(a.changes(), b.changes());
 }
 
+/// A pulled change to a file with a local draft must never be undone
+/// silently when the draft is recorded later: recording it is refused until
+/// the draft is accepted over the pulled text, discarded, or made to
+/// include it.
+#[test]
+fn recording_a_draft_behind_a_pull_is_refused() {
+    let (a, b) = pair("behind");
+    let x = a.new_rune("ggggg", "base");
+    pull(&b, &a);
+    a.edit(&x, "pulled edit");
+    let draft = rune("ggggg", "my draft");
+    fs::write(b.root.join(&x), &draft).unwrap();
+    let p = pull(&b, &a);
+    assert_eq!(p.outcome.applied.drafts_kept, vec![x.clone()]);
+    assert_eq!(b.read(&x), draft);
+    let lock = b.engine.lock_write().unwrap();
+    let err = b
+        .engine
+        .record(&lock, std::slice::from_ref(&x), &meta("mine"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("changed underneath"), "{err}");
+    assert_eq!(b.engine.recorded_text(&x).unwrap().unwrap(), a.read(&x));
+    assert_eq!(b.engine.drafts_behind().unwrap(), vec![x.clone()]);
+    // Folding the pulled text into the draft by hand, then accepting it,
+    // records the result.
+    let merged = rune("ggggg", "pulled edit\n\nmy draft");
+    fs::write(b.root.join(&x), &merged).unwrap();
+    b.engine
+        .accept_drafts_behind(&lock, std::slice::from_ref(&x))
+        .unwrap();
+    b.engine
+        .record(&lock, std::slice::from_ref(&x), &meta("mine"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.engine.recorded_text(&x).unwrap().unwrap(), merged);
+    assert!(b.engine.drafts_behind().unwrap().is_empty());
+
+    // A draft that ends up equal to the pulled text clears on its own.
+    drop(lock);
+    pull(&a, &b);
+    a.edit(&x, "second pulled edit");
+    fs::write(b.root.join(&x), rune("ggggg", "another draft")).unwrap();
+    pull(&b, &a);
+    assert_eq!(b.engine.drafts_behind().unwrap(), vec![x.clone()]);
+    fs::write(b.root.join(&x), a.read(&x)).unwrap();
+    let lock = b.engine.lock_write().unwrap();
+    assert_eq!(
+        b.engine
+            .record(&lock, std::slice::from_ref(&x), &meta("noop"))
+            .unwrap(),
+        None
+    );
+    assert!(b.engine.drafts_behind().unwrap().is_empty());
+}
+
 #[test]
 fn pull_writes_moves_and_deletions() {
     let (a, b) = pair("move");

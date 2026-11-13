@@ -58,6 +58,8 @@ const ROOT_MESSAGE: &str = "runes: store root";
 const BOOKKEEPING_PREFIX: &str = "runes: ";
 /// The local list of changes recorded in this store, under `.pijul`.
 const RECORDED_HERE: &str = "runes-recorded";
+/// The local list of drafts left behind by a pull, under `.pijul`.
+const DRAFTS_BEHIND: &str = "runes-drafts-behind";
 
 fn channel_name() -> pc::small_string::SmallString {
     pc::small_string::SmallString::from_str(CHANNEL)
@@ -798,6 +800,7 @@ impl Engine {
         _lock: &WriteLock,
         groups: &[(Vec<PathBuf>, ChangeMeta)],
     ) -> Result<Vec<Option<ChangeHash>>> {
+        self.check_drafts_behind(groups.iter().flat_map(|(paths, _)| paths))?;
         let (txn, channel) = self.txn()?;
         let wc = WorkingCopy::from_root(&self.root);
         let mut out = Vec::new();
@@ -1317,6 +1320,107 @@ impl Engine {
         }
         e!("commit", txn.commit())?;
         Ok(ChangeHash(hash))
+    }
+
+    /// Files whose unrecorded edit a pull kept while applying changes to the
+    /// file underneath it (store-relative). Recording such a draft as it is
+    /// would undo the pulled changes, so [`Engine::record_each`] refuses it
+    /// until the draft equals the recorded text again or is accepted with
+    /// [`Engine::accept_drafts_behind`]. Until fold (rn-ghj) merges drafts
+    /// over pulled changes, this is what keeps them from being lost.
+    pub fn drafts_behind(&self) -> Result<Vec<PathBuf>> {
+        match fs::read_to_string(dot_dir(&self.root).join(DRAFTS_BEHIND)) {
+            Ok(text) => Ok(text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(PathBuf::from)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn set_drafts_behind(&self, paths: &BTreeSet<PathBuf>) -> Result<()> {
+        let file = dot_dir(&self.root).join(DRAFTS_BEHIND);
+        if paths.is_empty() {
+            return match fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            };
+        }
+        let text: String = paths
+            .iter()
+            .map(|p| format!("{}\n", p.to_string_lossy()))
+            .collect();
+        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &file)?;
+        Ok(())
+    }
+
+    /// Mark `paths` as holding a draft behind pulled changes.
+    pub(crate) fn mark_drafts_behind(&self, _lock: &WriteLock, paths: &[PathBuf]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut all: BTreeSet<PathBuf> = self.drafts_behind()?.into_iter().collect();
+        all.extend(paths.iter().cloned());
+        self.set_drafts_behind(&all)
+    }
+
+    /// Accept the drafts at `paths` as they are now, over the pulled
+    /// changes beneath them: the next record of them may undo those changes.
+    pub fn accept_drafts_behind(&self, _lock: &WriteLock, paths: &[PathBuf]) -> Result<()> {
+        let mut all: BTreeSet<PathBuf> = self.drafts_behind()?.into_iter().collect();
+        let before = all.len();
+        for p in paths {
+            all.remove(p);
+        }
+        if all.len() != before {
+            self.set_drafts_behind(&all)?;
+        }
+        Ok(())
+    }
+
+    /// Refuse to record a draft that a pull left behind (see
+    /// [`Engine::drafts_behind`]); forget those whose file now matches the
+    /// recorded text or is gone.
+    fn check_drafts_behind<'a>(&self, paths: impl Iterator<Item = &'a PathBuf>) -> Result<()> {
+        let behind: BTreeSet<PathBuf> = self.drafts_behind()?.into_iter().collect();
+        if behind.is_empty() {
+            return Ok(());
+        }
+        let mut cleared = BTreeSet::new();
+        let mut refused = Vec::new();
+        for path in paths {
+            let rel = PathBuf::from(internal(path)?);
+            if !behind.contains(&rel) {
+                continue;
+            }
+            let disk = fs::read_to_string(self.root.join(&rel)).ok();
+            if disk.is_none() || disk == self.recorded_text(&rel)? {
+                cleared.insert(rel);
+            } else {
+                refused.push(rel.display().to_string());
+            }
+        }
+        if !cleared.is_empty() {
+            let rest = behind.difference(&cleared).cloned().collect();
+            self.set_drafts_behind(&rest)?;
+        }
+        if refused.is_empty() {
+            return Ok(());
+        }
+        Err(Error::new(format!(
+            "{} changed underneath your uncommitted edit: a pull applied changes to it \
+             after you began editing, and recording your edit as it is would undo them. \
+             The pulled text is what `runes diff` compares against. Fold the pulled \
+             changes into your edit (or discard your edit), then commit; to record your \
+             edit over them anyway, commit with --over-pulled.",
+            refused.join(", ")
+        )))
     }
 
     /// Note changes recorded in this store, so that only they are signed

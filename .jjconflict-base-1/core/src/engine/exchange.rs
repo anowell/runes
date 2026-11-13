@@ -372,6 +372,8 @@ impl Engine {
             }
         }
         e!("commit", txn.commit())?;
+        let kept: Vec<PathBuf> = drafts.keys().map(PathBuf::from).collect();
+        self.mark_drafts_behind(_lock, &kept)?;
         Ok(Applied {
             applied,
             paths: paths.iter().map(PathBuf::from).collect(),

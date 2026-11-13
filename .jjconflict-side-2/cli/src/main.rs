@@ -404,6 +404,10 @@ struct CommitArgs {
     /// Override commit author (email or "Name <email>")
     #[arg(long)]
     author: Option<String>,
+    /// Record an edit made before a pull changed the same rune, even though
+    /// recording it undoes the pulled changes
+    #[arg(long = "over-pulled")]
+    over_pulled: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -4019,6 +4023,7 @@ fn run_commit(args: CommitArgs) -> Result<()> {
         project: project_flag,
         message,
         author,
+        over_pulled,
     } = args;
     let (cfg, user_cfg, cwd) = load_context()?;
 
@@ -4064,6 +4069,17 @@ fn run_commit(args: CommitArgs) -> Result<()> {
 
     let msg = message.unwrap_or_else(|| format!("Record changes for {scope_label}"));
     let author = resolve_commit_author(&user_cfg, author.as_deref())?;
+    if over_pulled {
+        // Accept the drafts in scope over the pulled changes beneath them.
+        let engine = engine_for(&store)?;
+        let lock = engine.lock_write()?;
+        let chosen: Vec<PathBuf> = engine
+            .drafts_behind()?
+            .into_iter()
+            .filter(|p| paths.is_empty() || paths.iter().any(|s| p.starts_with(s)))
+            .collect();
+        engine.accept_drafts_behind(&lock, &chosen)?;
+    }
     // A single rune names its file; a project or store scope records what
     // changed under it.
     match (&target, paths.first()) {
