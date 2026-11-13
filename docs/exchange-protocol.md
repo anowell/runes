@@ -252,8 +252,12 @@ or the next write lock puts each changed file back to its recorded text
 (or removes it if it was absent). Before this, the next pull took such
 files for drafts and folded them, repeating the pulled comments in a rune
 nobody edited (e2e finding H2). Shown: `cli/tests/killed_apply.rs`.
-An amended change (one that replaces others) is refused while the batch is
-checked, before anything is applied. The index needs no step
+An amended change (one that replaces others) is left out of the batch with
+every change of the batch that depends on it, and its file is removed; the
+rest applies, and a pull lists what was left out (`refused` in `--json`,
+`not applied:` lines otherwise; a `put` does not report it). Shown:
+`core/tests/incoming.rs::exchange_leaves_an_amended_change_out_of_a_batch`.
+The index needs no step
 here: every index of the store compares its channel checkpoint with the
 store on its next read and ingests the changes since (docs/schema.md, Index),
 whoever applied them, a `serve` for another machine included (Shown:
@@ -292,7 +296,7 @@ rune is pulled (review finding C1, pinned as an expected failure by
 `--store` and `--remote` (default `origin`, else the only remote). With the
 global `--json` they print one object (docs/schema.md, JSON output):
 `{"schema": 1, "store", "remote", "pulled", "pushed", "signed",
-"conflicts": [ids], "draftsKept": [ids], "signatureProblems", "repaired",
+"conflicts": [ids], "draftsKept": [ids], "signatureProblems", "refused", "repaired",
 "merge"}`, where `merge` is null when nothing was pulled, else
 `{"merged", "draftKept", "resolutions", "conflicts": [{"area", "reason",
 "prompt"}]}` for the pull side;

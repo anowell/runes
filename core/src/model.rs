@@ -118,10 +118,7 @@ fn parse_root_line(line: &str, doc: &mut RuneDoc) -> Result<()> {
         .next()
         .ok_or_else(|| Error::new("frontmatter missing root node kind"))?;
     let arg = parts.next().unwrap_or("").trim_start();
-    let is_ident = kind
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic())
+    let is_ident = kind.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
         && kind
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
@@ -576,8 +573,7 @@ mod tests {
     /// `todo` (review of rn-ghj, `list` showed one).
     #[test]
     fn field_above_the_root_line_is_invalid_not_the_root() {
-        let text =
-            "---\n  status \"todo\"\ntask \"proj-abcde\" {\n  labels \"x\"\n}\n---\n\n# T\n";
+        let text = "---\n  status \"todo\"\ntask \"proj-abcde\" {\n  labels \"x\"\n}\n---\n\n# T\n";
         let err = parse_doc_text(text, Path::new("proj/0bd/abcde--t.md")).unwrap_err();
         assert!(err.to_string().contains("root node"), "{err}");
         let ok = "---\ntask \"proj-abcde\" {\n  status \"todo\"\n}\n---\n\n# T\n";

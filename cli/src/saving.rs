@@ -9,10 +9,10 @@ use runes_core::cache;
 use runes_core::config::Store;
 use runes_core::engine::{ChangeMeta, WriteLock};
 use runes_core::identity::MAILMAP_FILE;
+use runes_core::merge::same_rendering;
 use runes_core::merge::{self, Area, Base, Conflict, Edit, Saved};
 use runes_core::Result;
 use serde_json::{json, Value};
-use runes_core::merge::same_rendering;
 use std::path::{Path, PathBuf};
 
 /// The recorded state of the rune at `path` (absolute), and its file's

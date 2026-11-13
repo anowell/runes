@@ -984,11 +984,7 @@ fn sync_trial_full(seed: u64, rounds: usize, log: &mut Vec<String>) -> Result<()
     res
 }
 
-fn sync_trial_full_pinned(
-    seed: u64,
-    rounds: usize,
-    log: &mut Vec<String>,
-) -> Result<(), Failure> {
+fn sync_trial_full_pinned(seed: u64, rounds: usize, log: &mut Vec<String>) -> Result<(), Failure> {
     let mut rng = Rng(seed);
     let (hub, ms, first) = network(&format!("smf-{seed:x}"), 3);
     // A second project to move runes to.

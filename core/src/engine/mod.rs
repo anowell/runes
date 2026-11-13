@@ -361,7 +361,10 @@ fn internal(path: &Path) -> Result<String> {
 pub fn os_random(buf: &mut [u8]) -> Result<()> {
     if let Some(seed) = test_env_u64("RUNES_TEST_RANDOM") {
         static CALLS: AtomicU64 = AtomicU64::new(0);
-        let mut x = seed ^ CALLS.fetch_add(1, Ordering::Relaxed).wrapping_mul(0xa076_1d64_78bd_642f);
+        let mut x = seed
+            ^ CALLS
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_mul(0xa076_1d64_78bd_642f);
         for b in buf.iter_mut() {
             x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
             let mut z = x;

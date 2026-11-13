@@ -76,6 +76,9 @@ struct Report {
     drafts: Vec<String>,
     /// Signature problems in what was received.
     signatures: Vec<String>,
+    /// Pulled changes not applied, with why (an amended change, and what
+    /// depends on one).
+    refused: Vec<String>,
     /// Damaged change files fetched again.
     repaired: usize,
     /// Whether a pull applied changes here (then merge ran on them).
@@ -100,6 +103,7 @@ impl Report {
             "conflicts": self.conflicts,
             "draftsKept": self.drafts,
             "signatureProblems": self.signatures,
+            "refused": self.refused,
             "repaired": self.repaired,
             "merge": self.merge_json(),
         });
@@ -156,6 +160,9 @@ impl Report {
         }
         for problem in &self.signatures {
             println!("signature: {problem}");
+        }
+        for why in &self.refused {
+            println!("not applied: {why}");
         }
         for err in &self.errors {
             eprintln!("error: {err}");
@@ -253,6 +260,12 @@ fn do_pull(store: &Store, url: &str, remote: &str, report: &mut Report) -> Resul
         report.merged = true;
     }
     report.resolutions += merge.report.resolutions.len();
+    report.refused.extend(
+        merge
+            .refused
+            .iter()
+            .map(|(h, why)| format!("{h}: {}", escape(why))),
+    );
     report
         .merge_conflicts
         .extend(merge.report.conflicts.iter().cloned());

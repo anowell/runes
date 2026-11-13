@@ -78,6 +78,36 @@ state; `runes commit <id>` records it. A prose overlap between the draft
 and the command's edit leaves conflict markers in the draft only; the
 recorded text is the command's.
 
+**Conflict markers are never text (rn-ghj, CLI fuzz).** Pijul labels a
+conflict's marker lines with the changes it walks to, and two renderings
+of one recorded state (the channel's, a fork with the newest changes
+undone, a fork with a command's change applied) can name different
+changes. So:
+
+- A file that equals the recorded text except for the labels on marker
+  lines is not a draft (`merge::same_rendering`, used by the save, the
+  incoming plan, `modified` and the index hash, which hashes a marker line
+  by its marker alone; index schema 10). Before, the next pull folded such
+  a file and recorded the marker lines into the temporary change
+  (`cli/tests/divergence.rs::relabelled_conflict_is_not_a_draft`,
+  `relabelled_conflict_is_not_folded_by_a_command`).
+- Before recording a file that holds a recorded conflict, Runes gives its
+  markers the labels the channel draws now (`merge::relabel_markers`):
+  Pijul's record takes a marker whose label it does not draw for a line
+  of text (`edit_of_a_relabelled_conflict_records_no_marker_text`).
+- A file holding a complete marker block that the channel does not draw
+  (markers left in a draft by a fold, or pasted) is refused by `commit`
+  and every record: "… holds conflict markers that are not a conflict
+  recorded in the store …"; the person removes the marker lines and
+  records again. A `=======` setext underline outside a block is text.
+- A temporary fold change (author `unrecorded draft`) on the channel is an
+  error, checked after every fold (`save::drop_temporary`). The fuzzes
+  fail a trial whose log holds such a change or a change inserting a
+  marker line.
+- Two replicas moving one rune to the same project make two alive names
+  with the same path: that is not a name conflict, and the file is placed
+  there.
+
 **Order and crashes.** Every change and text is computed before anything
 is written; the file is written next; the command's change is applied to
 the channel last (crash points `save-after-changes`, `save-after-write`,
@@ -185,9 +215,9 @@ batch folds drafts again. A crash between the two (crash point
   change of the batch that depends on it, out of the batch, applies the
   rest, and lists what it left out with why (`Incoming::refused`; review
   M7, `amended_change_policy`; the replica fuzz attempts one every 12th
-  op). The exchange still refuses a whole batch holding one, before
-  anything is written (`docs/exchange-protocol.md`), so a remote holding
-  an amended change blocks pulls from it until that is fixed there.
+  op). The exchange applies the same policy, and removes the left-out
+  change files (`exchange_leaves_an_amended_change_out_of_a_batch`); a
+  pull reports them as `refused`.
 
 Tests: `core/tests/incoming.rs`.
 
@@ -471,8 +501,11 @@ Two runes made concurrently with the same id are both kept; the
   checks after every operation that every line a person drafted is still
   in its file, and at the end that the files on disk are the same bytes on
   every replica and the hub, and that the index after catch-up equals a
-  cold rebuild. Timestamps are the wall clock, so it replays operations,
-  not hashes.
+  cold rebuild. Under the test guard, `RUNES_TEST_NOW` (epoch seconds)
+  and `RUNES_TEST_RANDOM` (a seed) pin the clock and Runes' randomness
+  (store ids, rune ids, temporary names); the fuzz pins both per machine,
+  so a trial replays to the same change files. `RUNES_TEST_KEEP=1` keeps
+  the test homes for inspection.
 
 ## Known limits
 
@@ -504,13 +537,21 @@ Two runes made concurrently with the same id are both kept; the
   while the same inputs applied in the builder's log order rebuild it
   exactly: the inputs draw the file differently by apply order. Pinned
   by `soak_unknowns_replay_as_classified` (trial 0xc1a55165); the fuzz
-  checks it with `merge::rebuild_in_log_order`.
+  checks it with `merge::rebuild_in_log_order`. The mismatch is the
+  verify's apply order (inputs sorted by hash, dependencies first) against
+  the builder's log order, on top of pijul-core drawing by apply order;
+  building and verifying on one canonical history-order replay would close
+  it (not done).
 - **rn-c3w case 7.** With no recorded prose resolution, replicas holding
   the same changes can draw a file differently, one with a deletion
   conflict around an untouched comment and the others clean; replaying
   each replica's own log in its order on a fresh store, with no resolver,
   reproduces each rendering, so apply order alone decides it. Pinned by
-  `soak_unknowns_replay_as_classified` (trial 0x60a3018b; not minimized).
+  `soak_unknowns_replay_as_classified` (trial 0x60a3018b; not minimized;
+  0x80a20155, a deletion conflict around an untouched comment drawn in
+  three of four apply orders with every Runes resolution dropped, is the
+  same shape; the fuzz classifies it rn-c3w/2). The fuzz's person
+  resolves such a conflict as prose.
 - **Concurrent renames.** A rune renamed concurrently to two names is
   output under either name at random. Same id, same text, different path.
   Pinned by `known_concurrent_rename_name_is_nondeterministic`.

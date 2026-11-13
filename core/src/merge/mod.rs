@@ -79,7 +79,13 @@ pub fn same_conflicted_lines(a: &[u8], b: &[u8]) -> bool {
     let lines = |t: &[u8]| {
         let mut v: Vec<Vec<u8>> = t
             .split(|c| *c == b'\n')
-            .map(|l| if is_marker(l) { l[..7].to_vec() } else { l.to_vec() })
+            .map(|l| {
+                if is_marker(l) {
+                    l[..7].to_vec()
+                } else {
+                    l.to_vec()
+                }
+            })
             .collect();
         v.sort();
         v

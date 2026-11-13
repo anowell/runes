@@ -229,9 +229,9 @@ pub fn repair(engine: &Engine, lock: &WriteLock) -> Result<Option<Incoming>> {
 /// Refuse a change that amends others (beta.26 `ChangeMetadata.replaces`).
 /// Honouring one would unrecord changes on arrival, which depends on what
 /// the receiver holds (a change built on the amended one blocks it), so
-/// replicas could end apart. [`apply_incoming`] leaves such a change (and
-/// its dependents) out of a batch; the exchange's receive check refuses
-/// the batch, before anything is written.
+/// replicas could end apart. [`apply_incoming`] and the exchange's apply
+/// leave such a change (and its dependents) out of a batch, and apply the
+/// rest.
 pub(crate) fn refuse_if_amended(change: &pc::change::Change, h: &Hash) -> Result<()> {
     if change.hashed.replaces_chain().is_empty() {
         return Ok(());
@@ -756,10 +756,9 @@ fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
             before.is_some_and(|o| {
                 super::same_rendering(o.as_bytes(), b)
                     || super::same_conflicted_lines(o.as_bytes(), b)
-            })
-                || mid
-                    .get(&t.v)
-                    .is_some_and(|m| super::same_rendering(m.as_bytes(), b))
+            }) || mid
+                .get(&t.v)
+                .is_some_and(|m| super::same_rendering(m.as_bytes(), b))
                 || new_text
                     .get(&t.v)
                     .is_some_and(|n| super::same_rendering(n.as_bytes(), b))

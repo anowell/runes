@@ -321,6 +321,41 @@ fn amended_change_policy() {
     assert_eq!((rs[1].log(), rs[1].read(PATH)), before);
 }
 
+/// The exchange applies the same policy (rn-ghj, review M7): a received
+/// batch with an amended change in it applies the rest, reports the amend
+/// as refused and keeps no file of it. Before, the receive check refused
+/// the whole batch, so every later pull from that peer failed.
+#[test]
+fn exchange_leaves_an_amended_change_out_of_a_batch() {
+    let rs = stores("amend-ex", 1);
+    let h = rs[0].edit(|t| comment(t, "first"), "origin", T0 + 10);
+    let amend = testing::amend(&rs[0].engine, h, |t| comment(t, "first, amended"), PATH).unwrap();
+    let h2 = rs[0].edit(|t| comment(t, "second"), "origin", T0 + 20);
+    let batch: Vec<(ChangeHash, Vec<u8>)> = [h, amend, h2]
+        .iter()
+        .map(|x| {
+            (
+                *x,
+                std::fs::read(testing::change_file(&rs[0].engine, *x)).unwrap(),
+            )
+        })
+        .collect();
+    let out = runes_core::exchange::receive_batch(&rs[1].engine, &batch).unwrap();
+    let refused = &out.applied.merge.refused;
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].0, amend);
+    assert!(refused[0].1.contains("amends"), "{refused:?}");
+    assert_eq!(out.applied.applied, vec![h, h2]);
+    assert!(!rs[1].log().contains(&amend));
+    assert!(!testing::change_file(&rs[1].engine, amend).exists());
+    let text = rs[1].read(PATH);
+    assert!(
+        text.contains("first\n") && text.contains("second\n"),
+        "{text}"
+    );
+    assert!(!text.contains("amended"), "{text}");
+}
+
 const CHILD: &str = "RUNES_INCOMING_CHILD";
 
 /// Child side of the kill -9 test: apply what `from` has to `to`.

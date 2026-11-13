@@ -169,12 +169,17 @@ fn relabelled_conflict_is_not_a_draft() {
     let path = ms[1].store().join(ms[1].rel(&id));
     fs::write(&path, relabel(&conflicted)).unwrap();
     let show = ms[1].json(&["show", &sid]);
-    assert_eq!(show["modified"], false, "a relabelled conflict is no edit: {show}");
+    assert_eq!(
+        show["modified"], false,
+        "a relabelled conflict is no edit: {show}"
+    );
     // A person resolves on r0 (keeps both comments, drops the markers).
     let text = ms[0].read(&id);
     let resolved: String = text
         .lines()
-        .filter(|l| !(l.starts_with(">>>>>>>") || l.starts_with("=======") || l.starts_with("<<<<<<<")))
+        .filter(|l| {
+            !(l.starts_with(">>>>>>>") || l.starts_with("=======") || l.starts_with("<<<<<<<"))
+        })
         .map(|l| format!("{l}\n"))
         .collect();
     fs::write(ms[0].store().join(ms[0].rel(&id)), &resolved).unwrap();
@@ -269,7 +274,9 @@ fn edit_of_a_relabelled_conflict_records_no_marker_text() {
     let lines = |t: String| {
         let mut v: Vec<String> = t
             .lines()
-            .filter(|l| !l.starts_with(">>>>>>>") && !l.starts_with("=======") && !l.starts_with("<<<<<<<"))
+            .filter(|l| {
+                !l.starts_with(">>>>>>>") && !l.starts_with("=======") && !l.starts_with("<<<<<<<")
+            })
             .map(String::from)
             .collect();
         v.sort();

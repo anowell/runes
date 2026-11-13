@@ -54,7 +54,8 @@ pub fn stat(path: &Path) -> Option<Stat> {
 /// (`merge::same_rendering`).
 pub fn hash(bytes: &[u8]) -> String {
     let marker = |l: &[u8]| {
-        l.len() > 7 && (l.starts_with(b">>>>>>>") || l.starts_with(b"=======") || l.starts_with(b"<<<<<<<"))
+        l.len() > 7
+            && (l.starts_with(b">>>>>>>") || l.starts_with(b"=======") || l.starts_with(b"<<<<<<<"))
     };
     if !bytes.split(|c| *c == b'\n').any(marker) {
         return blake3::hash(bytes).to_hex()[..32].to_string();

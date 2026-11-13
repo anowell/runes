@@ -435,7 +435,7 @@ included.
 | `list --kind milestones` | collection of `id`, `kind`, `status`, `title`, `assignee`, `labels`, `store`, `project`, `path`, `relPath`, `archived`, `children` (`{total, closed, wip, todo, completePct}`) |
 | `log` | collection of `revision`, `time`, `authors`, `verification`, `message`, `runes` (ids); with `--section`: `revision`, `time`, `message`, `diff` (lines). `authors`: `[{name, email}]`, the person as the store's key claims attribute them, then `{name, role: "agent"}` when an agent acted for them. `verification`: `{state}`, `state` one of `signed` (with `person`), `unsigned`, `invalid` (with `reason`), `bookkeeping` |
 | `diff` | `id`, `store`, `path`, `relPath`, `revision`, `from`, `to`, `changed`, `diff` (unified text) |
-| `pull`, `push`, `sync` | `store`, `remote`, `pulled`, `pushed`, `signed`, `conflicts` (ids), `draftsKept` (ids), `signatureProblems`, `repaired`, `merge` (null when nothing was pulled, else `merged`, `draftKept`, `resolutions`, `conflicts`); a failure adds `error` (above) beside what did succeed |
+| `pull`, `push`, `sync` | `store`, `remote`, `pulled`, `pushed`, `signed`, `conflicts` (ids), `draftsKept` (ids), `signatureProblems`, `refused` (pulled changes not applied, with why), `repaired`, `merge` (null when nothing was pulled, else `merged`, `draftKept`, `resolutions`, `conflicts`); a failure adds `error` (above) beside what did succeed |
 | `store clone` | `name`, `path`, `url`, `remote` (`origin`), `fetched`, `default`, `cloned` (true); a URL a store already has is pulled instead: the `pull` fields + `name`, `path`, `url`, `cloned` (false) |
 | `store publish` | `store`, `remote`, `url`, `pushed`, `signed` |
 | `store remote add` | `store`, `name`, `url` |

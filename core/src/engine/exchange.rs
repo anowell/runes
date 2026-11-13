@@ -394,9 +394,9 @@ impl Engine {
                 let change = super::change_file::parse(bytes, &hash.0)
                     .map_err(|e| Error::new(format!("change {hash}: {e}")))?;
                 check_change(&change).map_err(|e| Error::new(format!("change {hash}: {e}")))?;
-                // Amended changes are refused (rn-ghj), like an unsafe path:
-                // before any change of the call is saved.
-                crate::merge::refuse_if_amended(&change, &hash.0)?;
+                // An amended change is saved like any other: the apply
+                // leaves it (and what depends on it) out of the batch, and
+                // removes its file (rn-ghj, review M7).
                 Ok::<_, Error>(change)
             })?;
             checked.push((*hash, *bytes, change));
@@ -808,9 +808,40 @@ impl Engine {
                 Err(e) => return Err(self.note_damaged(*h, &e.to_string())),
             };
             check_change(&change)?;
-            crate::merge::refuse_if_amended(&change, &h.0)?;
             pending.push((h.0, Arc::new(change)));
         }
+        // Amended changes, and the changes of the batch that depend on one,
+        // are left out; the rest applies (rn-ghj, review M7: as
+        // `merge::apply_incoming` does).
+        let mut refused: Vec<(ChangeHash, String)> = Vec::new();
+        for (h, change) in &pending {
+            if let Err(e) = crate::merge::refuse_if_amended(change, h) {
+                refused.push((ChangeHash(*h), e.to_string()));
+            }
+        }
+        loop {
+            let before = refused.len();
+            for (h, change) in &pending {
+                if refused.iter().any(|(r, _)| r.0 == *h) {
+                    continue;
+                }
+                if let Some(d) = change
+                    .hashed
+                    .dependencies
+                    .iter()
+                    .find(|d| refused.iter().any(|(r, _)| r.0 == **d))
+                {
+                    refused.push((
+                        ChangeHash(*h),
+                        format!("it depends on {}, which was not applied", d.to_base32()),
+                    ));
+                }
+            }
+            if refused.len() == before {
+                break;
+            }
+        }
+        pending.retain(|(h, _)| !refused.iter().any(|(r, _)| r.0 == *h));
         clock.lap("apply.load");
         let ordered = self.order_by_deps(&txn, &channel, pending)?;
         if !ordered.is_empty() {
@@ -1032,7 +1063,12 @@ impl Engine {
         // resolutions, drafts folded on top of the new state (they stay
         // unrecorded), new and moved files placed. It drops the marker
         // `begin_apply` wrote.
-        let merge = crate::merge::after_apply(self, lock, &applied)?;
+        let mut merge = crate::merge::after_apply(self, lock, &applied)?;
+        // The refused changes' files go: the channel does not hold them.
+        for (h, _) in &refused {
+            self.remove_change_file(*h);
+        }
+        merge.refused = refused;
         clock.lap("apply.merge");
         // Drafts kept: folded, or left untracked where a change deleted
         // their file or a new file landed on it.

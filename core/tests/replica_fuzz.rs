@@ -1163,9 +1163,9 @@ impl Trial {
             testing::apply(&fresh.engine, &lock, &src.engine, &people)
                 .map_err(err("replay apply"))?;
         }
-        Ok(checkout(&fresh)?
-            .into_iter()
-            .any(|(p, t)| layout::path_id(Path::new(&p)).as_deref() == Some(id) && markers_outside_prose(&t)))
+        Ok(checkout(&fresh)?.into_iter().any(|(p, t)| {
+            layout::path_id(Path::new(&p)).as_deref() == Some(id) && markers_outside_prose(&t)
+        }))
     }
 
     /// Runes both renamed and deleted: their presence is a random choice.
