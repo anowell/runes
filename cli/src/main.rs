@@ -47,7 +47,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
-    /// Create a new rune doc (issue or milestone)
+    /// Create a new rune doc (task, bug, milestone, doc, decision, ...)
     New(NewArgs),
     /// List rune docs with optional filters
     List(ListArgs),
@@ -484,7 +484,7 @@ struct ArchiveArgs {
 struct DeleteArgs {
     /// Rune doc ID to delete
     id: String,
-    /// Skip confirmation prompt
+    /// Required to delete a recorded rune (a never-recorded draft needs none)
     #[arg(long)]
     force: bool,
     /// Skip auto-commit after delete
@@ -6407,7 +6407,7 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         )?;
         writeln!(
             out,
-            "  runes delete <id>                          # remove it"
+            "  runes delete <id> --force                  # remove it (a draft needs no --force)"
         )?;
         writeln!(out)?;
     }
@@ -6532,10 +6532,13 @@ fn write_quickstart(out: &mut impl io::Write, mode: QuickstartMode) -> Result<()
         )?;
         writeln!(
             out,
-            "  runes commit [-m <msg>]       # commit everything uncommitted"
+            "  runes commit [-m <msg>]       # record every uncommitted rune of the project"
         )?;
         writeln!(out, "  runes archive <id>            # archive a rune")?;
-        writeln!(out, "  runes delete <id>             # delete a rune")?;
+        writeln!(
+            out,
+            "  runes delete <id> --force     # delete a rune (a draft needs no --force)"
+        )?;
         writeln!(
             out,
             "  runes move <id> --project p   # move rune to another project"

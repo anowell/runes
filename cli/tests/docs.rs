@@ -2,9 +2,18 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Output;
+
+mod support;
+use support::TestEnv;
 
 /// The docs whose citations are checked.
-const DOCS: &[&str] = &["README.md", "AGENTS.md", "docs/framing.md", "docs/schema.md"];
+const DOCS: &[&str] = &[
+    "README.md",
+    "AGENTS.md",
+    "docs/framing.md",
+    "docs/schema.md",
+];
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -106,16 +115,26 @@ fn docs_claims_point_to_existing_evidence() {
         }
     }
     assert!(checked > 20, "only {checked} citations found");
-    assert!(missing.is_empty(), "cited but missing:\n{}", missing.join("\n"));
+    assert!(
+        missing.is_empty(),
+        "cited but missing:\n{}",
+        missing.join("\n")
+    );
 }
 
 #[test]
 fn citation_shapes() {
-    assert_eq!(repo_path("core/tests/licences.rs"), Some("core/tests/licences.rs"));
+    assert_eq!(
+        repo_path("core/tests/licences.rs"),
+        Some("core/tests/licences.rs")
+    );
     assert_eq!(repo_path("core/src/engine/"), Some("core/src/engine/"));
     assert_eq!(repo_path("cli/tests/support::TestEnv"), None);
     assert_eq!(repo_path("<project>/.kinds/<kind>.md"), None);
-    assert_eq!(function_name("reads_never_walk_history"), Some("reads_never_walk_history"));
+    assert_eq!(
+        function_name("reads_never_walk_history"),
+        Some("reads_never_walk_history")
+    );
     assert_eq!(
         function_name("model::tests::cross_replica_id_collision_rate"),
         Some("cross_replica_id_collision_rate")
@@ -148,5 +167,237 @@ fn readme_benchmark_table_matches_targets() {
         }
     }
     assert!(rows >= 10, "only {rows} rows read");
-    assert!(wrong.is_empty(), "README table drifted:\n{}", wrong.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "README table drifted:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// Words split like a shell would, for the quoted titles quickstart shows.
+fn shell_words(command: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut any = false;
+    for c in command.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            ' ' if !quoted => {
+                if any {
+                    words.push(std::mem::take(&mut word));
+                    any = false;
+                }
+            }
+            _ => {
+                word.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        words.push(word);
+    }
+    words
+}
+
+/// Every `runes ...` invocation a guide shows: code spans that start with
+/// `runes`, and lines that do, up to the comment or column gap after them.
+fn invocations(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = code_spans(text)
+        .into_iter()
+        .filter(|s| s == "runes" || s.starts_with("runes "))
+        .collect();
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line != "runes" && !line.starts_with("runes ") {
+            continue;
+        }
+        let end = [line.find("  "), line.find(" #")]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(line.len());
+        let command = &line[..end];
+        // The header line: `runes - A local-first ...`.
+        if command.starts_with("runes - ") {
+            continue;
+        }
+        out.push(command.to_string());
+    }
+    out
+}
+
+/// The arguments of an invocation, placeholders filled: `<id>` becomes a
+/// value and `[-m <msg>]` its contents.
+fn invocation_args(command: &str) -> Vec<String> {
+    shell_words(command.trim_start_matches("runes"))
+        .into_iter()
+        .map(|w| w.trim_matches(|c| c == '[' || c == ']').to_string())
+        .map(|w| {
+            if w.starts_with('<') {
+                "x".to_string()
+            } else {
+                w
+            }
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Every `--flag` a guide names, in commands or in prose.
+fn long_flags(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, _) in text.match_indices("--") {
+        let rest = &text[i + 2..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_lowercase() || *c == '-')
+            .collect();
+        let before = text[..i].chars().last();
+        if name.len() > 1 && before.is_none_or(|c| !c.is_alphanumeric() && c != '-') {
+            out.push(format!("--{name}"));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn run(env: &TestEnv, dir: &Path, args: &[&str]) -> Output {
+    env.runes()
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run runes")
+}
+
+fn stdout_ok(env: &TestEnv, dir: &Path, args: &[&str]) -> String {
+    let out = run(env, dir, args);
+    assert!(
+        out.status.success(),
+        "runes {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Every guide `runes quickstart` writes (both audiences, before and after
+/// setup) and the skill `runes init` installs names only subcommands and
+/// flags the clap definition has: each invocation parses up to `--help`,
+/// and each `--flag` named in prose appears in some command's help.
+#[test]
+fn quickstart_mentions_only_existing_commands() {
+    let env = TestEnv::new("quickstart-commands");
+    let home = env.home().to_path_buf();
+    let work = home.join("work");
+    fs::create_dir_all(&work).unwrap();
+
+    let mut guides = Vec::new();
+    for audience in ["--agent", "--human"] {
+        guides.push(stdout_ok(&env, &work, &["quickstart", audience]));
+    }
+    stdout_ok(
+        &env,
+        &work,
+        &["config", "set", "user.email", "test@runes.dev", "--global"],
+    );
+    stdout_ok(&env, &work, &["store", "init", "proj", "--default"]);
+    stdout_ok(&env, &work, &["init", "--project", "demo"]);
+    for audience in ["--agent", "--human"] {
+        guides.push(stdout_ok(&env, &work, &["quickstart", audience]));
+    }
+    for skill in [
+        ".claude/skills/runes/SKILL.md",
+        ".agents/skills/runes/SKILL.md",
+    ] {
+        guides.push(fs::read_to_string(home.join(skill)).expect("skill installed"));
+    }
+
+    // Every subcommand's help, for the flags prose names.
+    let top = stdout_ok(&env, &work, &["--help"]);
+    let mut helps = top.clone();
+    let commands: Vec<String> = top
+        .split("Commands:")
+        .nth(1)
+        .unwrap()
+        .split("Options:")
+        .next()
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+        .filter(|c| c != "help")
+        .collect();
+    assert!(commands.len() > 10, "{commands:?}");
+    for command in &commands {
+        let help = stdout_ok(&env, &work, &[command, "--help"]);
+        for line in help.split("Commands:").nth(1).unwrap_or("").lines() {
+            if let Some(sub) = line.split_whitespace().next().filter(|s| *s != "help") {
+                if line.starts_with("  ") && !sub.starts_with('-') {
+                    helps.push_str(&stdout_ok(&env, &work, &[command, sub, "--help"]));
+                }
+            }
+        }
+        helps.push_str(&help);
+    }
+
+    let mut bad = Vec::new();
+    let mut seen = 0;
+    for guide in &guides {
+        for command in invocations(guide) {
+            let mut args = invocation_args(&command);
+            args.push("--help".into());
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            seen += 1;
+            let out = run(&env, &work, &args);
+            if !out.status.success() {
+                bad.push(format!(
+                    "`{command}`: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                ));
+            }
+        }
+        for flag in long_flags(guide) {
+            if !helps.contains(&format!("{flag} ")) && !helps.contains(&format!("{flag}\n")) {
+                bad.push(format!("flag {flag} is in no command's help"));
+            }
+        }
+    }
+    bad.sort();
+    bad.dedup();
+    assert!(seen > 50, "only {seen} invocations found");
+    assert!(
+        bad.is_empty(),
+        "quickstart names what clap lacks:\n{}",
+        bad.join("\n")
+    );
+}
+
+#[test]
+fn invocation_parsing() {
+    assert_eq!(
+        invocations("  runes list open      runes that aren't closed\n  runes edit <id> --title \"New title\"        # rename\n"),
+        vec!["runes list open", "runes edit <id> --title \"New title\""]
+    );
+    assert_eq!(invocations("Run `runes init` here"), vec!["runes init"]);
+    assert!(invocations("runes - A local-first issue tracker").is_empty());
+    assert_eq!(
+        invocation_args("runes commit [-m <msg>]"),
+        vec!["commit", "-m", "x"]
+    );
+    assert_eq!(
+        invocation_args("runes new \"Fix login bug\" --kind bug"),
+        vec!["new", "Fix login bug", "--kind", "bug"]
+    );
+    assert_eq!(
+        long_flags("--commit, -e or --no-commit; a-- b --x"),
+        vec!["--commit", "--no-commit"]
+    );
 }
