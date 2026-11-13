@@ -1,16 +1,19 @@
 # Runes
 
-A local-first, CLI-driven issue tracker. Runes stores issues as markdown files with KDL frontmatter, backed by version control. No server, no web UI — just files, your editor, and your VCS.
+A local-first, CLI-driven issue tracker. Runes keeps issues as markdown files
+with KDL frontmatter in a store, a directory whose history Runes records itself
+with the Pijul engine (`pijul-core`, linked in process). No server, no web UI:
+files, your editor, and the `runes` command.
 
-A rune is just a file in a repo: `myapp/a3x--add-soft-deletes-to-billing.md`
+A rune is a file in a store: `myapp/0bc/a3xk7--add-soft-deletes-to-billing.md`
 
 ```markdown
 ---
-task myapp-a3x {
-  status wip
-  assignee anthony
-  labels api billing
-  dep myapp-q7m
+task "myapp-a3xk7" {
+  status "wip"
+  assignee "anthony@example.com"
+  labels "api" "billing"
+  dep "myapp-q7m2p"
 }
 ---
 
@@ -30,13 +33,24 @@ same but the data survives.
 - [ ] Existing DELETE endpoints set deleted_at instead of removing rows
 ```
 
-That's the entire issue — metadata, context, and acceptance criteria in one portable, version-controlled, greppable file. No database, no API, no sync lag.
+Metadata, context and acceptance criteria sit in one file you can read, grep
+and edit directly. A local SQLite index (rebuildable, never canonical) serves
+`list`, `search` and `show`.
 
 ## Install
 
 ```bash
 cargo install --git https://github.com/anowell/runes runes
 ```
+
+Building needs a Rust toolchain and a C compiler (SQLite is bundled).
+`pijul-core` needs libgit2 through the `git2` crate: the build links a system
+libgit2 when `pkg-config` finds one (the binary then needs that library at run
+time; on macOS with Homebrew it does), and compiles a bundled copy otherwise.
+
+At run time Runes needs no `pijul`, `jj` or `git` command. If `git` is
+installed, Runes reads `git config user.email` as the last fallback for your
+identity (see [docs/configuration.md](docs/configuration.md)).
 
 ## Getting Started
 
@@ -57,7 +71,7 @@ Create your first rune, writing the description in your editor:
 runes new "My first issue" -e
 ```
 
-You get back an ID like `proj-a3x`, and saving records the rune. Or pipe the
+You get back an ID like `proj-a3xk7`, and saving records the rune. Or pipe the
 content in:
 
 ```bash
@@ -104,17 +118,17 @@ runes new "v1 Release" --kind milestone
 
 # Docs and decisions are kinds too, for the context work items keep referring to
 runes new "How sync works" --kind doc
-runes new "Use jj as the backend" --kind decision --status closed:accepted
+runes new "Use SQLite for the index" --kind decision --status closed:accepted
 
 # Edit metadata
-runes edit proj-a3x --status closed
-runes edit proj-a3x --label urgent --assignee alice
+runes edit proj-a3xk7 --status closed
+runes edit proj-a3xk7 --label urgent --assignee alice
 
 # Edit body in $EDITOR
-runes edit proj-a3x -e
+runes edit proj-a3xk7 -e
 
 # Replace body from file (- for stdin)
-runes edit proj-a3x -f notes.md
+runes edit proj-a3xk7 -f notes.md
 ```
 
 ### Browsing and filtering
@@ -138,10 +152,10 @@ runes search login
 runes search "auth flow" --with-archived
 
 # Show a specific rune
-runes show proj-a3x
+runes show proj-a3xk7
 
 # View change history
-runes log proj-a3x
+runes log proj-a3xk7
 ```
 
 ### Status
@@ -167,10 +181,10 @@ runes config set state.wip.substate "design,impl,review,qa"
 
 ```bash
 # Move a rune to another project
-runes move proj-a3x --project otherproject
+runes move proj-a3xk7 --project otherproject
 
 # Archive a rune
-runes archive proj-a3x
+runes archive proj-a3xk7
 
 # Sync store with its remote (none yet: remotes come with rn-esd)
 runes sync
@@ -198,7 +212,13 @@ See [docs/configuration.md](docs/configuration.md) for the full configuration re
 
 ### Stores
 
-A store is a version-controlled directory that holds your runes. Runes records history itself, in process, with the Pijul engine (`pijul-core`): no `pijul` or `jj` binary is needed. A store made by an older runes on jj reports `This store uses jj` and is not convertible with this build: keep using the previous runes binary for it until rn-uf6 lands.
+A store is a directory that holds your runes and their history. Runes
+records each change itself, in process, with the Pijul engine
+(`pijul-core`); one rune's change is one Pijul change. Stores live in the
+Runes home (`$RUNES_HOME`, default `~/.runes`) under `stores/<name>/`. A
+store made by an older runes on jj reports `This store uses jj` and is not
+opened by this build: keep using the previous runes binary for it until the
+migration (rn-uf6) lands.
 
 `runes init` creates the first store for you, so `store init` is only needed for a second one.
 
@@ -206,13 +226,70 @@ A store is a version-controlled directory that holds your runes. Runes records h
 # List configured stores (* marks the default)
 runes store list
 
-# Add a new store (--path defaults to ~/.runes/stores/<name>)
+# Add a new store (--path defaults to $RUNES_HOME/stores/<name>)
 runes store init mystore
 
-# Rebuild the query cache and migrate legacy statuses
+# Rebuild the index and migrate legacy statuses
 runes store doctor mystore
 ```
 
+How a store is laid out (details and the rules behind them in
+[docs/schema.md](docs/schema.md)):
+
+```text
+<store>/
+  myproject/                      # a project is a directory
+    0bc/                          # bucket started 2026-11-12, about 1000 runes
+      a3xk7--fix-login-bug.md     # rune myproject-a3xk7
+      m4q2z--v1-release/          # milestone container
+        _milestone.md
+    0bc.1/                        # the next bucket started that day
+```
+
+- A bucket is named for the UTC date it was started, counted from the year
+  the store was created; a rune never changes bucket. Status, archive and
+  everything else about a rune live in its frontmatter, never in its path.
+- A path cannot be derived from an ID; `runes show <id> --json` gives it.
+- New IDs have 5 characters (6 from 32,768 runes in a project, 7 from
+  1,048,576).
+- The index lives in `$RUNES_HOME/cache/<store>.sqlite`; deleting it is safe.
+
+## What is measured
+
+Latency targets, p95 wall time of the release binary as a fresh process with
+a warm OS cache, 30 runs, at the `standard` tier (a generated store of 100k
+runes plus 20k edits). These are **targets, not results**: a gated target
+that is missed fails `cargo bench -p runes-bench -- --tier standard`. The
+source of truth is `benches/targets.kdl`, which also holds the `small` tier
+(5k runes) that `just ci` runs; `cli/tests/docs.rs` fails if this table
+drifts from it.
+
+| Target | Command measured | p95 |
+|--------|------------------|-----|
+| `startup` | `runes --version` | 11 ms |
+| `list.page` | `runes list` (a page of 50) | 20 ms |
+| `list.all` | `runes list --all` | 500 ms |
+| `list.fresh` | `runes list --fresh` | 310 ms |
+| `show.one` | `runes show <id>` | 12 ms |
+| `log.one` | `runes log <id>` | 10 ms |
+| `search.one-match` | `runes search <term>` with one match | 12 ms |
+| `search.page-all-match` | `runes search <term>` matching every rune | 93 ms |
+| `new.one` | `runes new <title> --commit` | 80 ms |
+| `commit.one` | `runes commit <id>` after an edit | 50 ms |
+| `commit.100` | `runes commit` of 100 named runes | 760 ms |
+| `diff.one` | `runes diff <id>` of an unrecorded edit | 20 ms |
+| `diff.revision` | `runes diff <id> -r <rev>`, 100 changes back | 37 ms |
+| `show.revision` | `runes show <id> --revision <rev>` | 54 ms |
+| `restore.one` | `runes restore <id> --revision <rev>` | 95 ms |
+| `move.rewrite-refs` | `runes move` of a rune with 10 referrers | 50 ms |
+| `resolve.nocache` | ID to path from directory listings, no index | 60 ms |
+| `cache.catch-up-1000` | first `list` after 1000 changes it has not seen | 130 ms |
+| `cache.cold-rebuild` | first `list` with no index | 10000 ms |
+
+Not shown: targets with `gate=#false` in `benches/targets.kdl` (merge,
+fold, bulk edits, sync) and the 1M-rune tier. Some gates above have missed
+in runs made while other work loaded the machine; those runs are recorded
+with the work that made them, not here.
 
 ## Licence
 
@@ -228,8 +305,8 @@ build.
 
 **Open question** (not resolved, and not legal advice): `pijul-core` depends
 on `pijul-macros`, a proc-macro crate published as GPL-2.0-only, and also on
-`imara-diff`, published as Apache-2.0 only. GPL-2.0-only and Apache-2.0 are
-generally held to be incompatible. Whether the licence of a proc-macro used
+`imara-diff`, published as Apache-2.0 only. The Free Software Foundation
+considers Apache-2.0 incompatible with GPL-2.0 (and compatible with GPL-3.0). Whether the licence of a proc-macro used
 at build time reaches the distributed binary has not been settled with the
 Pijul maintainer. Until it is, `pijul-macros` is the one listed exception in
 the licence test.
