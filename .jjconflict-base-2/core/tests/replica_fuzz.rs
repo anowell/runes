@@ -3,7 +3,8 @@
 //! Each trial runs 3 or 4 replicas of one store as real engine stores,
 //! makes random rune operations on them (field and pair edits, label and
 //! dep adds, removes and re-adds, comments including several in a row,
-//! prose edits, new runes, renames, deletes, new buckets), exchanges
+//! prose edits, new runes, renames, deletes, new buckets, and every 12th
+//! operation an amended change that the receiver must refuse), exchanges
 //! changes between random pairs in random orders (sometimes delivering
 //! twice), and runs the merge resolvers after a pull, mostly at once and
 //! sometimes later. A simulated person resolves escalated prose conflicts
@@ -811,6 +812,10 @@ impl Trial {
             self.flush(r)?;
         }
         self.opn += 1;
+        if self.opn % 12 == 0 {
+            // Off the random stream, so the soak baseline is unchanged.
+            self.amend_attempt(r)?;
+        }
         let secs = self.clock(r);
         let who = format!("u{r}");
         let tag = format!("r{r}o{}", self.opn);
@@ -960,6 +965,51 @@ impl Trial {
             self.log
                 .push(format!("{}: r{r} edit {path} (op {kind})", self.step));
         }
+        Ok(())
+    }
+
+    /// An amended change (beta.26 `replaces`, what `pijul record --amend`
+    /// makes) of `r`'s latest change, delivered to the next replica: Runes
+    /// refuses it before applying anything (rn-ghj), and the receiver's
+    /// channel and files stay as they were.
+    fn amend_attempt(&mut self, r: usize) -> Res<()> {
+        let runes = self.runes(r)?;
+        let (Some(path), Some(last)) = (
+            runes.first().cloned(),
+            testing::log(self.engine(r))
+                .map_err(err("log"))?
+                .last()
+                .copied(),
+        ) else {
+            return Ok(());
+        };
+        let Ok(amend) = testing::amend(
+            self.engine(r),
+            last,
+            |t| comment(t, &format!("amended o{}", self.opn)),
+            &path,
+        ) else {
+            return Ok(());
+        };
+        let to = (r + 1) % self.rs.len();
+        let state = self.rs[to].state();
+        let before = checkout(&self.rs[to])?;
+        let refused = {
+            let e = self.engine(to);
+            let lock = e.lock_write().map_err(err("lock"))?;
+            testing::copy_changes(e, self.engine(r), &[amend]).map_err(err("copy"))?;
+            merge::apply_incoming(e, &lock, &[amend]).is_err()
+        };
+        for e in [self.engine(r), self.engine(to)] {
+            let _ = std::fs::remove_file(testing::change_file(e, amend));
+        }
+        if !refused {
+            return Err(format!("r{to} applied an amended change"));
+        }
+        if self.rs[to].state() != state || checkout(&self.rs[to])? != before {
+            return Err(format!("r{to}: a refused amend changed the store"));
+        }
+        self.stat("amends_refused");
         Ok(())
     }
 
