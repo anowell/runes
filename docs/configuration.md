@@ -32,7 +32,7 @@ Global state lives in the *Runes home*: `$RUNES_HOME` if set, else
 `~/.runes`. It holds the global `config.kdl`, `stores/`, `drafts/` and
 `cache/`. `$HOME` is still used for `~` expansion in config values, for the
 skill `runes init` installs (`~/.claude/skills/runes/`, `~/.agents/skills/runes/`),
-and by pijul and Git for their own config. Nothing else locates state.
+and by Git for its own config. Nothing else locates state.
 
 With `RUNES_TEST_GUARD=1`, runes exits 70 before opening anything if the Runes
 home lies inside the real user's `~/.runes` or `$HOME` is the real user's home
@@ -65,7 +65,6 @@ defaults {
 }
 
 store "proj" {
-  backend "jj"
   path "/Users/you/.runes/stores/proj"
 }
 
@@ -173,8 +172,7 @@ Filters follow the same mapping — `runes list --assignee "Ana Ruiz"`,
 `--assignee Ana`, and `--assignee ana@example.com` all select the same runes,
 and `runes log --changed-by` matches either half of an identity.
 
-Pijul stores keep their local identities as a name source on read; the
-`.mailmap` is what runes writes, for both backends.
+The `.mailmap` is what runes writes and reads names from.
 
 ### `defaults`
 
@@ -186,8 +184,10 @@ Pijul stores keep their local identities as a name source on read; the
 
 Defines a named store:
 
-- `backend` — VCS backend: `"jj"` or `"pijul"`
-- `path` — absolute path to the store repository
+- `path` — absolute path to the store
+- `backend` — no longer used: `"pijul"` is accepted and ignored; any other
+  value (a jj store from an older runes) is refused with the
+  `runes store doctor <store> --from-jj` hint
 
 ### `new`
 

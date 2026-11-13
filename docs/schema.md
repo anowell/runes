@@ -2,7 +2,7 @@
 
 ## Core Concepts
 
-- **Store**: an independent VCS-backed repository (e.g. `proj`, `work`). Backend can be `jj` or `pijul`.
+- **Store**: an independent version-controlled directory (e.g. `proj`, `work`), recorded with the Pijul engine. Each rune change is one Pijul change.
 - **Project**: a directory inside a store. Creating a directory creates a project.
 - **Rune doc**: a markdown file with KDL frontmatter. Can be a task or milestone.
 - **Ref**: canonical identifier using `<store>:<project-id>` syntax (e.g. `proj:runes-cx3`).

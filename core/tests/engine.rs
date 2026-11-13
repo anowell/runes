@@ -346,6 +346,55 @@ fn restore_roundtrip_and_diff_between_changes() {
     assert_eq!(e.resolve_change(prefix).unwrap(), c2);
 }
 
+/// Far back (more later changes than a rewind takes), reads replay forward
+/// on a scratch channel and agree with the rewind.
+#[test]
+fn far_revisions_replay_forward() {
+    let s = TempStore::new("replay");
+    let e = Engine::init(&s.root).unwrap();
+    let lock = e.lock_write().unwrap();
+    let mut hashes = Vec::new();
+    for n in 0..20 {
+        s.write("rn/a.md", &rune("rn-a", &format!("v{n}")));
+        hashes.push(
+            e.record(&lock, &[p("rn/a.md")], &meta("a"))
+                .unwrap()
+                .unwrap(),
+        );
+        // Another rune's change between each, so positions interleave.
+        s.write("rn/b.md", &rune("rn-b", &format!("b{n}")));
+        e.record(&lock, &[p("rn/b.md")], &meta("b")).unwrap();
+    }
+    for n in [0, 3, 10, 19] {
+        assert_eq!(
+            e.file_at(&p("rn/a.md"), hashes[n], true).unwrap().unwrap(),
+            rune("rn-a", &format!("v{n}")),
+            "inclusive {n}"
+        );
+    }
+    assert_eq!(
+        e.file_at(&p("rn/a.md"), hashes[3], false).unwrap().unwrap(),
+        rune("rn-a", "v2")
+    );
+    assert_eq!(e.file_at(&p("rn/a.md"), hashes[0], false).unwrap(), None);
+
+    let at = e.file_versions_at(&p("rn/a.md"), hashes[5], 3).unwrap();
+    let texts: Vec<_> = at.iter().map(|(_, t)| t.clone().unwrap()).collect();
+    assert_eq!(
+        texts,
+        vec![rune("rn-a", "v5"), rune("rn-a", "v4"), rune("rn-a", "v3")]
+    );
+    assert_eq!(at[0].0.hash, hashes[5]);
+    let history = e.history_at(&p("rn/a.md"), hashes[5], 100).unwrap();
+    assert_eq!(history.len(), 6);
+    // Nothing of the replay is committed.
+    assert_eq!(
+        e.recorded_text(&p("rn/a.md")).unwrap().unwrap(),
+        rune("rn-a", "v19")
+    );
+    assert_eq!(e.log(100, false).unwrap().len(), 40);
+}
+
 #[test]
 fn credit_names_the_change_of_each_line() {
     let s = TempStore::new("credit");

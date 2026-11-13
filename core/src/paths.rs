@@ -2,8 +2,7 @@
 //!
 //! Only `$HOME` and `RUNES_HOME` locate state. The Runes home holds the global
 //! config, the stores, the drafts and the cache; `$HOME` is used for `~`
-//! expansion, the installed skill, and (through pijul's own config lookup) the
-//! pijul identity directory.
+//! expansion and the installed skill.
 
 use crate::{Error, Result};
 use std::path::{Path, PathBuf};

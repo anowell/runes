@@ -4,6 +4,7 @@
 
 use crate::fixture::{self, Spec, PROJECT, STORE_NAME};
 use crate::targets::Outcome;
+use runes_core::engine::Engine;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -54,7 +55,7 @@ pub const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 pub fn mutates(name: &str) -> bool {
     matches!(
         name,
-        "new.one" | "comment.one" | "commit.one" | "commit.100"
+        "new.one" | "comment.one" | "commit.one" | "commit.100" | "diff.one" | "restore.one"
     )
 }
 
@@ -67,11 +68,18 @@ enum Prep {
     DropCache,
 }
 
+/// An argument that `REVISION` stands in for: the deep rune's change this
+/// many changes back in its own history.
+pub const REVISIONS_BACK: usize = 100;
+const REVISION: &str = "{revision}";
+
 enum Plan {
     Run {
         args: Vec<String>,
         prep: Prep,
     },
+    /// `Engine::open` on the store, timed in this process.
+    Open,
     /// Not runnable against today's binary; the reason names the package.
     Unsupported(&'static str),
 }
@@ -90,11 +98,36 @@ fn plan(name: &str, spec: &Spec) -> Plan {
             args: args(&["--version"]),
             prep: Prep::None,
         },
-        "engine.open" => Plan::Unsupported("no engine layer yet (rn-cjn)"),
+        "engine.open" => Plan::Open,
         "list.fresh" => Plan::Unsupported("no --fresh listing yet (rn-xzr)"),
-        "diff.revision" | "show.revision" | "restore.one" => {
-            Plan::Unsupported("revision reads through the engine (rn-cjn)")
-        }
+        // Revision reads on the deep rune, `REVISIONS_BACK` changes back.
+        "diff.revision" => Plan::Run {
+            args: vec![
+                "diff".into(),
+                full(fixture::DEEP_RUNE),
+                "-r".into(),
+                REVISION.into(),
+            ],
+            prep: Prep::None,
+        },
+        "show.revision" => Plan::Run {
+            args: vec![
+                "show".into(),
+                full(fixture::DEEP_RUNE),
+                "--revision".into(),
+                REVISION.into(),
+            ],
+            prep: Prep::None,
+        },
+        "restore.one" => Plan::Run {
+            args: vec![
+                "restore".into(),
+                full(fixture::DEEP_RUNE),
+                "--revision".into(),
+                REVISION.into(),
+            ],
+            prep: Prep::None,
+        },
         "list.page" => Plan::Run {
             args: args(&["list"]),
             prep: Prep::None,
@@ -119,9 +152,11 @@ fn plan(name: &str, spec: &Spec) -> Plan {
             args: vec!["log".into(), full(a)],
             prep: Prep::None,
         },
-        // Today's `diff` of unrecorded edits spawns the `pijul` CLI, which
-        // the harness does not assume; rn-cjn makes it in-process.
-        "diff.one" => Plan::Unsupported("diff spawns the pijul CLI (rn-cjn)"),
+        // An unrecorded edit against the recorded text, in process.
+        "diff.one" => Plan::Run {
+            args: vec!["diff".into(), full(c)],
+            prep: Prep::Touch(vec![c]),
+        },
         "new.one" => Plan::Run {
             args: vec![
                 "new".into(),
@@ -270,7 +305,19 @@ impl Bench {
     pub fn run(&self, name: &str, gated: bool) -> Outcome {
         let (args, prep) = match plan(name, &self.spec) {
             Plan::Unsupported(why) => return Outcome::Unsupported(why.to_string()),
+            Plan::Open => return self.run_open(),
             Plan::Run { args, prep } => (args, prep),
+        };
+        let args = if args.iter().any(|a| a == REVISION) {
+            let revision = match self.deep_revision() {
+                Ok(rev) => rev,
+                Err(why) => return Outcome::Errored(why),
+            };
+            args.into_iter()
+                .map(|a| if a == REVISION { revision.clone() } else { a })
+                .collect()
+        } else {
+            args
         };
         let mut round = 0;
         let once = |round: usize| -> Result<f64, RunError> {
@@ -301,6 +348,46 @@ impl Bench {
             }
             if !gated && started.elapsed() > SCENARIO_BUDGET {
                 break;
+            }
+        }
+        Outcome::Measured {
+            p50_ms: percentile(&samples, 50.0),
+            p95_ms: percentile(&samples, 95.0),
+            runs: samples.len(),
+        }
+    }
+}
+
+impl Bench {
+    /// The deep rune's change `REVISIONS_BACK` back in its history.
+    fn deep_revision(&self) -> Result<String, String> {
+        let engine = Engine::open(&self.store).map_err(|e| e.to_string())?;
+        let history = engine
+            .history(&fixture::relpath(fixture::DEEP_RUNE), REVISIONS_BACK + 1)
+            .map_err(|e| e.to_string())?;
+        history
+            .get(REVISIONS_BACK)
+            .map(|c| c.hash.to_string())
+            .ok_or_else(|| {
+                format!(
+                    "the deep rune has {} changes, fewer than {}",
+                    history.len(),
+                    REVISIONS_BACK + 1
+                )
+            })
+    }
+
+    /// `Engine::open` alone, in process: what every command pays before its
+    /// first read.
+    fn run_open(&self) -> Outcome {
+        let mut samples = Vec::with_capacity(MEASURED_RUNS);
+        for run in 0..WARMUP_RUNS + MEASURED_RUNS {
+            let started = Instant::now();
+            if let Err(e) = Engine::open(&self.store) {
+                return Outcome::Errored(e.to_string());
+            }
+            if run >= WARMUP_RUNS {
+                samples.push(started.elapsed().as_secs_f64() * 1000.0);
             }
         }
         Outcome::Measured {

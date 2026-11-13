@@ -170,7 +170,7 @@ runes move proj-a3x --project otherproject
 # Archive a rune
 runes archive proj-a3x
 
-# Sync store with remote
+# Sync store with its remote (none yet: remotes come with rn-esd)
 runes sync
 ```
 
@@ -196,7 +196,7 @@ See [docs/configuration.md](docs/configuration.md) for the full configuration re
 
 ### Stores
 
-A store is a VCS-backed repository that holds your runes. Runes supports `jj` (Jujutsu) and `pijul` backends, and the backend's binary has to be installed.
+A store is a version-controlled directory that holds your runes. Runes records history itself, in process, with the Pijul engine (`pijul-core`): no `pijul` or `jj` binary is needed. A store made by an older runes on jj reports `This store uses jj` and is converted once with `runes store doctor <store> --from-jj` (rn-uf6; not in this build yet).
 
 `runes init` creates the first store for you, so `store init` is only needed for a second one.
 
@@ -204,8 +204,8 @@ A store is a VCS-backed repository that holds your runes. Runes supports `jj` (J
 # List configured stores (* marks the default)
 runes store list
 
-# Add a new store (--backend defaults to jj, --path to ~/.runes/stores/<name>)
-runes store init mystore --backend pijul
+# Add a new store (--path defaults to ~/.runes/stores/<name>)
+runes store init mystore
 
 # Rebuild the query cache and migrate legacy statuses
 runes store doctor mystore

@@ -182,6 +182,10 @@ pub struct Credit {
     pub change: ChangeHash,
 }
 
+/// [`Engine::file_at`] rewinds at most this many later changes of the
+/// file; further back it replays forward instead.
+const REWIND_MAX: usize = 8;
+
 /// A move found by [`Engine::infer_moves`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InferredMove {
@@ -1044,8 +1048,138 @@ impl Engine {
         change: ChangeHash,
         inclusive: bool,
     ) -> Result<Option<String>> {
-        let mut texts = self.rewind(path, &[(change, inclusive)])?;
-        Ok(texts.pop().flatten())
+        // Rewinding costs one unrecord per later change of the file;
+        // replaying costs the change's dependencies. Rewind only a short way.
+        let later = {
+            let history = self.history_ids(path)?;
+            let (txn, channel) = self.txn()?;
+            let t = txn.read();
+            let target = t
+                .get_internal(&change.0.into())
+                .ok()
+                .flatten()
+                .copied()
+                .and_then(|id| {
+                    t.get_changeset(t.changes(&*channel.read()), &id)
+                        .ok()
+                        .flatten()
+                })
+                .map(|n| u64::from(*n));
+            match target {
+                Some(target) => history.iter().filter(|(n, _)| *n > target).count(),
+                None => return Err(Error::new(format!("change {change} is not in this store"))),
+            }
+        };
+        if later <= REWIND_MAX {
+            let mut texts = self.rewind(path, &[(change, inclusive)])?;
+            return Ok(texts.pop().flatten());
+        }
+        self.replay(path, change, inclusive)
+    }
+
+    /// The file's text at one change, built forward: the change (or, when
+    /// not `inclusive`, only its dependencies) applied with everything it
+    /// depends on to a scratch channel, in a transaction never committed.
+    fn replay(&self, path: &Path, change: ChangeHash, inclusive: bool) -> Result<Option<String>> {
+        let name = internal(path)?;
+        let (txn, _) = self.txn()?;
+        let Some(vertex) = Self::file_vertex(&txn, &name)? else {
+            return Ok(None);
+        };
+        let scratch = self.scratch_at(&txn, change, inclusive)?;
+        let text = self.output_vertex(&txn, &scratch, vertex)?;
+        // Never committed: dropping the transaction discards the channel.
+        drop(txn);
+        Ok(text)
+    }
+
+    /// A scratch channel holding `change` (or only its dependencies) and
+    /// everything it depends on.
+    fn scratch_at(&self, txn: &Txn, change: ChangeHash, inclusive: bool) -> Result<Channel> {
+        let scratch = e!(
+            "scratch channel",
+            txn.write()
+                .open_or_create_channel(&pc::small_string::SmallString::from_str("runes-replay"))
+        )?;
+        e!(
+            "replay",
+            pc::apply::apply_change_rec(
+                &self.changes,
+                &mut *txn.write(),
+                &mut *scratch.write(),
+                &change.0,
+                !inclusive,
+            )
+        )?;
+        Ok(scratch)
+    }
+
+    /// The file's text after each of its last `limit` changes up to and
+    /// including `at`, newest first: [`Engine::file_versions`] as of a past
+    /// change. Far back, it rewinds a replayed channel rather than the tip.
+    pub fn file_versions_at(
+        &self,
+        path: &Path,
+        at: ChangeHash,
+        limit: usize,
+    ) -> Result<Vec<(ChangeInfo, Option<String>)>> {
+        let (ids, later, infos) = self.history_until(path, at, limit)?;
+        let points: Vec<(ChangeHash, bool)> = infos.iter().map(|c| (c.hash, true)).collect();
+        let history: Vec<Hash> = ids.iter().map(|(_, h)| *h).collect();
+        let (txn, channel) = self.txn()?;
+        let texts = if later <= REWIND_MAX {
+            self.rewind_on(&txn, &channel, path, &history, &points)?
+        } else {
+            let scratch = self.scratch_at(&txn, at, true)?;
+            self.rewind_on(&txn, &scratch, path, &history, &points)?
+        };
+        drop(txn);
+        Ok(infos.into_iter().zip(texts).collect())
+    }
+
+    /// [`Engine::history`] as of a past change: the file's last `limit`
+    /// changes up to and including `at`, newest first.
+    pub fn history_at(&self, path: &Path, at: ChangeHash, limit: usize) -> Result<Vec<ChangeInfo>> {
+        Ok(self.history_until(path, at, limit)?.2)
+    }
+
+    /// The file's change ids, how many of them come after `at`, and the
+    /// infos of the last `limit` up to `at`.
+    #[allow(clippy::type_complexity)]
+    fn history_until(
+        &self,
+        path: &Path,
+        at: ChangeHash,
+        limit: usize,
+    ) -> Result<(Vec<(u64, Hash)>, usize, Vec<ChangeInfo>)> {
+        let ids = self.history_ids(path)?;
+        let target = {
+            let (txn, channel) = self.read_txn()?;
+            let t = txn.read();
+            let id = e!("internal", t.get_internal(&at.0.into()))?
+                .copied()
+                .ok_or_else(|| Error::new(format!("change {at} is not in this store")))?;
+            let n = e!(
+                "changeset",
+                t.get_changeset(t.changes(&*channel.read()), &id)
+            )?
+            .ok_or_else(|| Error::new(format!("change {at} is not in this store")))?;
+            u64::from(*n)
+        };
+        let later = ids.iter().filter(|(n, _)| *n > target).count();
+        let mut kept: Vec<Hash> = ids
+            .iter()
+            .filter(|(n, _)| *n <= target)
+            .map(|(_, h)| *h)
+            .collect();
+        // Newest first, `limit` of them.
+        kept.reverse();
+        kept.truncate(limit);
+        let infos: Vec<ChangeInfo> = kept
+            .iter()
+            .map(|h| self.info(*h, false))
+            .collect::<Result<_>>()?;
+        Ok((ids, later, infos))
     }
 
     /// The file's text after each of its last `limit` changes, newest first.
@@ -1063,10 +1197,30 @@ impl Engine {
     /// The file's text at each point (newest first), rewinding one
     /// uncommitted transaction.
     fn rewind(&self, path: &Path, points: &[(ChangeHash, bool)]) -> Result<Vec<Option<String>>> {
-        let name = internal(path)?;
-        let history = self.history_ids(path)?;
+        let history: Vec<Hash> = self
+            .history_ids(path)?
+            .into_iter()
+            .map(|(_, h)| h)
+            .collect();
         let (txn, channel) = self.txn()?;
-        let Some(vertex) = Self::file_vertex(&txn, &name)? else {
+        let out = self.rewind_on(&txn, &channel, path, &history, points)?;
+        // Never committed: dropping the transaction discards the rewind.
+        drop(txn);
+        Ok(out)
+    }
+
+    /// [`Engine::rewind`] on any channel of an open, never-committed
+    /// transaction; `history` is the file's changes, in any order.
+    fn rewind_on(
+        &self,
+        txn: &Txn,
+        channel: &Channel,
+        path: &Path,
+        history: &[Hash],
+        points: &[(ChangeHash, bool)],
+    ) -> Result<Vec<Option<String>>> {
+        let name = internal(path)?;
+        let Some(vertex) = Self::file_vertex(txn, &name)? else {
             return Ok(points.iter().map(|_| None).collect());
         };
         let position = |hash: &Hash| -> Result<Option<u64>> {
@@ -1081,7 +1235,13 @@ impl Engine {
             Ok(n.map(|n| u64::from(*n)))
         };
         // Changes still applied, newest last.
-        let mut applied: Vec<(u64, Hash)> = history.clone();
+        let mut applied: Vec<(u64, Hash)> = Vec::new();
+        for hash in history {
+            if let Some(n) = position(hash)? {
+                applied.push((n, *hash));
+            }
+        }
+        applied.sort();
         let mut whole_channel = false;
         let mut out = Vec::new();
         for (change, inclusive) in points {
@@ -1092,20 +1252,18 @@ impl Engine {
                 if keep(n) {
                     break;
                 }
-                if !whole_channel && self.unrecord(&txn, &channel, &hash).is_err() {
+                if !whole_channel && self.unrecord(txn, channel, &hash).is_err() {
                     whole_channel = true;
                 }
                 if whole_channel {
-                    self.unrecord_tail(&txn, &channel, &keep)?;
+                    self.unrecord_tail(txn, channel, &keep)?;
                     applied.retain(|(n, _)| keep(*n));
                     break;
                 }
                 applied.pop();
             }
-            out.push(self.output_vertex(&txn, &channel, vertex)?);
+            out.push(self.output_vertex(txn, channel, vertex)?);
         }
-        // Never committed: dropping the transaction discards the rewind.
-        drop(txn);
         Ok(out)
     }
 

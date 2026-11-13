@@ -31,7 +31,8 @@ record just that rune.
   process through `cli/tests/support::TestEnv` (temp `HOME` and `RUNES_HOME`,
   `RUNES_TEST_GUARD=1`, which makes the binary exit 70 on the real home).
 - `cli/src/main.rs` holds the commands; `core/` holds the model, schema, cache,
-  and the `jj` and `pijul` backends.
+  and the storage engine (`core/src/engine/`, the only code that names
+  `pijul_core`).
 - Vocabulary: a *status* is a *state* (`todo`, `wip`, `closed`) plus an optional
   *substate*, written `state:substate`. Keep docs, help text, errors and
   comments to that split.

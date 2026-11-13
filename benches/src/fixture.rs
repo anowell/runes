@@ -64,8 +64,14 @@ pub struct Spec {
     pub hot_runes_pct: u64,
     /// Runes per import change.
     pub chunk: usize,
+    /// Extra one-rune edits to [`DEEP_RUNE`], spread through the others, so
+    /// revision reads have a rune with a long history.
+    pub deep_edits: usize,
     pub seed: u64,
 }
+
+/// The rune (1-based) with a long history: steady, outside the hot set.
+pub const DEEP_RUNE: usize = 5;
 
 impl Spec {
     pub fn new(runes: usize, edits: usize) -> Self {
@@ -75,6 +81,7 @@ impl Spec {
             hot_edits_pct: 80,
             hot_runes_pct: 5,
             chunk: 500,
+            deep_edits: 120,
             seed: 0x0bad_5eed,
         }
     }
@@ -228,15 +235,24 @@ pub fn build(spec: &Spec, path: &Path) -> Result<(), String> {
         }
     }
 
-    let mut rng = SplitMix::new(spec.seed);
-    for k in 1..=spec.edits {
-        let i = spec.edit_target(&mut rng);
+    let edit = |i: usize, k: usize| -> Result<(), String> {
         let rel = relpath(i);
         let full = path.join(&rel);
         let mut doc = parse_doc(&full).map_err(|e| e.to_string())?;
         doc.body.push_str(&format!("\nedit {k}\n\n---\n"));
         fs::write(&full, render_doc(&doc)).map_err(|e| e.to_string())?;
-        commit(&[rel], &format!("edit {k}"))?;
+        commit(&[rel], &format!("edit {k}"))
+    };
+    let mut rng = SplitMix::new(spec.seed);
+    // One deep edit every `stride` regular ones; the rest at the end.
+    let stride = (spec.edits / spec.deep_edits.max(1)).max(1);
+    let mut deep_done = 0;
+    for k in 1..=spec.edits {
+        edit(spec.edit_target(&mut rng), k)?;
+        if k % stride == 0 && deep_done < spec.deep_edits {
+            deep_done += 1;
+            edit(DEEP_RUNE, spec.edits + deep_done)?;
+        }
         if k % 500 == 0 || k == spec.edits {
             eprintln!(
                 "  fixture: {k}/{} edits ({:.1}s)",
@@ -244,6 +260,10 @@ pub fn build(spec: &Spec, path: &Path) -> Result<(), String> {
                 started.elapsed().as_secs_f64()
             );
         }
+    }
+    while deep_done < spec.deep_edits {
+        deep_done += 1;
+        edit(DEEP_RUNE, spec.edits + deep_done)?;
     }
     Ok(())
 }

@@ -2999,9 +2999,20 @@ fn run_show(args: ShowArgs) -> Result<()> {
     let rel_path = path
         .strip_prefix(&store.path)
         .map_err(|e| Error::new(e.to_string()))?;
-    let history = file_rich_log(&store, rel_path, 50).unwrap_or_default();
+    // At a revision, the rune's history and annotations stop there.
+    let at = match &args.revision {
+        Some(revision) => Some(resolve_revision(&store, revision)?),
+        None => None,
+    };
+    let history = match at {
+        Some(hash) => engine_for(&store)?
+            .history_at(rel_path, hash, 50)
+            .map(|infos| infos.into_iter().map(LogEntry::from_info).collect())
+            .unwrap_or_default(),
+        None => file_rich_log(&store, rel_path, 50).unwrap_or_default(),
+    };
     let display = user_display(&user_cfg, &store)?;
-    print_annotated_rune_doc(&content, &history, &store, rel_path, &display);
+    print_annotated_rune_doc(&content, &history, &store, rel_path, &display, at);
     let doc = parse_doc(&path)?;
     // Display dep status inline
     if !doc.deps.is_empty() {
@@ -3093,6 +3104,7 @@ fn print_annotated_rune_doc(
     store: &Store,
     rel_path: &Path,
     display: &UserDisplay,
+    at: Option<ChangeHash>,
 ) {
     let (frontmatter, body) = split_rune_doc(content);
     let frontmatter = render_frontmatter_users(&frontmatter, display);
@@ -3134,7 +3146,7 @@ fn print_annotated_rune_doc(
     }
 
     // Check if current disk content differs from latest committed version
-    let has_pending = has_drifted(store, rel_path);
+    let has_pending = at.is_none() && has_drifted(store, rel_path);
     if has_pending {
         injected.push_str("  pending_changes true\n");
     }
@@ -3142,15 +3154,15 @@ fn print_annotated_rune_doc(
     inject_frontmatter_metadata(&frontmatter, &injected, false);
 
     // Build section-level and comment attribution by diffing consecutive revisions
-    let (section_annotations, comment_attributions) = build_annotations(
-        history,
-        store,
-        rel_path,
-        &body,
-        created,
-        has_pending,
-        display,
-    );
+    // File content after each revision: one rewind of the rune's history.
+    let versions = engine_for(store)
+        .and_then(|engine| match at {
+            Some(hash) => engine.file_versions_at(rel_path, hash, history.len()),
+            None => engine.file_versions(rel_path, history.len()),
+        })
+        .unwrap_or_default();
+    let (section_annotations, comment_attributions) =
+        build_annotations(history, &versions, &body, created, has_pending, display);
 
     // Print body with section and comment annotations
     print_annotated_body(
@@ -3247,8 +3259,7 @@ struct CommentAttribution {
 
 fn build_annotations(
     history: &[LogEntry],
-    store: &Store,
-    rel_path: &Path,
+    versions: &[(ChangeInfo, Option<String>)],
     current_body: &str,
     created: &LogEntry,
     has_pending: bool,
@@ -3262,9 +3273,6 @@ fn build_annotations(
 
     // File content after each revision, oldest-to-newest for attribution:
     // one rewind of the rune's own history.
-    let versions = engine_for(store)
-        .and_then(|engine| engine.file_versions(rel_path, history.len()))
-        .unwrap_or_default();
     let mut revisions_content: Vec<(&LogEntry, String)> = Vec::new();
     for entry in history.iter().rev() {
         let text = versions
@@ -4396,11 +4404,23 @@ where
 
 fn collect_log_entries(
     store: &Store,
+    rune_path: Option<&Path>,
     rune_filter: Option<&str>,
     project_filter: Option<&str>,
     author_filter: Option<&str>,
     limit: usize,
 ) -> Result<Vec<MatchedEntry>> {
+    // A tracked rune walks its own history (cost grows with the rune's
+    // changes); a deleted one is found by walking the store's log.
+    if let Some(rel) = rune_path {
+        return collect_matching_entries(
+            |walk_limit| file_rich_log(store, rel, walk_limit),
+            rune_filter,
+            project_filter,
+            author_filter,
+            limit,
+        );
+    }
     collect_matching_entries(
         |walk_limit| rich_log(store, walk_limit),
         rune_filter,
@@ -4598,8 +4618,21 @@ fn run_log(args: LogArgs) -> Result<()> {
     let store = resolve_store_with_context(&cfg, &user_cfg, &cwd, None)?;
     // Filter, then limit: capping the walk at `limit` raw commits would hide runes
     // whose changes are older than that, so the walk grows until `limit` commits match.
+    let rune_path = match &id {
+        Some(spec) if rune_filter.is_some() => resolve_rune_id(&cfg, &user_cfg, &cwd, spec)
+            .ok()
+            .filter(|(rune_store, _)| rune_store.name == store.name)
+            .and_then(|(_, path)| path.strip_prefix(&store.path).ok().map(Path::to_path_buf))
+            .filter(|rel| {
+                engine_for(&store)
+                    .and_then(|e| e.is_tracked(rel))
+                    .unwrap_or(false)
+            }),
+        _ => None,
+    };
     let entries = collect_log_entries(
         &store,
+        rune_path.as_deref(),
         rune_filter.as_deref(),
         project_filter.as_deref(),
         changed_by.as_deref(),
