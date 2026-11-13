@@ -109,6 +109,23 @@ fn ident(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// The kind and id of a root node line, `<kind> "<id>" {`, if it is one
+/// in that plain shape.
+pub(crate) fn parse_root(line: &str) -> Option<(String, String)> {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let rest = line.strip_suffix(" {")?;
+    let (kind, id) = rest.split_once(' ')?;
+    let id = id.strip_prefix('"')?.strip_suffix('"')?;
+    if !ident(kind) || id.is_empty() || id.contains(['"', '\\']) {
+        return None;
+    }
+    Some((kind.to_string(), id.to_string()))
+}
+
+/// The key the root line's kind goes by among the single values (not a
+/// field name: `@` is not an identifier character).
+const KIND_KEY: &str = "@kind";
+
 /// The field a frontmatter line holds, if it is one.
 pub(crate) fn parse(line: &str) -> Option<Field> {
     let line = line.strip_suffix('\n').unwrap_or(line);
@@ -139,6 +156,9 @@ pub(crate) fn parse(line: &str) -> Option<Field> {
 struct Delta {
     ins: Vec<Field>,
     del: Vec<Field>,
+    /// Kinds of root lines inserted and deleted.
+    root_ins: Vec<String>,
+    root_del: Vec<String>,
 }
 
 impl Delta {
@@ -159,7 +179,24 @@ impl Delta {
     }
 
     /// `Some(value)` when the change sets `key` (`Some(None)`: removes it).
+    /// [`KIND_KEY`]: the kind of the root line it writes.
     fn sets(&self, key: &str) -> Option<Option<String>> {
+        if key == KIND_KEY {
+            let dedup = |v: &[String]| {
+                let mut out: Vec<String> = Vec::new();
+                for x in v {
+                    if !out.contains(x) {
+                        out.push(x.clone());
+                    }
+                }
+                out
+            };
+            let (i, d) = (dedup(&self.root_ins), dedup(&self.root_del));
+            if i == d {
+                return None;
+            }
+            return Some(i.into_iter().next());
+        }
         let (i, d) = (Self::singles(&self.ins, key), Self::singles(&self.del, key));
         if i == d {
             return None;
@@ -196,8 +233,12 @@ impl Delta {
 
 /// Where the frontmatter is in the rendered file.
 pub(crate) struct Frame {
+    /// Index of the opening `---` fence.
+    pub start: usize,
     /// Index of the root node line (`task "rn-x" {`).
     pub open: usize,
+    /// Whether the root line is drawn inside a conflict.
+    pub root_conflict: bool,
     /// Index of the closing `}` line.
     pub close: usize,
     /// Index of the closing `---` fence.
@@ -231,11 +272,12 @@ impl Frame {
         else {
             return Ok(Err("no root node line".into()));
         };
-        if line(open).is_some_and(|l| l.depth != 0) {
-            return Ok(Err(
-                "the root node line (kind and id) is in a conflict".into()
-            ));
-        }
+        // A root line inside a conflict is resolved with the fields
+        // (review M4): its kind is a single value, its id must agree.
+        let root_conflict = line(open).is_some_and(|l| l.depth != 0)
+            || items[first + 1..open]
+                .iter()
+                .any(|it| !matches!(it, Item::Line(_)));
         let Some(close) =
             (open..items.len()).find(|&i| line(i).is_some_and(|l| l.text.trim_end() == "}"))
         else {
@@ -284,7 +326,9 @@ impl Frame {
             }
         }
         Ok(Ok(Self {
+            start: first,
             open,
+            root_conflict,
             close,
             fence,
             before_fence: before,
@@ -314,12 +358,20 @@ fn deltas(view: &View, hist: &History, frame: &Frame) -> Result<Vec<Delta>> {
                 if frame.holds(view, *owner, *pos)? {
                     d.ins.push(f);
                 }
+            } else if let Some((kind, _)) = parse_root(text) {
+                if frame.holds(view, *owner, *pos)? {
+                    d.root_ins.push(kind);
+                }
             }
         }
         for (owner, pos, text) in &n.del {
             if let Some(f) = parse(text) {
                 if frame.holds(view, *owner, *pos)? {
                     d.del.push(f);
+                }
+            } else if let Some((kind, _)) = parse_root(text) {
+                if frame.holds(view, *owner, *pos)? {
+                    d.root_del.push(kind);
                 }
             }
         }
@@ -425,6 +477,8 @@ fn frontier(hist: &History, cands: &[usize]) -> Vec<usize> {
 /// that neither depends on the other.
 pub(crate) struct Desired {
     pub block: String,
+    /// The kind by last writer wins (rn-52k), if any person set one.
+    pub kind: Option<String>,
     pub ts: Option<jiff::Timestamp>,
     pub concurrent: bool,
 }
@@ -447,7 +501,10 @@ fn desired(hist: &History, deltas: &[Delta]) -> Desired {
             }
         }
     }
-    let mut groups: Vec<Group> = vec![vec!["status".into(), "assignee".into()]];
+    let mut groups: Vec<Group> = vec![
+        vec!["status".into(), "assignee".into()],
+        vec![KIND_KEY.into()],
+    ];
     for k in keys {
         if k != "status" && k != "assignee" {
             groups.push(vec![k]);
@@ -479,6 +536,7 @@ fn desired(hist: &History, deltas: &[Delta]) -> Desired {
         }
         elems.insert(key, v);
     }
+    let kind = values.remove(KIND_KEY).flatten();
     let mut out = String::new();
     let single = |out: &mut String, values: &mut HashMap<String, Option<String>>, k: &str| {
         if let Some(Some(raw)) = values.remove(k) {
@@ -513,6 +571,7 @@ fn desired(hist: &History, deltas: &[Delta]) -> Desired {
     }
     Desired {
         block: out,
+        kind,
         ts: user.iter().map(|&i| hist.nodes[i].ts).max(),
         concurrent,
     }
@@ -534,7 +593,15 @@ pub(crate) fn build(
         Err(why) => return Ok(Outcome::Escalate(why)),
     };
     let line = |i: usize| items[i].line();
-    let mut region: Vec<&Item> = items[frame.open + 1..frame.close].iter().collect();
+    // The root line joins the region only when it is drawn in a conflict
+    // (review M4); otherwise the bytes are those of the field block alone.
+    let root_mode = frame.root_conflict;
+    let region_start = if root_mode {
+        frame.start + 1
+    } else {
+        frame.open + 1
+    };
+    let mut region: Vec<&Item> = items[region_start..frame.close].iter().collect();
     let mut stray = 0;
     // Field lines a conflict renders after the closing brace belong to the
     // region too, wherever they land, if they sat in the frontmatter.
@@ -551,7 +618,8 @@ pub(crate) fn build(
             }
         }
     }
-    let conflicted = region.iter().any(|it| !matches!(it, Item::Line(_)))
+    let conflicted = root_mode
+        || region.iter().any(|it| !matches!(it, Item::Line(_)))
         || stray > 0
         || line(frame.close).is_some_and(|l| l.depth != 0);
     let deltas = deltas(view, hist, &frame)?;
@@ -562,7 +630,7 @@ pub(crate) fn build(
         .iter()
         .filter_map(|it| it.line())
         .map(|l| l.text.as_str())
-        .filter(|t| parse(t).is_none())
+        .filter(|t| parse(t).is_none() && !(root_mode && parse_root(t).is_some()))
         .collect();
     let current: String = region
         .iter()
@@ -590,6 +658,60 @@ pub(crate) fn build(
         return Ok(Outcome::Escalate(
             "no change by a person set these fields".into(),
         ));
+    };
+    // The root line: kept as it is, or (in a conflict) rebuilt from the
+    // one id every side agrees on and the kind by last writer wins.
+    let root_text = if root_mode {
+        let roots: Vec<(String, String)> = region
+            .iter()
+            .filter_map(|it| it.line())
+            .filter_map(|l| parse_root(&l.text))
+            .collect();
+        let ids: BTreeSet<&String> = roots.iter().map(|(_, id)| id).collect();
+        let Some(id) = ids.first().copied() else {
+            return Ok(Outcome::Escalate(
+                "the root node line (kind and id) is in a conflict".into(),
+            ));
+        };
+        if ids.len() > 1 {
+            return Ok(Outcome::Escalate(format!(
+                "the root node line is in a conflict between ids {}; an id is never merged",
+                ids.iter()
+                    .map(|i| format!("{i:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            )));
+        }
+        let kinds: BTreeSet<&String> = roots.iter().map(|(k, _)| k).collect();
+        let kind = match &want.kind {
+            Some(k) => k.clone(),
+            None if kinds.len() == 1 => kinds.first().map(|k| k.to_string()).unwrap_or_default(),
+            None => {
+                return Ok(Outcome::Escalate(
+                    "the root node line is in a conflict between kinds no change set".into(),
+                ))
+            }
+        };
+        // rn-52k tier 3: the merged kind must accept the merged status
+        // (built-in states only, so every replica judges alike).
+        let status = want
+            .block
+            .lines()
+            .find_map(|l| l.strip_prefix("  status "))
+            .map(|v| v.trim_matches('"').to_string());
+        if let Some(status) = status {
+            let (core, sub) = crate::state::split(&status);
+            let judged = sub.is_some() && crate::state::CORE_STATES.contains(&core);
+            let verdict = crate::state::StateConfig::default().validate(&kind, &status);
+            if let (true, Err(e)) = (judged, verdict) {
+                return Ok(Outcome::Escalate(format!(
+                    "the merged status {status:?} is not a state of kind {kind:?}: {e}"
+                )));
+            }
+        }
+        format!("{kind} \"{id}\" {{\n")
+    } else {
+        line(frame.open).map(|l| l.text.clone()).unwrap_or_default()
     };
     // Delete every alive vertex in the region.
     let mut ranges: Vec<(Vertex<ChangeId>, Vertex<ChangeId>)> = Vec::new();
@@ -666,7 +788,7 @@ pub(crate) fn build(
     edges.sort_by_key(key);
     edges.dedup_by(|a, b| key(a) == key(b));
     let (o, c): (&Line, &Line) = (
-        line(frame.open).expect("open"),
+        line(if root_mode { frame.start } else { frame.open }).expect("open"),
         line(frame.close).expect("close"),
     );
     let up = view.ext_pos(Position {
@@ -679,6 +801,9 @@ pub(crate) fn build(
     })?;
     let mut contents = vec![0u8];
     let start = cp(contents.len() as u64);
+    if root_mode {
+        contents.extend_from_slice(root_text.as_bytes());
+    }
     contents.extend_from_slice(want.block.as_bytes());
     let end = cp(contents.len() as u64);
     contents.push(0);
@@ -724,5 +849,5 @@ pub(crate) fn build(
         .filter(|h| !deps.contains(h))
         .collect();
     let built: Built = build::resolution(KIND, ts, deps, extra, hunks, contents)?;
-    Ok(Outcome::built(built, Some(want.block)))
+    Ok(Outcome::built(built, Some(root_text + &want.block)))
 }

@@ -375,7 +375,8 @@ fn check_fields(view: &View, v0: Position<pc::ChangeId>, want: &str, path: &Path
     let items = view.items(v0)?;
     let ok = match fields::Frame::find(view, &items)? {
         Ok(frame) => {
-            let region = &items[frame.open + 1..frame.close];
+            // The root line and the field block (review M4).
+            let region = &items[frame.start + 1..frame.close];
             region
                 .iter()
                 .all(|it| matches!(it, Item::Line(l) if l.depth == 0))

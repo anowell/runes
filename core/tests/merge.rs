@@ -822,3 +822,85 @@ fn unparsed_line_recorded_after_a_field_merge_survives() {
     let report = rs[0].resolve();
     assert!(report.conflicts.is_empty(), "{report:?}");
 }
+
+fn set_kind(text: &str, kind: &str) -> String {
+    let root = text.lines().nth(1).expect("a root line").to_string();
+    let (_, rest) = root.split_once(' ').expect("kind and id");
+    text.replacen(&root, &format!("{kind} {rest}"), 1)
+}
+
+/// Review M4: rn-52k makes `kind` last writer wins. Two concurrent kind
+/// changes replace the root line on both sides; the later one wins, in
+/// every order, with no conflict.
+#[test]
+fn concurrent_kind_changes_last_writer_wins() {
+    let rs = replicas("kind-lww", 2);
+    rs[0].edit(|t| set_kind(t, "doc"), "u0", T0 + 10);
+    rs[1].edit(|t| set_kind(t, "decision"), "u1", T0 + 20);
+    converge(&rs, 6);
+    let text = assert_converged(&rs);
+    assert!(text.starts_with("---\ndecision \"rn-x\" {\n"), "{text}");
+    assert!(!has_markers(&text), "{text}");
+    assert!(rs[0].resolve().conflicts.is_empty());
+}
+
+/// A kind change next to a concurrent status edit (adjacent lines) merges
+/// both, whichever side Pijul draws first.
+#[test]
+fn kind_change_and_adjacent_status_edit_merge() {
+    let rs = replicas("kind-status", 2);
+    rs[0].edit(|t| set_kind(t, "doc"), "u0", T0 + 10);
+    rs[1].edit(|t| set_field(t, "status", "wip"), "u1", T0 + 20);
+    converge(&rs, 6);
+    let text = assert_converged(&rs);
+    assert!(text.starts_with("---\ndoc \"rn-x\" {\n"), "{text}");
+    assert!(text.contains("  status \"wip\"\n"), "{text}");
+    assert!(!has_markers(&text), "{text}");
+}
+
+/// rn-52k tier 3: a merged kind that makes the merged status's substate
+/// invalid (built-in states; `impl` is not a `doc` substate) escalates.
+#[test]
+fn kind_change_making_the_substate_invalid_escalates() {
+    let rs = replicas("kind-invalid", 2);
+    rs[0].edit(|t| set_kind(t, "doc"), "u0", T0 + 20);
+    rs[1].edit(
+        |t| set_kind(t, "task").replace("  status \"todo\"", "  status \"wip:impl\""),
+        "u1",
+        T0 + 10,
+    );
+    // u1 rewrote the root line too (same kind): both sides set the root.
+    rs[0].pull(&rs[1], false);
+    let report = rs[0].resolve();
+    let text = rs[0].read(PATH);
+    assert!(
+        report
+            .conflicts
+            .iter()
+            .any(|c| c.area == Area::Frontmatter && c.reason.contains("impl")),
+        "{report:?}\n{text}"
+    );
+}
+
+/// Two alive root lines with different ids (a move against a kind change)
+/// escalate: an id is never chosen by last writer wins.
+#[test]
+fn root_lines_with_different_ids_escalate() {
+    let rs = replicas("root-ids", 2);
+    rs[0].edit(
+        |t| t.replacen("task \"rn-x\" {", "task \"other-x\" {", 1),
+        "u0",
+        T0 + 10,
+    );
+    rs[1].edit(|t| set_kind(t, "doc"), "u1", T0 + 20);
+    rs[0].pull(&rs[1], false);
+    let report = rs[0].resolve();
+    assert!(
+        report
+            .conflicts
+            .iter()
+            .any(|c| c.area == Area::Frontmatter && c.reason.contains("id")),
+        "{report:?}"
+    );
+    assert!(report.resolutions.is_empty(), "{report:?}");
+}
