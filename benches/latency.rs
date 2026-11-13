@@ -118,6 +118,8 @@ fn run() -> Result<bool, String> {
         &format!("{STORE_NAME}:{}", fixture::PROJECT),
         "--no-skill",
     ])?;
+    // Steady state has a built cache: a store in use always has one.
+    bench.runes(&["list", "--all"])?;
 
     let mut outcomes = BTreeMap::new();
     for name in NAMES {

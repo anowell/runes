@@ -557,6 +557,25 @@ fn ensure_search_index(store: &Store) -> Result<()> {
     Ok(())
 }
 
+/// Where the cache last saw rune `id`, store-relative. Never rebuilds: no
+/// usable cache is `None`, and the caller checks the file still holds `id`.
+pub fn lookup_path(store: &Store, id: &str) -> Result<Option<PathBuf>> {
+    if !is_current(store)? {
+        return Ok(None);
+    }
+    let conn = open_db(store)?;
+    let result = conn.query_row(
+        "SELECT path FROM runes WHERE id = ?1 LIMIT 1",
+        params![id],
+        |row| row.get::<_, String>(0),
+    );
+    match result {
+        Ok(path) => Ok(Some(PathBuf::from(path))),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub fn lookup_status(store: &Store, id: &str) -> Result<Option<String>> {
     if !is_current(store)? {
         rebuild_cache(store)?;

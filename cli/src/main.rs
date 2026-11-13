@@ -941,7 +941,7 @@ fn resolve_rune_id(
     }
     let store = resolve_store_with_context(stores, user_config, cwd, store_hint.as_deref())?;
     let path = if parse_full_id(id_part).is_ok() {
-        resolve_issue_path(&store.path, id_part)?
+        resolve_full_id(&store, id_part)?
     } else {
         // Bare short ID: try default project first to avoid ambiguity
         let mut found = None;
@@ -949,7 +949,7 @@ fn resolve_rune_id(
             let project = split_store_prefix(default_spec).1;
             if !project.is_empty() {
                 let full_id = format!("{project}-{id_part}");
-                if let Ok(path) = resolve_issue_path(&store.path, &full_id) {
+                if let Ok(path) = resolve_full_id(&store, &full_id) {
                     found = Some(path);
                 }
             }
@@ -960,6 +960,18 @@ fn resolve_rune_id(
         }
     };
     Ok((store, path))
+}
+
+/// A full id's file: where the cache last saw it when that file still holds
+/// the id, else a walk of the project.
+fn resolve_full_id(store: &Store, full_id: &str) -> Result<PathBuf> {
+    if let Ok(Some(rel)) = cache::lookup_path(store, full_id) {
+        let path = store.path.join(rel);
+        if parse_doc(&path).is_ok_and(|doc| doc.id == full_id) {
+            return Ok(path);
+        }
+    }
+    resolve_issue_path(&store.path, full_id)
 }
 
 fn find_short_id(store_path: &Path, short: &str) -> Result<PathBuf> {
@@ -1252,9 +1264,16 @@ fn commit_scope(
     };
     let mailmap_path = PathBuf::from(MAILMAP_FILE);
     paths.retain(|p| p != &mailmap_path);
-    // A shell `mv` shows as a missing tracked file plus an untracked one.
+    // A shell `mv` shows as a missing tracked file plus an untracked one;
+    // a tracked rune still on disk is neither, and its directory (possibly
+    // the whole project) is not scanned.
     let mut dirs: Vec<PathBuf> = paths
         .iter()
+        .filter(|p| {
+            let on_disk = store.path.join(p).exists();
+            let tracked = engine.is_tracked(p).unwrap_or(false);
+            on_disk != tracked
+        })
         .filter_map(|p| p.parent().map(Path::to_path_buf))
         .filter(|d| !d.as_os_str().is_empty())
         .collect();
