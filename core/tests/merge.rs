@@ -1,7 +1,7 @@
 //! Merge protocol v1: the comment and field resolvers on real stores.
 
 mod support_merge;
-use runes_core::merge::Area;
+use runes_core::merge::{testing, Area};
 use support_merge::*;
 
 #[test]
@@ -962,4 +962,46 @@ fn tombstone_vs_later_unarchive_keeps_deleted() {
     let f = fields(&text);
     assert!(f.contains("deleted #true"), "{text}");
     assert!(f.contains("archived #false"), "{text}");
+}
+
+#[test]
+fn stale_side_order_after_editing_a_side_records_no_marker_line() {
+    for side in 0..2 {
+        let rs = replicas(&format!("stale{side}"), 2);
+        rs[0].edit(|t| t.replace("# Rune x", "# Title by r0"), "u0", T0 + 10);
+        rs[1].edit(|t| t.replace("# Rune x", "# Title by r1"), "u1", T0 + 20);
+        rs[0].pull(&rs[1], false);
+        let drawn = rs[0].read(PATH);
+        assert!(has_markers(&drawn), "{drawn}");
+        let first = drawn
+            .lines()
+            .filter(|l| l.starts_with("# Title by"))
+            .nth(side)
+            .unwrap()
+            .to_string();
+        let edited = drawn.replacen(&first, &format!("{first} edited"), 1);
+        rs[0].write(PATH, &edited, "u0", T0 + 30).unwrap();
+        rs[0]
+            .write(PATH, &comment(&edited, "after the edit"), "u0", T0 + 40)
+            .unwrap();
+        let recorded = rs[0].recorded(PATH);
+        for want in [">>>>>>>", "=======", "<<<<<<<"] {
+            assert_eq!(
+                recorded.lines().filter(|l| l.starts_with(want)).count(),
+                1,
+                "side {side}: {want} drawn once:\n{recorded}"
+            );
+        }
+        assert!(recorded.contains(&format!("{first} edited")), "{recorded}");
+        assert!(recorded.contains("after the edit"), "{recorded}");
+        for h in rs[0].log() {
+            let text = testing::change_text(&rs[0].engine, h).unwrap();
+            assert!(
+                !text.lines().any(|l| ["+ >>>>>>>", "+ =======", "+ <<<<<<<"]
+                    .iter()
+                    .any(|p| l.starts_with(p))),
+                "side {side}: a marker line recorded as text:\n{text}"
+            );
+        }
+    }
 }

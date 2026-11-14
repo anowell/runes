@@ -171,27 +171,107 @@ pub fn foreign_markers(text: &[u8], rendering: Option<&[u8]>) -> bool {
 /// the labels it was read with, so before recording a text that holds
 /// markers Runes gives them the channel's labels: a marker is never
 /// recorded as a line of the rune (`cli/tests/divergence.rs`).
+///
+/// Recording an edited side can change the channel's side order. Align
+/// unchanged sides before relabelling, or Pijul can record moved markers as text.
 pub fn relabel_markers(text: &[u8], rendering: &[u8]) -> Option<Vec<u8>> {
     let pairs = match_blocks(text, rendering)?;
-    let mut new: BTreeMap<usize, &[u8]> = BTreeMap::new();
+    let mine_lines: Vec<&[u8]> = text.split(|c| *c == b'\n').collect();
+    let their_lines: Vec<&[u8]> = rendering.split(|c| *c == b'\n').collect();
+    let mut new: BTreeMap<usize, (usize, Vec<&[u8]>)> = BTreeMap::new();
     for (mine, theirs) in &pairs {
-        for ((i, l), (_, r)) in mine.iter().zip(theirs) {
-            if l != r {
-                new.insert(*i, r);
+        let (start, end) = (mine[0].0, mine[mine.len() - 1].0);
+        let block: Vec<&[u8]> = match side_order(&mine_lines, mine, &their_lines, theirs) {
+            Some((sides, order)) => {
+                let mut b = Vec::new();
+                for (k, j) in order.iter().enumerate() {
+                    b.push(theirs[k].1);
+                    b.extend_from_slice(sides[*j]);
+                }
+                b.push(theirs[theirs.len() - 1].1);
+                b
             }
+            None => {
+                let at: BTreeMap<usize, &[u8]> = mine
+                    .iter()
+                    .zip(theirs)
+                    .map(|((i, _), (_, r))| (*i, *r))
+                    .collect();
+                (start..=end)
+                    .map(|i| at.get(&i).copied().unwrap_or(mine_lines[i]))
+                    .collect()
+            }
+        };
+        if block[..] != mine_lines[start..=end] {
+            new.insert(start, (end, block));
         }
     }
     if new.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(text.len());
-    for (i, l) in text.split(|c| *c == b'\n').enumerate() {
-        if i > 0 {
-            out.push(b'\n');
+    let mut out: Vec<&[u8]> = Vec::with_capacity(mine_lines.len());
+    let mut i = 0;
+    while i < mine_lines.len() {
+        match new.get(&i) {
+            Some((end, block)) => {
+                out.extend_from_slice(block);
+                i = end + 1;
+            }
+            None => {
+                out.push(mine_lines[i]);
+                i += 1;
+            }
         }
-        out.extend_from_slice(new.get(&i).copied().unwrap_or(l));
     }
-    Some(out)
+    Some(out.join(&b'\n'))
+}
+
+// Unchanged sides identify their channel positions; edited sides fill the gaps.
+#[allow(clippy::type_complexity)]
+fn side_order<'a, 'b>(
+    mine_lines: &'b [&'a [u8]],
+    mine: &[(usize, &[u8])],
+    their_lines: &[&[u8]],
+    theirs: &[(usize, &[u8])],
+) -> Option<(Vec<&'b [&'a [u8]]>, Vec<usize>)> {
+    let simple = |b: &[(usize, &[u8])]| {
+        b.len() >= 2 && b[1..b.len() - 1].iter().all(|(_, l)| l[..7] == *b"=======")
+    };
+    if !simple(mine) || !simple(theirs) || mine.len() != theirs.len() {
+        return None;
+    }
+    let sides_of = |lines: &'b [&'a [u8]], b: &[(usize, &[u8])]| -> Vec<&'b [&'a [u8]]> {
+        b.windows(2).map(|w| &lines[w[0].0 + 1..w[1].0]).collect()
+    };
+    let mine_sides = sides_of(mine_lines, mine);
+    let their_sides: Vec<&[&[u8]]> = theirs
+        .windows(2)
+        .map(|w| &their_lines[w[0].0 + 1..w[1].0])
+        .collect();
+    let n = mine_sides.len();
+    let mut order: Vec<Option<usize>> = vec![None; n];
+    let mut used = vec![false; n];
+    for j in 0..n {
+        if mine_sides[j] == their_sides[j] {
+            order[j] = Some(j);
+            used[j] = true;
+        }
+    }
+    for j in 0..n {
+        if used[j] {
+            continue;
+        }
+        if let Some(k) = (0..n).find(|k| order[*k].is_none() && mine_sides[j] == their_sides[*k]) {
+            order[k] = Some(j);
+            used[j] = true;
+        }
+    }
+    let mut rest = (0..n).filter(|j| !used[*j]);
+    let order = order
+        .into_iter()
+        .map(|o| o.or_else(|| rest.next()))
+        .collect::<Option<Vec<usize>>>()?;
+    Some((mine_sides, order))
 }
 
 /// The merge protocol this build implements. A rule change is a version
