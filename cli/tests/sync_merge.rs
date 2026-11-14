@@ -1843,7 +1843,7 @@ fn move_and_a_recorded_odd_field_line_merge() {
 fn make_authority(hub: &Machine) {
     fs::write(
         hub.store()
-            .join(".pijul")
+            .join(runes_core::engine::DOT_DIR)
             .join(runes_core::exchange::AUTHORITY_MARKER),
         "",
     )

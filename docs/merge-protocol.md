@@ -532,7 +532,7 @@ editing it and running `runes commit --store <store>`
 
 A store may have one authority: the replica that settles what clients
 cannot settle deterministically (user decision 2026-11-13). A served store
-is its authority when its `.pijul` holds `runes-authority`
+is its authority when its engine directory (`.pijul-runes`) holds `runes-authority`
 (`exchange::AUTHORITY_MARKER`), or when the embedding server builds its
 `Server` `with_authority(true)`. It says so at `hello`, and after every
 `put` it runs `merge::settle_as_authority` on the files the batch left in
