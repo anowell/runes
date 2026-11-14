@@ -419,10 +419,12 @@ drifts from it.
 | `apply.place-new` | place one pulled new rune (in process) | 20 ms |
 | `bulk.1000` | `runes edit` of 1000 runes in one transaction | 1000 ms |
 
-Known misses at this tier, gates left failing: `cache.catch-up-1000`
-measured about 350 ms p95 after the index performance pass, and `bulk.1000`
-about 3 s. The standard tier was not rerun on the final code, so other gates
-are Shown only as of their last run. Not shown: targets with `gate=#false`
+Known misses at this tier, gates left failing: `bulk.1000` (p50 about
+1.1 s after the rn-ghj pass, on a loaded machine; each rune writes two new
+files, see `benches/targets.kdl`). `cache.catch-up-1000` sits at its cap
+(p95 249.6 ms in the last quiet run). The standard tier has not been run on
+a quiet machine since, so the other gates are Shown only as of their last
+run. Not shown: targets with `gate=#false`
 in `benches/targets.kdl` and the 1M-rune tier (never run). The exchange (`sync.noop`,
 `pull.100`, `push.100`) is gated at the small tier only; `pull.500` and
 `clone` are measured, not gated ([docs/exchange-protocol.md](docs/exchange-protocol.md)). Some gates above have missed

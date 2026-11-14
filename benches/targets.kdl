@@ -95,6 +95,15 @@ target "new.one" tier="standard" p95-ms=80 gate=#true owner="rn-6at"
 target "resolve.nocache" tier="standard" p95-ms=60 gate=#true owner="rn-6at"
 target "commit.one" tier="standard" p95-ms=50 gate=#true owner="rn-cjn"
 target "commit.100" tier="standard" p95-ms=760 gate=#true owner="rn-6at"
+// rn-ghj (2026-11-13): `commit --store` finding the same 100 edits by a scan.
+// Its cost was a re-read and re-diff of all 100k files on every scan (the
+// scan never kept the stats of the files it found clean); it now does, so
+// a scan reads only files whose stat moved. Three interleaved runs at load
+// 9-17, p50 before/after: 5.6-10.0s / 2.2-3.7s; p95 5.8-15.4s / 2.3-4.1s.
+// What is left is pijul-core's walk (several stat calls per file). Not
+// gated: the measurements are too noisy to set a gate from (proposed: gate
+// at the worst p95 of three quiet runs + 50%).
+target "commit.store-100" tier="standard" gate=#false owner="rn-ghj"
 target "diff.one" tier="standard" p95-ms=20 gate=#true owner="rn-6at"
 target "commit.one" tier="smoke-1m" p95-ms=80 gate=#false owner="rn-6at"
 // rn-eg2: measured p95 22.9-38.5ms under load; gated at its 50ms cap.
@@ -107,6 +116,13 @@ target "comment.one" tier="standard" gate=#false owner="rn-ghj"
 // take ~650ms, writing and reading 1000 files the rest). Left gated at the
 // plan value, so the standard tier fails until the in-memory bulk channel
 // (rn-idn) lands. fold.detect-1000 is not built.
+// rn-ghj (2026-11-13): the refresh after the commit no longer re-reads the
+// 1000 files the catch-up just read, and the record skips reading the
+// channel's rendering of a file holding no conflict block. Three
+// interleaved runs at load 9-17, p50 before/after 1.3-2.4s / 1.1-1.9s
+// (p95 too noisy to compare). Still a miss: each rune costs two new files
+// (its own atomic write, temp file and rename, and its change file, written
+// the same way by pijul-core), measured at 0.3-0.6ms each on this machine.
 target "fold.one" tier="standard" p95-ms=20 gate=#true owner="rn-ghj"
 target "apply.place-new" tier="standard" p95-ms=20 gate=#true owner="rn-ghj"
 target "bulk.1000" tier="standard" p95-ms=1000 gate=#true owner="rn-ghj"
