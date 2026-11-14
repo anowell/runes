@@ -1494,6 +1494,45 @@ fn mass_touch_updates_stats_and_keeps_flags() {
     assert_eq!(s.unknown_rows(), 0);
 }
 
+/// rn-ghj (bulk.1000): a recorded edit's file is ingested once. The catch-up
+/// after the record reads each file and what the channel holds; the
+/// refresh that follows does not read the same files again.
+#[test]
+fn recorded_edit_ingests_each_file_once() {
+    let s = setup("idx-ingest-once");
+    let first = s.new_rune("First");
+    let ids = s.bulk(&first, 'e', 10, "todo");
+    s.list(&["--all"]);
+    let counted = |args: &[&str]| {
+        let out = s
+            .env
+            .runes()
+            .args(args)
+            .env("RUNES_TEST_COUNT_OPENS", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        counters(&out)["index-file-ingests"]
+    };
+    let mut args = vec!["edit"];
+    args.extend(ids.iter().map(String::as_str));
+    args.extend(["--label", "batch"]);
+    assert_eq!(counted(&args), 10);
+    assert_eq!(counted(&["edit", &ids[0], "--label", "single"]), 1);
+    // The rows hold the edits, and nothing reads as modified.
+    let (listing, counts) = s.counted_list(&["--all"]);
+    assert_eq!(counts["index-file-ingests"], 0);
+    assert!(modified_ids(&listing).is_empty(), "{listing}");
+    for row in items(&listing) {
+        let id = row["id"].as_str().unwrap();
+        if ids.iter().any(|i| i == id) {
+            let labels = row["labels"].to_string();
+            assert!(labels.contains("batch"), "{row}");
+            assert_eq!(labels.contains("single"), id == ids[0], "{row}");
+        }
+    }
+}
+
 /// rn-xzr H3: files of changes ingested from the channel get their
 /// recorded hash when they are ingested, so the reads after a catch-up read
 /// no recorded text, and a file edited on top of the ingested change is

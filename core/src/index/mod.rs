@@ -449,10 +449,16 @@ impl Index {
 
     /// Ingest the changes the channel has beyond the checkpoint.
     fn catch_up(&self) -> Result<()> {
+        self.catch_up_paths().map(drop)
+    }
+
+    /// [`Index::catch_up`], returning the paths it ingested whose file holds
+    /// what the channel now outputs for it (none after a rebuild).
+    fn catch_up_paths(&self) -> Result<BTreeSet<String>> {
         let position = self.engine.channel_position()?;
         let (changes, state) = self.checkpoint(&self.conn)?;
         if position.changes == changes && position.state == state {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
         let _guard = write_guard(&self.db_path)?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
@@ -460,22 +466,24 @@ impl Index {
         let (changes, state) = self.checkpoint(&tx)?;
         let position = self.engine.channel_position()?;
         if position.changes == changes && position.state == state {
-            return Ok(tx.commit()?);
+            tx.commit()?;
+            return Ok(BTreeSet::new());
         }
         let intact = changes > 0 && self.engine.has_state_at(&state, changes - 1)?;
         if !intact {
             rebuild(&tx, &self.engine, &self.root)?;
-            return Ok(tx.commit()?);
+            tx.commit()?;
+            return Ok(BTreeSet::new());
         }
         let laps = Laps::new("catch-up");
         let feed = self.engine.changes_since(changes)?;
         laps.lap(&format!("{} changes read", feed.changes.len()));
         INGESTS.with(|n| n.set(n.get() + 1));
-        ingest_feed(&tx, &self.engine, &self.root, &feed.changes)?;
+        let ingested = ingest_feed(&tx, &self.engine, &self.root, &feed.changes)?;
         set_checkpoint(&tx, &feed.position)?;
         tx.commit()?;
         laps.lap("ingested");
-        Ok(())
+        Ok(ingested)
     }
 
     fn write<R>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<R>) -> Result<R> {
@@ -504,6 +512,14 @@ pub fn recorded_reads() -> usize {
     RECORDED_READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static FILE_INGESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many rune files' rows this process wrote from the file on disk
+/// (test hook: a recorded edit's file is ingested once).
+pub fn file_ingests() -> usize {
+    FILE_INGESTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The hash of what was recorded for `rel`. When a change file it needs is
 /// damaged (noted for the next pull, e2e finding H4), the file on disk
 /// (`disk`, its hash) is taken as recorded: the row is not claimed to hold
@@ -519,15 +535,20 @@ fn read_recorded(reader: &engine::RecordedReader<'_>, rel: &str, disk: &str) -> 
 
 /// The store's index, opened once per process and caught up on each call.
 fn get(store: &Store) -> Result<Rc<Index>> {
+    get_caught_up(store).map(|(index, _)| index)
+}
+
+/// [`get`], with the paths its catch-up ingested.
+fn get_caught_up(store: &Store) -> Result<(Rc<Index>, BTreeSet<String>)> {
     let key = open_key(store);
     if let Some(index) = OPEN.with(|m| m.borrow().get(&key).cloned()) {
-        index.catch_up()?;
-        return Ok(index);
+        let ingested = index.catch_up_paths()?;
+        return Ok((index, ingested));
     }
     let index = Rc::new(Index::open_with(store, engine::shared(&store.path)?)?);
-    index.catch_up()?;
+    let ingested = index.catch_up_paths()?;
     OPEN.with(|m| m.borrow_mut().insert(key, index.clone()));
-    Ok(index)
+    Ok((index, ingested))
 }
 
 /// The index only when one is already open or current on disk: no
@@ -1029,6 +1050,9 @@ fn ingest_scanned(
 ) -> Result<Vec<String>> {
     let mut touched = Vec::new();
     let at_path = old_rows(conn, &format!("{OLD_COLS} WHERE path = ?1"), rel)?;
+    if scanned.is_some() {
+        FILE_INGESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let Some(s) = scanned else {
         for old in at_path {
             delete_row(conn, old.rowid)?;
@@ -1111,7 +1135,7 @@ fn ingest_feed(
     engine: &Engine,
     root: &Path,
     changes: &[FedChange],
-) -> Result<()> {
+) -> Result<BTreeSet<String>> {
     let laps = Laps::new("ingest");
     insert_changes(conn, changes)?;
     laps.lap("history inserted");
@@ -1153,9 +1177,13 @@ fn ingest_feed(
     drop(snapshot);
     laps.lap("files and recorded read");
     let mut ids = Vec::new();
+    let mut settled = BTreeSet::new();
     for rel in &present {
         ids.extend(match read.remove(rel) {
             Some((s, hash)) => {
+                if s.hash == hash {
+                    settled.insert(rel.clone());
+                }
                 ingest_scanned(conn, engine, root, rel, Some(s), Recorded::Read(&hash))?
             }
             // Gone since: drop its row.
@@ -1168,7 +1196,7 @@ fn ingest_feed(
     laps.lap("rows written");
     update_blocked(conn, &ids)?;
     laps.lap("blocked updated");
-    Ok(())
+    Ok(settled)
 }
 
 fn rel_string(rel: &Path) -> String {
@@ -1178,11 +1206,28 @@ fn rel_string(rel: &Path) -> String {
 /// After Runes' own write: catch up with the channel, then re-ingest these
 /// store-relative paths. `updated` is `Some` when they were just recorded
 /// (their content is the recorded content), `None` for a draft save.
+///
+/// A path the catch-up just ingested, its file found to hold what the
+/// channel outputs, is not read again: a re-ingest would make the same row
+/// (a bulk edit's 1000 runes were read twice). A file that differs from
+/// the output (a conflict drawn otherwise than on disk) is re-ingested as
+/// recorded now, as before.
 pub fn refresh(store: &Store, paths: &[PathBuf], updated: Option<i64>) -> Result<()> {
-    healing(store, || refresh_on(&*get(store)?, paths, updated))
+    healing(store, || {
+        let (index, ingested) = get_caught_up(store)?;
+        let paths: Vec<&Path> = paths
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|rel| !ingested.contains(&rel_string(rel)))
+            .collect();
+        refresh_on(&index, &paths, updated)
+    })
 }
 
-fn refresh_on(index: &Index, paths: &[PathBuf], updated: Option<i64>) -> Result<()> {
+fn refresh_on(index: &Index, paths: &[&Path], updated: Option<i64>) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
     let rule = if updated.is_some() {
         Recorded::Now
     } else {

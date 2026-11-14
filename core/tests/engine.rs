@@ -346,6 +346,91 @@ fn restore_roundtrip_and_diff_between_changes() {
     assert_eq!(e.resolve_change(prefix).unwrap(), c2);
 }
 
+/// `files_at` reads several points in one pass (a revision's diff: just
+/// before and just after it) and agrees with `file_at` at each, near (a
+/// rewind) and far back (a replay).
+#[test]
+fn files_at_agrees_with_file_at() {
+    let s = TempStore::new("files-at");
+    let e = Engine::init(&s.root).unwrap();
+    let lock = e.lock_write().unwrap();
+    let mut hashes = Vec::new();
+    for n in 0..20 {
+        s.write("rn/a.md", &rune("rn-a", &format!("v{n}")));
+        hashes.push(
+            e.record(&lock, &[p("rn/a.md")], &meta("a"))
+                .unwrap()
+                .unwrap(),
+        );
+        s.write("rn/b.md", &rune("rn-b", &format!("b{n}")));
+        e.record(&lock, &[p("rn/b.md")], &meta("b")).unwrap();
+    }
+    for n in [0, 1, 5, 17, 19] {
+        let both = e
+            .files_at(&p("rn/a.md"), &[(hashes[n], false), (hashes[n], true)])
+            .unwrap();
+        let before = e.file_at(&p("rn/a.md"), hashes[n], false).unwrap();
+        let after = e.file_at(&p("rn/a.md"), hashes[n], true).unwrap();
+        assert_eq!(both, vec![before, after], "change {n}");
+        assert_eq!(
+            both[1].as_deref(),
+            Some(&rune("rn-a", &format!("v{n}"))[..])
+        );
+    }
+    assert_eq!(
+        e.recorded_text(&p("rn/a.md")).unwrap().unwrap(),
+        rune("rn-a", "v19")
+    );
+}
+
+/// `changed_paths` keeps the stats of the files it found clean (rn-ghj,
+/// `commit.store-100`; the speed is the benchmark's claim). What this
+/// shows is that keeping them hides no edit: pijul-core's stat is the
+/// later of mtime and ctime, so an edit is found even with its mtime set
+/// back to the cached one, and a file found changed is not cached, so it
+/// stays changed until it is recorded.
+#[test]
+fn changed_paths_keeps_clean_stats_and_still_finds_edits() {
+    let s = TempStore::new("stat-cache");
+    let e = Engine::init(&s.root).unwrap();
+    let lock = e.lock_write().unwrap();
+    for name in ["a", "b"] {
+        s.write(
+            &format!("rn/{name}.md"),
+            &rune(&format!("rn-{name}"), "body"),
+        );
+    }
+    e.record(&lock, &[p("rn/a.md"), p("rn/b.md")], &meta("ab"))
+        .unwrap()
+        .unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let set_mtime = |rel: &str| {
+        fs::File::options()
+            .write(true)
+            .open(s.root.join(rel))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+    // Content kept, stat moved (a copy, a touch): clean, and cached.
+    set_mtime("rn/a.md");
+    set_mtime("rn/b.md");
+    assert!(e.changed_paths().unwrap().is_empty());
+    assert!(e.changed_paths().unwrap().is_empty());
+    // An edit of the same size, its mtime put back: still found.
+    s.write("rn/a.md", &rune("rn-a", "BODY"));
+    set_mtime("rn/a.md");
+    assert_eq!(e.changed_paths().unwrap(), vec![p("rn/a.md")]);
+    // Found again: a changed file's stat is not kept.
+    assert_eq!(e.changed_paths().unwrap(), vec![p("rn/a.md")]);
+    s.write("rn/b.md", &rune("rn-b", "edited body"));
+    assert_eq!(e.changed_paths().unwrap(), vec![p("rn/a.md"), p("rn/b.md")]);
+    e.record(&lock, &[p("rn/a.md"), p("rn/b.md")], &meta("ab2"))
+        .unwrap()
+        .unwrap();
+    assert!(e.changed_paths().unwrap().is_empty());
+}
+
 /// Far back (more later changes than a rewind takes), reads replay forward
 /// on a scratch channel and agree with the rewind.
 #[test]

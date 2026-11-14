@@ -1114,6 +1114,15 @@ impl Engine {
                 continue;
             }
             let disk = fs::read(&full)?;
+            // Without a line opening a conflict block (`merge::marker_blocks`
+            // starts each at `>>>>>>>`) there is nothing to refuse or
+            // relabel, and the channel's rendering is not read.
+            if !disk
+                .split(|c| *c == b'\n')
+                .any(|l| l.starts_with(b">>>>>>>"))
+            {
+                continue;
+            }
             let now = self.rendering_in(txn, channel, name)?;
             // Markers the channel does not draw here (a fold's conflict,
             // left in a draft) would become lines of the rune: refused
@@ -1343,6 +1352,10 @@ impl Engine {
 
     /// Paths the working copy changed, found by a full record that is not
     /// kept (stat cache first, then content). Deleted tracked files count.
+    /// The stats of the tracked files the scan found to match the pristine
+    /// are kept in the stat cache, so the next scan reads only files whose
+    /// stat moved since (without it, every scan after a copy or a touch of
+    /// the store read and diffed every file again).
     /// pijul-core's record needs a mutable transaction (`RecordBuilder::record`
     /// takes `T: ChannelMutTxnT`, record.rs:465), so this holds the
     /// pristine's writer lock for a scan of the whole store: callers are
@@ -1375,6 +1388,7 @@ impl Engine {
             )
             .map_err(|e| exchange::output_error(&self.root, &format!("record: {e}")))?;
         let recorded = builder.finish();
+        let stats = recorded.take_stat_updates();
         let mut out = BTreeSet::new();
         for action in recorded.actions {
             let global = e!("globalize", action.globalize(&*txn.read()))?;
@@ -1393,6 +1407,17 @@ impl Engine {
         }
         // Dropped without commit: nothing of this record is kept.
         drop(txn);
+        // Only the clean files' stats, in a transaction of their own: their
+        // inodes are in the committed tree (a file this scan began to track
+        // is never clean: its record adds it).
+        if stats.iter().any(|(_, _, clean)| *clean) {
+            let (txn, _) = self.txn()?;
+            e!(
+                "stat cache",
+                pc::record::update_stat_cache(&mut *txn.write(), &stats, true)
+            )?;
+            e!("commit", txn.commit())?;
+        }
         Ok(out.into_iter().collect())
     }
 
@@ -1905,10 +1930,20 @@ impl Engine {
         change: ChangeHash,
         inclusive: bool,
     ) -> Result<Option<String>> {
-        let mut out = self.at_points(path, &[(change, inclusive)], &|txn, channel, _, v| {
+        Ok(self.files_at(path, &[(change, inclusive)])?.pop().flatten())
+    }
+
+    /// [`Engine::file_at`] at several points, `(change, inclusive)`, in one
+    /// pass over the file's history: a change's diff reads the text before
+    /// and after it for the cost of one read.
+    pub fn files_at(
+        &self,
+        path: &Path,
+        points: &[(ChangeHash, bool)],
+    ) -> Result<Vec<Option<String>>> {
+        self.at_points(path, points, &|txn, channel, _, v| {
             self.output_vertex(txn, channel, v)
-        })?;
-        Ok(out.pop().flatten())
+        })
     }
 
     /// The file's text and the change that introduced each line, as
