@@ -500,7 +500,7 @@ fn find_file(root: &std::path::Path, name: &str) -> Option<PathBuf> {
         if p.file_name().is_some_and(|n| n == name) {
             return Some(p);
         }
-        if p.is_dir() && !p.file_name().is_some_and(|n| n == ".pijul") {
+        if p.is_dir() && !p.file_name().is_some_and(|n| n == ".pijul-runes") {
             if let Some(found) = find_file(&p, name) {
                 return Some(found);
             }

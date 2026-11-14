@@ -812,6 +812,9 @@ fn received_paths_follow_the_store_allow_rule() {
         ".pijul.",
         ".pijul ",
         ".pijul/",
+        ".pijul-runes",
+        ".PIJUL-RUNES",
+        ".pijul-runeS",
         "PIJUL",
         ".git",
         ".jj",
@@ -863,6 +866,7 @@ fn received_paths_follow_the_store_allow_rule() {
         fs::remove_dir_all(a.root.join(&dir)).unwrap();
     }
     assert!(!b.root.join(".pijul").join("planted").exists());
+    assert!(!b.root.join(".pijul-runes").join("planted").exists());
 }
 
 /// A file a store may not hold, reached by moving an allowed one, is
@@ -1230,7 +1234,7 @@ fn a_killed_receivers_leftovers_are_swept() {
     let saved = b.engine.change_file(fresh);
     fs::create_dir_all(saved.parent().unwrap()).unwrap();
     fs::copy(a.engine.change_file(fresh), &saved).unwrap();
-    let incoming = b.root.join(".pijul/runes-incoming");
+    let incoming = b.root.join(".pijul-runes/runes-incoming");
     fs::create_dir_all(&incoming).unwrap();
     fs::write(
         incoming.join("999999-1.pending"),
@@ -1489,7 +1493,7 @@ fn a_clone_writes_change_files_in_place_and_leaves_no_temporaries() {
     exchange::clone(&to, &mut a.server(), "origin").unwrap();
     let cloned = Engine::open(&to).unwrap();
     assert_eq!(cloned.checkout().unwrap(), a.engine.checkout().unwrap());
-    let incoming = to.join(".pijul").join("runes-incoming");
+    let incoming = to.join(".pijul-runes").join("runes-incoming");
     let left: Vec<_> = fs::read_dir(&incoming)
         .map(|d| d.flatten().map(|e| e.file_name()).collect())
         .unwrap_or_default();
@@ -1533,7 +1537,7 @@ fn a_batch_that_fails_to_save_leaves_no_change_files() {
     assert!(batch.len() >= 2);
     // The last file's temporary path is taken by a directory.
     let (last, _) = batch.last().unwrap();
-    let incoming = b.root.join(".pijul").join("runes-incoming");
+    let incoming = b.root.join(".pijul-runes").join("runes-incoming");
     let blocker = incoming.join(format!("{}-{last}.tmp", std::process::id()));
     fs::create_dir_all(blocker.join("x")).unwrap();
     let refs: Vec<(ChangeHash, &[u8])> = batch.iter().map(|(h, v)| (*h, v.as_slice())).collect();
@@ -1625,4 +1629,46 @@ fn pull_checks_held_files_the_peers_log_names() {
     assert_eq!(b.read(&x), a.read(&x));
     // The check is of lengths alone: whole files are not re-fetched.
     assert_eq!(pull(&b, &a).repaired, 0);
+}
+
+/// rn-uf6: a store, made or cloned, keeps its data in `.pijul-runes`, with
+/// no `.pijul` or `.jj` beside it (what a jj-era binary takes for a store,
+/// see `docs/schema.md`); one left by a development build before the
+/// rename is not opened, and the error says how to move it.
+#[test]
+fn a_store_has_no_dot_pijul_and_a_legacy_one_is_named() {
+    let (a, b) = pair("dot-dir");
+    a.new_rune("xxxxx", "body");
+    push(&a, &b);
+    let target = b.root.with_file_name(format!(
+        "{}-clone",
+        b.root.file_name().unwrap().to_string_lossy()
+    ));
+    exchange::clone(&target, &mut a.server(), "a").unwrap();
+    for root in [&a.root, &b.root, &target] {
+        assert!(root
+            .join(runes_core::engine::DOT_DIR)
+            .join("pristine")
+            .is_dir());
+        assert!(!root.join(".pijul").exists(), "{root:?}");
+        assert!(!root.join(".jj").exists(), "{root:?}");
+    }
+    fs::rename(
+        target.join(runes_core::engine::DOT_DIR),
+        target.join(".pijul"),
+    )
+    .unwrap();
+    assert!(!runes_core::engine::is_store(&target));
+    let err = Engine::open(&target).err().unwrap().to_string();
+    assert!(err.contains("mv .pijul .pijul-runes"), "{err}");
+    fs::rename(
+        target.join(".pijul"),
+        target.join(runes_core::engine::DOT_DIR),
+    )
+    .unwrap();
+    assert_eq!(
+        Engine::open(&target).unwrap().change_set().unwrap().len(),
+        a.changes().len()
+    );
+    fs::remove_dir_all(&target).unwrap();
 }

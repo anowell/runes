@@ -43,7 +43,7 @@ every process it spawns.
 
 ### The store's write lock
 
-Commands that change a store take its write lock (`<store>/.pijul/runes.lock`)
+Commands that change a store take its write lock (`<store>/.pijul-runes/runes.lock`)
 for the read-modify-record of the runes they touch, never across an editor
 session. A writer that waits more than 2 seconds says who holds it (the
 holder's pid and since when); after `RUNES_LOCK_TIMEOUT` seconds (default 60)

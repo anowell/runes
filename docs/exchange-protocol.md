@@ -145,7 +145,7 @@ with the highest version both speak, or an error (Shown:
 
 - **Pull**: `hello`, `state`; if the states match, `bye` (the no-op sync).
   Otherwise page through the server's `log` from the position of the state
-  last pulled (a local hint, `.pijul/runes-remotes.json`; an unknown hint
+  last pulled (a local hint, `.pijul-runes/runes-remotes.json`; an unknown hint
   means from 0), keep the hashes this store lacks, `get` them in batches of
   200, check and save each, `bye`, then apply them all as one batch.
 - **Push**: `hello`, `state`; page through this store's own log from the last
@@ -177,15 +177,15 @@ Every change file from a peer goes through one reader
    change was sent under. The contents must match the contents hash.
    Unparsable unhashed JSON is refused, not dropped.
 3. The names and paths the change would write are checked: plain printable
-   ASCII names, no `.`, `..`, `/`, `\`, NUL, nothing under `.pijul` in any
+   ASCII names, no `.`, `..`, `/`, `\`, NUL, nothing under `.pijul` or `.pijul-runes` in any
    case (Shown: `exchange_refuses_path_traversal`, with forged file names).
 4. The file is saved under its hash: written to
-   `.pijul/runes-incoming/<pid>-<hash>.tmp`, fsynced (a plain `fsync`, not
+   `.pijul-runes/runes-incoming/<pid>-<hash>.tmp`, fsynced (a plain `fsync`, not
    `F_FULLFSYNC`), renamed. A file already held is never replaced, unless it
    is damaged or the new copy adds a valid signature by the change's first
    author (so a relay cannot strip or swap a signature; Shown:
    `a_stored_signature_is_never_stripped_or_replaced`). Each receiving
-   process lists what it saved in `.pijul/runes-incoming/<pid>-….pending`;
+   process lists what it saved in `.pijul-runes/runes-incoming/<pid>-….pending`;
    files of a batch that is refused are removed (Shown:
    `refused_pushes_leave_no_change_files`), and the next exchange sweeps what
    a killed receiver left (Shown: `a_killed_receivers_leftovers_are_swept`).
@@ -240,13 +240,13 @@ refused. Shown:
 ### Damaged change files
 
 A change file found unreadable (a crash can leave an applied change's file
-short) is noted in `.pijul/runes-damaged`; reading it is an error, not a
+short) is noted in `.pijul-runes/runes-damaged`; reading it is an error, not a
 panic, and the next pull fetches it again before anything else (`repaired`
 in the report). Shown: `a_truncated_change_file_is_repaired_by_pull`.
 
 A pull also finds damage nothing has read yet, by length alone (the
 56-byte header gives the file's length; `Engine::check_lengths`): (a) the
-changes the last pull fetched, listed in `.pijul/runes-fetched`,
+changes the last pull fetched, listed in `.pijul-runes/runes-fetched`,
 written with `fsync` before any of their files, and cleared once a pull
 finds them whole; (b) every change the peer's log pages name that this
 store holds, so a pull that compares the whole log (no hint) checks every
@@ -296,12 +296,12 @@ files are written out. Then merge's post-apply step
 under the lock and inside every apply (pull, push into a store, `serve`,
 clone, migration's verify): resolvers record their resolutions, drafts are
 folded, and the conflicts left are reported. A marker
-(`.pijul/runes-applying`) written before the batch lets the next write lock
+(`.pijul-runes/runes-applying`) written before the batch lets the next write lock
 finish the step if a crash comes between the two (Shown:
 `cli/tests/sync_merge.rs::a_pull_killed_before_the_merge_step_is_finished_by_the_next_write`).
 The touched files are written before the transaction commits, so before
 writing them the receiver saves the log length and a hash of each file it
-may write (`.pijul/runes-applying.output`); if the commit never comes (a
+may write (`.pijul-runes/runes-applying.output`); if the commit never comes (a
 crash, crash point `exchange-after-output`, or an error), the failed apply
 or the next write lock puts each changed file back to its recorded text
 (or removes it if it was absent). Before this, the next pull took such
@@ -336,7 +336,7 @@ and for hand-edited fields under pulled field edits
 
 - **At push**, the pushing person's key on this machine signs each change to
   be sent that (a) was recorded in this store (a local list,
-  `.pijul/runes-recorded`, never sent), (b) has a person entry first whose key
+  `.pijul-runes/runes-recorded`, never sent), (b) has a person entry first whose key
   is that key, and (c) does not already carry a valid signature by it. A
   change relayed from another peer is never signed, whatever key it names.
   Runes' bookkeeping changes are never signed. Shown:
@@ -360,7 +360,7 @@ ones (an unknown store or remote) included, and the message also goes to
 stderr. Paths a peer names are only labels (by file name, control
 characters escaped); no file is opened for them. `conflicts` lists every
 conflict standing in the store, not only those this exchange made: the files
-an apply left in conflict are noted in `.pijul/runes-conflicts`, re-checked
+an apply left in conflict are noted in `.pijul-runes/runes-conflicts`, re-checked
 on every report, and dropped from that file at the next apply once resolved
 (`the_conflict_list_forgets_resolved_files`). Exit
 codes, with the error `code`: 0 done and clean; 3 done with conflicts left

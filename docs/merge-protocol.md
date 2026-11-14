@@ -192,9 +192,9 @@ batch folds drafts again. A crash between the two (crash point
   stays byte for byte and is listed in `Incoming::unplaced` (review L8,
   `non_utf8_draft_is_kept_byte_for_byte`). Files the batch did not touch
   are not read or written.
-- **Crashes.** Before applying, a marker (`.pijul/runes-applying`) records
+- **Crashes.** Before applying, a marker (`.pijul-runes/runes-applying`) records
   the log position; every file write is planned into
-  `.pijul/runes-applying.plan` before any is made. The next write lock
+  `.pijul-runes/runes-applying.plan` before any is made. The next write lock
   finishes or rolls back a batch a crash interrupted
   (`fold_kill9_leaves_draft_unrecorded`, `fold_is_atomic_on_error`).
   Each planned write and removal carries a fingerprint of what the file

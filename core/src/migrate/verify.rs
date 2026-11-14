@@ -271,7 +271,10 @@ pub fn verify(jj: &JjStore, engine: &Engine, expect: &Expect) -> Result<Report> 
     // edits, the jj working copy.
     let disk: BTreeMap<String, Vec<u8>> = super::disk_files(engine.root())?
         .into_iter()
-        .filter(|(p, _)| !p.starts_with(".pijul/") && p.as_str() != super::cutover::MARKER)
+        .filter(|(p, _)| {
+            !p.starts_with(&format!("{}/", crate::engine::DOT_DIR))
+                && p.as_str() != super::cutover::MARKER
+        })
         .collect();
     if expect.carried {
         let source = super::disk_files(jj.root())?;

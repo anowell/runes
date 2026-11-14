@@ -502,7 +502,7 @@ fn a_failed_clone_leaves_nothing_and_retries() {
     assert!(left.is_empty(), "{left:?}");
     // A dead process's partial is swept by the next clone.
     let stale = target.with_file_name(".copy.partial-999999");
-    fs::create_dir_all(stale.join(".pijul")).unwrap();
+    fs::create_dir_all(stale.join(".pijul-runes")).unwrap();
     let mut honest = hub.server();
     let report = exchange::clone(&target, &mut honest, "origin").unwrap();
     assert!(report.fetched >= 2);

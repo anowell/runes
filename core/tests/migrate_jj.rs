@@ -96,7 +96,7 @@ fn migrate(home: &Home, opts: Opts) -> Result<Outcome> {
     let index_count = move |path: &Path| -> Result<usize> {
         let n = runes_core::migrate::disk_files(path)?
             .keys()
-            .filter(|p| p.ends_with(".md") && !p.starts_with(".pijul/"))
+            .filter(|p| p.ends_with(".md") && !p.starts_with(".pijul-runes/"))
             .count();
         Ok(n + off)
     };
@@ -1231,4 +1231,57 @@ fn plan_epoch_is_the_earliest_year() {
     let plan = plan::plan(&commits, &Mem, &mut alloc).unwrap();
     assert_eq!(plan.epoch_year, 2025);
     assert!(plan.refused_paths(None).is_empty());
+}
+
+/// The stores a jj-era `runes` binary (bookmark `main`, 940a62d) sees in a
+/// Runes home: each directory of `stores/` that holds a `.pijul` directory
+/// (its libpijul 1.0.0-beta.11 backend) or a `.jj` directory
+/// (`core/src/config.rs::detect_backend` there), plus each `store` node of
+/// the config with both a `backend` and a `path` (`cli/src/main.rs::
+/// load_context` there). Read from that code, not run: no old binary is
+/// built.
+fn jj_era_stores(home: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(home.join("stores")).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() && (path.join(".pijul").is_dir() || path.join(".jj").is_dir()) {
+            found.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    let config = fs::read_to_string(home.join("config.kdl")).unwrap_or_default();
+    let doc: kdl::KdlDocument = config.parse().unwrap();
+    for node in doc.nodes().iter().filter(|n| n.name().value() == "store") {
+        let has = |key: &str| {
+            node.entry(key).is_some()
+                || node
+                    .children()
+                    .is_some_and(|c| c.nodes().iter().any(|n| n.name().value() == key))
+        };
+        if has("backend") && has("path") {
+            found.push("config".to_string());
+        }
+    }
+    found.sort();
+    found
+}
+
+/// rn-uf6: a jj-era binary does not find a converted store, so it neither
+/// lists nor writes into it: the store keeps no `.pijul` and no `.jj`, and
+/// the config's definition loses its `backend`.
+#[test]
+fn a_jj_era_binary_does_not_find_the_converted_store() {
+    let home = Home::new("old-binary");
+    mixed_store(&home);
+    assert_eq!(
+        jj_era_stores(&home.root),
+        vec!["config".to_string(), "proj".to_string()]
+    );
+    let outcome = migrate(&home, Opts::default()).unwrap();
+    assert!(outcome.verify.unwrap().failures.is_empty());
+    assert!(home.store().join(runes_core::engine::DOT_DIR).is_dir());
+    assert!(!home.store().join(".pijul").exists());
+    assert!(!home.store().join(".jj").exists());
+    assert!(jj_era_stores(&home.root).is_empty());
+    // The new binary does.
+    assert!(runes_core::config::is_store_dir(&home.store()));
 }

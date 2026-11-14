@@ -12,7 +12,7 @@
 ```text
 ~/.runes/stores/
   proj/                               # store
-    .pijul/                           # the engine's data: changes, pristine, Runes' markers
+    .pijul-runes/                     # the engine's data: changes, pristine, Runes' markers
     .mailmap                          # canonical email -> display name
     .runes/keys/                      # key claims (one per person and machine)
     myproject/                        # project directory
@@ -24,6 +24,18 @@
       0bc.1/                          # second bucket started that day
       0bd/                            # bucket started 2026-11-13
 ```
+
+The engine's data is in `.pijul-runes/`, not `.pijul/` (rn-uf6): a jj-era
+`runes` binary scans `~/.runes/stores/` and takes a directory holding `.pijul`
+(or `.jj`) for a store of its own (`.pijul` meaning its libpijul beta.11
+backend, which would write rune files into the store before failing to
+commit). A directory holding neither is not a store to it, so it does not
+list, read or write a converted store; the conversion also drops the store's
+`backend` key from the global config, without which that binary ignores a
+store definition. Not prevented: a store definition with a `backend` key in a
+repository's own `.runes/config.kdl` still points such a binary at the
+directory. A store made by a development build before the rename opens after
+`mv .pijul .pijul-runes`; this runes says so instead of opening it.
 
 Runes live in **buckets** of about 1000 (decision rn-ypb, built in rn-6at):
 

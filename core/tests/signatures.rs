@@ -317,7 +317,7 @@ fn runes_bookkeeping_author_is_constant() {
         .unwrap();
     drop(lock);
     let mut changes = Vec::new();
-    for dir in fs::read_dir(root.join(".pijul/changes")).unwrap() {
+    for dir in fs::read_dir(root.join(".pijul-runes/changes")).unwrap() {
         let dir = dir.unwrap();
         for file in fs::read_dir(dir.path()).unwrap() {
             let file = file.unwrap();

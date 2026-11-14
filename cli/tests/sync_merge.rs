@@ -159,7 +159,7 @@ impl Machine {
             for e in fs::read_dir(dir).unwrap().flatten() {
                 let p = e.path();
                 let rel = p.strip_prefix(root).unwrap().to_string_lossy().to_string();
-                if rel == ".pijul" {
+                if rel == ".pijul-runes" {
                     continue;
                 }
                 if p.is_dir() {
@@ -1641,10 +1641,10 @@ fn a_pull_killed_before_the_merge_step_is_finished_by_the_next_write() {
         .output()
         .unwrap();
     assert!(!out.status.success(), "the pull was not killed");
-    assert!(ms[1].store().join(".pijul/runes-applying").exists());
+    assert!(ms[1].store().join(".pijul-runes/runes-applying").exists());
     assert!(ms[1].read(&id).contains("(my draft)"));
     ms[1].ok(&["commit", &sid, "-m", "mine"]);
-    assert!(!ms[1].store().join(".pijul/runes-applying").exists());
+    assert!(!ms[1].store().join(".pijul-runes/runes-applying").exists());
     let text = ms[1].read(&id);
     assert!(
         text.contains("(my draft)") && text.contains("status \"wip\""),

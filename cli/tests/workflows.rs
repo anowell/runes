@@ -503,7 +503,7 @@ fn store_init_needs_no_binary_on_path() {
     let output = runes_output_with_env(&home, &[("PATH", "")], &["store", "init", "proj"]);
     assert!(output.status.success(), "{}", stderr_of(&output));
     let store = home.join(".runes").join("stores").join("proj");
-    assert!(store.join(".pijul").is_dir(), "no store at {store:?}");
+    assert!(store.join(".pijul-runes").is_dir(), "no store at {store:?}");
     assert!(store_log(&store).is_empty(), "a new store has no changes");
 }
 

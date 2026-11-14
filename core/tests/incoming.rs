@@ -525,7 +525,7 @@ fn repair_does_not_overwrite_a_file_edited_after_the_crash() {
     let engine = Engine::open(&rs[1].root).unwrap();
     drop(engine.lock_write().unwrap());
     assert_eq!(rs[1].read(PATH), edited, "the repair overwrote the edit");
-    assert!(!rs[1].root.join(".pijul/runes-applying").exists());
+    assert!(!rs[1].root.join(".pijul-runes/runes-applying").exists());
 }
 
 /// Review H3: a rune renamed on two replicas, with a body edit on one, is

@@ -256,7 +256,7 @@ fn edit_e_does_not_block_other_writers() {
 /// Change files saved in the store (orphans included).
 fn change_files(s: &Store) -> usize {
     let mut n = 0;
-    let mut dirs = vec![s.path.join(".pijul").join("changes")];
+    let mut dirs = vec![s.path.join(".pijul-runes").join("changes")];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir).unwrap().flatten() {
             if entry.path().is_dir() {

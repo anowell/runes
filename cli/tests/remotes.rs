@@ -734,7 +734,7 @@ fn serve_is_scoped_to_known_stores() {
     Peer::bye(&mut wire).unwrap();
     drop(wire);
     assert!(child.wait().unwrap().success());
-    assert!(fresh.join(".pijul").is_dir());
+    assert!(fresh.join(".pijul-runes").is_dir());
 }
 
 /// Sync every machine in `order` until a whole round pulls and pushes

@@ -413,13 +413,13 @@ fn by_id(r: &Replica, renamed: &BTreeSet<String>) -> Res<BTreeMap<String, String
         .collect())
 }
 
-/// Every file under `root` outside `.pijul`, by relative path.
+/// Every file under `root` outside the engine's directory, by relative path.
 fn disk(root: &Path) -> Res<BTreeMap<String, Vec<u8>>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Res<()> {
         for entry in std::fs::read_dir(dir).map_err(err("read dir"))? {
             let path = entry.map_err(err("dir entry"))?.path();
             let rel = path.strip_prefix(root).expect("under root");
-            if rel.starts_with(".pijul") {
+            if rel.starts_with(runes_core::engine::DOT_DIR) {
                 continue;
             }
             if path.is_dir() {

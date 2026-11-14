@@ -28,7 +28,7 @@ fn tiny_fixture_builds_through_core() {
         let text = std::fs::read_to_string(built.store.join(fixture::relpath(i))).unwrap();
         assert!(text.contains(&fixture::token(i)), "{text}");
     }
-    assert!(built.store.join(".pijul").is_dir());
+    assert!(built.store.join(".pijul-runes").is_dir());
 
     // One import change (12 runes < one chunk) plus one change per edit.
     let engine = Engine::open(&built.store).unwrap();

@@ -57,7 +57,7 @@ fn change_files(r: &Replica) -> usize {
             })
             .unwrap_or(0)
     }
-    count(&r.root.join(".pijul/changes"))
+    count(&r.root.join(".pijul-runes/changes"))
 }
 
 #[test]

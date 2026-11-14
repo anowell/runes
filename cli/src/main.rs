@@ -720,7 +720,7 @@ fn with_hint(message: String) -> String {
         // The engine's database is opened read-write by every command.
         return format!(
             "{message}. runes needs write access to the store directory, even to read it: \
-             check the permissions of the store's `.pijul` directory"
+             check the permissions of the store's `.pijul-runes` directory"
         );
     }
     message

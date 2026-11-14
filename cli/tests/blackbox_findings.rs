@@ -270,7 +270,7 @@ fn an_unwritable_store_says_what_to_check() {
     use std::os::unix::fs::PermissionsExt;
     let s = setup("bb-readonly");
     s.new_rune("A", &[]);
-    let pristine = s.env.runes_home().join("stores/test/.pijul/pristine");
+    let pristine = s.env.runes_home().join("stores/test/.pijul-runes/pristine");
     let db = pristine.join("db");
     let old = fs::metadata(&db).unwrap().permissions();
     fs::set_permissions(&db, fs::Permissions::from_mode(0o444)).unwrap();
@@ -317,7 +317,7 @@ fn the_conflict_list_forgets_resolved_files() {
     edit(&b, "from b");
     let (out, v) = b.json(&["sync"]);
     assert_eq!(out.status.code(), Some(3), "{v}");
-    let list = bstore.join(".pijul").join("runes-conflicts");
+    let list = bstore.join(".pijul-runes").join("runes-conflicts");
     assert!(fs::read_to_string(&list).unwrap().contains(".md"));
     // b resolves the conflict by hand and records it.
     let path = b.path(&id);

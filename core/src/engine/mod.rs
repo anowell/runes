@@ -68,8 +68,16 @@ pub(crate) use signatures::{signature_state, verdict_on as signatures_verdict_on
 pub const ENGINE_VERSION: &str = "pijul-core-1.0.0-beta.26";
 
 /// Where a store keeps its pristine, change files and bookkeeping, under
-/// its root.
-pub const DOT_DIR: &str = ".pijul";
+/// its root (rn-uf6). Not `.pijul`: a jj-era `runes` binary takes any
+/// directory of its stores folder holding `.pijul` for a store of its own
+/// Pijul backend (libpijul 1.0.0-beta.11) and writes rune files into it;
+/// without `.pijul` (or `.jj`) it does not see the store at all
+/// (`docs/schema.md`, "Directory layout"). The name still starts with
+/// `.pijul`, so every check that keeps `.pijul*` out of a store's content
+/// covers it.
+pub const DOT_DIR: &str = ".pijul-runes";
+/// Where builds before rn-uf6's rename kept the same data.
+const LEGACY_DOT_DIR: &str = ".pijul";
 const CHANNEL: &str = "main";
 const LOCK_FILE: &str = "runes.lock";
 /// Author of Runes' own bookkeeping changes (rn-a2j).
@@ -815,6 +823,12 @@ impl Engine {
         if !dot.join("pristine").is_dir() {
             if root.join(".jj").is_dir() {
                 return Err(Error::new(jj_store_message(&root.display().to_string())));
+            }
+            if root.join(LEGACY_DOT_DIR).join("pristine").is_dir() {
+                return Err(Error::new(format!(
+                    "{} keeps its data in `{LEGACY_DOT_DIR}`, as development builds before rn-uf6 did (or as a jj-era runes' Pijul backend did); this runes keeps it in `{DOT_DIR}`. A store made by such a development build opens after `mv {LEGACY_DOT_DIR} {DOT_DIR}` in its directory",
+                    root.display()
+                )));
             }
             return Err(Error::new(format!(
                 "Not a runes store: {} (create one with `runes store init`)",

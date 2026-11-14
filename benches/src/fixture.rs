@@ -10,7 +10,7 @@
 //! key hashes the spec, `runes_core::engine::ENGINE_VERSION` and
 //! `runes_core::layout::LAYOUT_VERSION`.
 
-use runes_core::engine::{Author, ChangeMeta, Engine, StoreId, ENGINE_VERSION};
+use runes_core::engine::{Author, ChangeMeta, Engine, StoreId, DOT_DIR, ENGINE_VERSION};
 use runes_core::layout::{self, Bucket, BUCKET_CAPACITY, LAYOUT_VERSION};
 use runes_core::model::{new_rune_doc, parse_doc, render_doc};
 use std::fs;
@@ -100,8 +100,9 @@ impl Spec {
 
     /// Stable across builds of this crate: FNV-1a over the spec and engine.
     pub fn key(&self) -> String {
-        let text =
-            format!("{self:?}|{ENGINE_VERSION}|layout {LAYOUT_VERSION}|deep {DEEP_EDIT_SHAPE}");
+        let text = format!(
+            "{self:?}|{ENGINE_VERSION}|layout {LAYOUT_VERSION}|deep {DEEP_EDIT_SHAPE}|{DOT_DIR}"
+        );
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for byte in text.bytes() {
             hash ^= byte as u64;

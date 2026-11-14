@@ -563,7 +563,7 @@ fn tree(store: &Path) -> BTreeMap<String, Vec<u8>> {
                 .unwrap()
                 .to_string_lossy()
                 .to_string();
-            if rel == ".pijul" {
+            if rel == ".pijul-runes" {
                 continue;
             }
             if entry.file_type().unwrap().is_dir() {
@@ -582,7 +582,7 @@ fn tree(store: &Path) -> BTreeMap<String, Vec<u8>> {
 /// yet applied, an apply's markers, a clone's partial sibling.
 fn leftovers(store: &Path) -> Vec<String> {
     let mut found = Vec::new();
-    let pijul = store.join(".pijul");
+    let pijul = store.join(".pijul-runes");
     if let Ok(dir) = fs::read_dir(pijul.join("runes-incoming")) {
         found.extend(dir.map(|e| e.unwrap().file_name().to_string_lossy().to_string()));
     }
@@ -839,7 +839,7 @@ fn two_thousand_changes_push_and_pull() {
 
 /// Change files a store holds.
 fn change_files(store: &Path) -> usize {
-    fs::read_dir(store.join(".pijul").join("changes"))
+    fs::read_dir(store.join(".pijul-runes").join("changes"))
         .unwrap()
         .map(|d| fs::read_dir(d.unwrap().path()).unwrap().count())
         .sum()

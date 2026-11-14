@@ -514,7 +514,7 @@ fn walk_markdown(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         if path.is_dir() {
             if file_name == ".git"
                 || file_name == ".jj"
-                || file_name == ".pijul"
+                || file_name.starts_with(".pijul")
                 || file_name == ".kinds"
             {
                 continue;

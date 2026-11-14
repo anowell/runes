@@ -312,7 +312,8 @@ How a store is laid out (details and the rules behind them in
   starting with a letter or digit.
 - When a bucket holds 1000 entries, the next is named for today, or gets the
   suffix `.1`, `.2` … if a bucket of that date exists.
-- `.pijul/` holds the engine's data (changes, pristine) and Runes' markers;
+- `.pijul-runes/` holds the engine's data (changes, pristine) and Runes'
+  markers (not `.pijul/`, so a jj-era `runes` binary does not find the store);
   `.mailmap` and `.runes/keys/` (key claims) sit at the store root.
 - The index lives in `$RUNES_HOME/cache/<store>.index.sqlite` (schema v10);
   deleting it is safe.
