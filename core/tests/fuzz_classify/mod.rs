@@ -143,6 +143,13 @@ pub const KNOWN_BUGS: &[KnownBug] = &[
         kinds: &[FailureKind::Divergence],
         after_prose_resolution: false,
     },
+    KnownBug {
+        id: "rn-c3w/7-hub",
+        summary: "case 7 on the authority: the people's changes alone, in the hub's order, draw a conflict its canonical replay does not, so it builds nothing",
+        symptom: Symptom::DrawnByApplyOrderAlone,
+        kinds: &[FailureKind::NotSettled],
+        after_prose_resolution: false,
+    },
 ];
 
 /// The known bug a failure is, if (a) a person recorded a prose resolution,

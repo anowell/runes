@@ -558,7 +558,11 @@ hash) unless said otherwise:
   hunk, as Pijul records a person keeping it): it keeps its vertex, so
   its author.
 - **Nested conflicts and the comment section** follow the same rules in
-  place: no line is ever written again, so every line, comments included,
+  place. One fallback: when an authority resolution already built from
+  every person's change the file holds leaves a conflict standing, a span
+  outside the comment section is written again as drawn (its lines then
+  credited to `runes`). In the comment section no line is ever written
+  again, so every line, comments included,
   stays credited to the change that wrote it (rn-52k;
   `comment_deletion_conflict_keeps_comments_and_their_authors`, and the
   fuzz's credit check). Before (protocol draft of 705a388f) such spans
@@ -724,7 +728,14 @@ Two runes made concurrently with the same id are both kept; the
   without the authority changes no order does. The hub, its clones and
   the replicas agreed; a replica that received the resolution before the
   person's change would have shown the comments in conflict. With
-  resolution in place (no rewrite) the same trial passes. Case 5 is not
-  affected.
+  resolution in place (no rewrite) the same trial passes. Case 7 also
+  happens on the hub itself (`rn-c3w/7-hub`, about 9 in 10,000 trials):
+  the people's changes alone, in the hub's apply order, draw a conflict
+  the canonical replay does not, so the authority builds nothing and the
+  hub and its clones show the conflict; a person resolves it. A comment
+  section whose comments came back reordered or deleted concurrently (a
+  cycle or deletion conflict there) is not always settled in place: the
+  authority then escalates it, as the comment resolver does, rather than
+  rewrite comments. Case 5 is not affected.
 - **pijul-core is pinned** (`=1.0.0-beta.26`, `engine_version_pinned`). An
   upgrade re-measures the fuzz baseline.

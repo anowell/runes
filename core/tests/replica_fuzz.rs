@@ -568,6 +568,9 @@ fn compare(
 }
 
 struct Trial {
+    /// The hub drew a conflict its canonical replay does not (rn-c3w case 7
+    /// on the authority): the trial ends with this failure.
+    hub_drawn: Option<Failure>,
     rng: Rng,
     seed: u64,
     rs: Vec<Replica>,
@@ -609,6 +612,7 @@ impl Trial {
             renamed: BTreeSet::new(),
             prose_resolved: BTreeSet::new(),
             symptoms: BTreeMap::new(),
+            hub_drawn: None,
             reordered: BTreeSet::new(),
             log: Vec::new(),
             stats: BTreeMap::new(),
@@ -858,6 +862,30 @@ impl Trial {
         *rounds += u64::from(moved > 0);
         for (path, text) in checkout(&self.rs[hub])? {
             if has_markers(&text) {
+                let id = layout::path_id(Path::new(&path)).unwrap_or_default();
+                // Its resolver found nothing left (on the canonical
+                // replay), and the people's changes alone, in the hub's
+                // order, draw the conflict: rn-c3w case 7 on the hub.
+                let left = {
+                    let e = self.engine(hub);
+                    let lock = e.lock_write().map_err(err("lock"))?;
+                    merge::resolve_as_authority(e, &lock, &[PathBuf::from(&path)])
+                        .map_err(err("authority resolve"))?
+                };
+                if left.is_quiet() && self.people_alone_marked(hub, &id)? {
+                    self.symptoms
+                        .entry(id)
+                        .or_default()
+                        .insert(Symptom::DrawnByApplyOrderAlone);
+                    self.hub_drawn = Some(self.failure(
+                        FailureKind::NotSettled,
+                        BTreeSet::from([file_key(&path)]),
+                        format!(
+                            "the hub draws {path} in conflict, its canonical replay clean:\n{text}"
+                        ),
+                    ));
+                    return Err("hub drawn by apply order".to_string());
+                }
                 return Err(format!(
                     "the hub is left in a conflict after resolving {path}:\n{text}"
                 ));
@@ -1376,6 +1404,29 @@ impl Trial {
         }))
     }
 
+    /// Whether replica `r`'s changes by people (and what they depend on),
+    /// replayed in `r`'s order with no other Runes change, draw markers in
+    /// rune `id`.
+    fn people_alone_marked(&self, r: usize, id: &str) -> Res<bool> {
+        let src = &self.rs[r];
+        let mut people = Vec::new();
+        for h in src.log() {
+            let text = testing::change_text(&src.engine, h).map_err(err("change text"))?;
+            if !text.contains("message = \"runes: resolve") {
+                people.push(h);
+            }
+        }
+        let fresh = Replica::new(&format!("people{:x}", self.seed), "alone");
+        {
+            let lock = fresh.engine.lock_write().map_err(err("lock"))?;
+            testing::apply(&fresh.engine, &lock, &src.engine, &people)
+                .map_err(err("replay apply"))?;
+        }
+        Ok(checkout(&fresh)?
+            .into_iter()
+            .any(|(p, t)| layout::path_id(Path::new(&p)).as_deref() == Some(id) && has_markers(&t)))
+    }
+
     /// Runes both renamed and deleted: their presence is a random choice.
     fn unsure(&self) -> BTreeSet<String> {
         self.renamed.intersection(&self.deleted).cloned().collect()
@@ -1646,7 +1697,12 @@ impl Trial {
                 )
                 .map_err(err("clone apply"))?;
             }
-            let (a, b) = (checkout(&self.rs[hub])?, checkout(&clone)?);
+            // Renamed runes by id: a rune renamed concurrently is output
+            // under either name (`known_concurrent_rename_name_is_nondeterministic`).
+            let (a, b) = (
+                by_id(&self.rs[hub], &self.renamed)?,
+                by_id(&clone, &self.renamed)?,
+            );
             if a != b || b.values().any(|t| has_markers(t)) {
                 let files: BTreeSet<String> = a
                     .keys()
@@ -1657,7 +1713,12 @@ impl Trial {
                 let detail = files
                     .iter()
                     .filter_map(|f| b.iter().find(|(p, _)| file_key(p) == *f))
-                    .map(|(p, t)| format!("--- clone {p}\n{t}"))
+                    .map(|(p, t)| {
+                        format!(
+                            "--- clone {p}\n{t}--- hub {p}\n{}",
+                            a.get(p).map_or("(none)", String::as_str)
+                        )
+                    })
                     .collect();
                 return Ok(Some(self.failure(FailureKind::FreshDiffers, files, detail)));
             }
@@ -1842,6 +1903,7 @@ fn trial(
     }
     match res {
         Ok(f) => Ok(f.map(|f| (f, t.log.clone()))),
+        Err(_) if t.hub_drawn.is_some() => Ok(t.hub_drawn.take().map(|f| (f, t.log.clone()))),
         Err(e) => Err((e, t.log.clone())),
     }
 }

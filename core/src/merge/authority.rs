@@ -198,6 +198,61 @@ fn deleters_and_keepers(view: &View, v: Vertex<ChangeId>) -> Result<(Vec<Hash>, 
     Ok((del, keep))
 }
 
+/// The line drawn before item `i`, and the one after item `j` (none at
+/// the end of the file: Pijul's end-of-file vertex is no context).
+fn around(items: &[Item], i: usize, j: usize) -> (Option<&Line>, Option<&Line>) {
+    let real = |l: &&Line| !l.v.change.is_root();
+    (
+        items[..i].iter().rev().filter_map(Item::line).find(real),
+        items[j + 1..].iter().filter_map(Item::line).find(real),
+    )
+}
+
+/// Delete every line of the span and write `text` in its place (outside
+/// the comment section only, see [`build`]).
+fn rewrite<'a>(
+    view: &View,
+    file: &FileRef,
+    items: &'a [Item],
+    b: usize,
+    e: usize,
+    text: String,
+    plan: &mut Plan<'a>,
+) -> Result<()> {
+    delete_all(items, b, e, plan);
+    if text.is_empty() {
+        return Ok(());
+    }
+    let (before, after) = around(items, b, e);
+    let up = match before {
+        Some(l) => end_pos(view, l)?,
+        None => file.inode,
+    };
+    let down = after.map(|l| start_pos(view, l)).transpose()?;
+    plan.insert.push((up, down, text));
+    Ok(())
+}
+
+/// Whether an authority resolution already settled this file from every
+/// person's change it now holds (they are all among its dependencies or
+/// the changes it knew) and a conflict still stands: settling in place
+/// did not take, so a span outside the comments is written again.
+fn in_place_failed(view: &View, hist: &History) -> Result<bool> {
+    for (i, n) in hist.nodes.iter().enumerate() {
+        if !n.runes || !n.message.starts_with("runes: resolve authority ") {
+            continue;
+        }
+        let known = &view.change(&n.hash)?.extra_known;
+        let all = hist.nodes.iter().enumerate().all(|(j, m)| {
+            m.runes || super::history::bit(&hist.closure[i], j) || known.contains(&m.hash)
+        });
+        if all {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Every line of `items[s..e]` (nested conflicts included) to `plan.delete`.
 fn delete_all<'a>(items: &'a [Item], s: usize, e: usize, plan: &mut Plan<'a>) {
     plan.delete.extend(
@@ -553,6 +608,8 @@ pub(crate) fn build(
         Ok(f) => f.fence,
         Err(why) => return Ok(Outcome::Escalate(why)),
     };
+    let heading = super::comments::heading(items);
+    let fallback = in_place_failed(view, hist)?;
     let mut plan = Plan::default();
     for (b, e) in spans {
         if b < fence {
@@ -560,7 +617,15 @@ pub(crate) fn build(
         }
         // In the comment section too (the comment resolver escalated it):
         // a comment line is never deleted (`in_comments`), so its sides are
-        // joined and its deleted lines made alive again.
+        // joined and its deleted lines made alive again; never written
+        // again (rn-52k: a comment keeps its author).
+        let in_comment_section = heading.is_some_and(|h| b > h);
+        if fallback && !in_comment_section {
+            let mut scratch = Plan::default();
+            let settled = settle(view, hist, items, b, e, &mut scratch)?;
+            rewrite(view, file, items, b, e, settled.kept, &mut plan)?;
+            continue;
+        }
         settle(view, hist, items, b, e, &mut plan)?;
     }
     if plan.delete.is_empty() && plan.insert.is_empty() && plan.resurrect.is_empty() {

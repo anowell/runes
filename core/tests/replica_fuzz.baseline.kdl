@@ -12,9 +12,12 @@
 // soak (seeds 0xa1a00000..0xa4a00000) showed no rebuild mismatch.
 // rn-c3w/7: 1 trial in the 2,400-trial soak over seeds 0x60a10000,
 // 0x60a20000, 0x60a30000, 0x60a40000 (600 each), 0x60a3018b.
+// rn-c3w/7-hub (authority topology, 2026-11-13): 9 trials in 10,000
+// (seeds 0xa0b00000..0xa0b40000, 2,000 each).
 // Re-measure on any pijul-core change.
 known "rn-c3w/1" rate=0.0
 known "rn-c3w/2" rate=0.0017
 known "rn-c3w/3" rate=0.0025
 known "rn-c3w/4" rate=0.005
 known "rn-c3w/7" rate=0.0004
+known "rn-c3w/7-hub" rate=0.0009
