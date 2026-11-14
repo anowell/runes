@@ -376,7 +376,15 @@ fn person_resolves(text: &str, policy: usize) -> String {
 /// `bare`: the rune may have no comment section (authority topology).
 fn prose_edit(text: &str, rng: &mut Rng, tag: &str, bare: bool) -> Option<String> {
     let (head, rest) = text.split_once("## Description\n\n")?;
-    let i = match rest.find("\n## Comments") {
+    // An empty description: the comments start right away (0xa0c301e4:
+    // without this the person "rewrote" a comment as prose).
+    let at = if rest.starts_with("## Comments") {
+        Some(0)
+    } else {
+        rest.find("\n## Comments")
+    };
+    let i = match at {
+        Some(0) => return None,
         Some(i) => i,
         None if bare => rest.len(),
         None => return None,
@@ -571,6 +579,11 @@ struct Trial {
     /// The hub drew a conflict its canonical replay does not (rn-c3w case 7
     /// on the authority): the trial ends with this failure.
     hub_drawn: Option<Failure>,
+    /// The hub escalated a file to a person (its resolvers left a conflict
+    /// they report): the trial ends there, not as a failure.
+    escalated: Option<String>,
+    /// The fresh replica's random order (for `RUNES_FUZZ_DUMP`).
+    fresh_order: Vec<runes_core::engine::ChangeHash>,
     rng: Rng,
     seed: u64,
     rs: Vec<Replica>,
@@ -613,6 +626,8 @@ impl Trial {
             prose_resolved: BTreeSet::new(),
             symptoms: BTreeMap::new(),
             hub_drawn: None,
+            escalated: None,
+            fresh_order: Vec::new(),
             reordered: BTreeSet::new(),
             log: Vec::new(),
             stats: BTreeMap::new(),
@@ -885,6 +900,17 @@ impl Trial {
                         ),
                     ));
                     return Err("hub drawn by apply order".to_string());
+                }
+                if !left.conflicts.is_empty() {
+                    // Escalated to a person, alike everywhere (the report is
+                    // built on the canonical replay).
+                    let areas: Vec<String> = left
+                        .conflicts
+                        .iter()
+                        .map(|c| format!("{:?}", c.area))
+                        .collect();
+                    self.escalated = Some(areas.join(","));
+                    return Err("escalated to a person".to_string());
                 }
                 return Err(format!(
                     "the hub is left in a conflict after resolving {path}:\n{text}"
@@ -1427,6 +1453,55 @@ impl Trial {
             .any(|(p, t)| layout::path_id(Path::new(&p)).as_deref() == Some(id) && has_markers(&t)))
     }
 
+    /// An authority change that writes or deletes a comment line (rn-52k:
+    /// a comment is never rewritten, so it keeps its author and is never
+    /// lost): its failure.
+    fn authority_touches_comments(&self) -> Res<Option<Failure>> {
+        let Some(hub) = self.hub else {
+            return Ok(None);
+        };
+        let e = &self.rs[hub].engine;
+        let mut bodies: BTreeSet<&str> = self.comments.iter().map(|(_, b)| b.as_str()).collect();
+        bodies.insert("first comment");
+        for h in self.rs[hub].log() {
+            let text = testing::change_text(e, h).map_err(err("change text"))?;
+            if !text.contains("message = \"runes: resolve authority") {
+                continue;
+            }
+            let (written, deleted) = testing::written_and_deleted(e, h).map_err(err("lines"))?;
+            let hit: Vec<&String> = written
+                .iter()
+                .chain(&deleted)
+                .filter(|l| bodies.contains(l.as_str()))
+                .collect();
+            if !hit.is_empty() {
+                return Ok(Some(self.failure(
+                    FailureKind::CommentsLost,
+                    BTreeSet::new(),
+                    format!("authority change {h} writes or deletes comment lines {hit:?}"),
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Copy every replica (and the orders) to `dir`, to reduce a failure.
+    fn dump(&self, dir: &str) {
+        let d = PathBuf::from(dir).join(format!("0x{:x}", self.seed));
+        let _ = std::fs::create_dir_all(&d);
+        for (i, r) in self.rs.iter().enumerate() {
+            let _ = std::process::Command::new("cp")
+                .arg("-R")
+                .arg(&r.root)
+                .arg(d.join(format!("r{i}")))
+                .status();
+            let o: String = r.log().iter().map(|h| format!("{h}\n")).collect();
+            let _ = std::fs::write(d.join(format!("r{i}.order")), o);
+        }
+        let o: String = self.fresh_order.iter().map(|h| format!("{h}\n")).collect();
+        let _ = std::fs::write(d.join("fresh.order"), o);
+    }
+
     /// Runes both renamed and deleted: their presence is a random choice.
     fn unsure(&self) -> BTreeSet<String> {
         self.renamed.intersection(&self.deleted).cloned().collect()
@@ -1609,6 +1684,7 @@ impl Trial {
         let fresh = Replica::new(&format!("fuzz{:x}", self.seed), "fresh");
         let mut log = self.rs[0].log();
         self.rng.shuffle(&mut log);
+        self.fresh_order = log.clone();
         {
             let lock = fresh.engine.lock_write().map_err(err("lock"))?;
             testing::apply(&fresh.engine, &lock, &self.rs[0].engine, &log)
@@ -1682,6 +1758,9 @@ impl Trial {
                 differ,
                 detail,
             )));
+        }
+        if let Some(f) = self.authority_touches_comments()? {
+            return Ok(Some(f));
         }
         if let Some(hub) = self.hub {
             // A new clone of the hub (every change in the hub's order, as
@@ -1767,6 +1846,7 @@ impl Trial {
         }
         // Each comment made is in its rune exactly once.
         let mut lost = BTreeSet::new();
+        let mut which = String::new();
         for (id, body) in &self.comments {
             if self.deleted.contains(id) {
                 continue;
@@ -1778,17 +1858,23 @@ impl Trial {
                 lost.insert(format!("(no file for {id})"));
                 continue;
             };
-            if t.lines().filter(|l| l == body).count() != 1 {
+            let n = t.lines().filter(|l| l == body).count();
+            if n != 1 {
                 lost.insert(file_key(p));
+                which.push_str(&format!("{id}: {body:?} appears {n} times\n"));
             }
         }
         if !lost.is_empty() {
-            let detail = out
+            let detail: String = out
                 .iter()
                 .filter(|(p, _)| lost.contains(&file_key(p)))
                 .map(|(p, t)| format!("--- {p}\n{t}"))
                 .collect();
-            return Ok(Some(self.failure(FailureKind::CommentsLost, lost, detail)));
+            return Ok(Some(self.failure(
+                FailureKind::CommentsLost,
+                lost,
+                format!("{which}{detail}"),
+            )));
         }
         // Every runes change rebuilds to itself.
         for h in self.rs[0].log() {
@@ -1901,9 +1987,30 @@ fn trial(
             *e += v;
         }
     }
+    let failed = !matches!(res, Ok(None)) && t.escalated.is_none();
+    if failed {
+        if let Ok(dir) = std::env::var("RUNES_FUZZ_DUMP") {
+            t.dump(&dir);
+        }
+    }
     match res {
         Ok(f) => Ok(f.map(|f| (f, t.log.clone()))),
         Err(_) if t.hub_drawn.is_some() => Ok(t.hub_drawn.take().map(|f| (f, t.log.clone()))),
+        Err(_) if t.escalated.is_some() => {
+            // A person must resolve: counted, not a failure, unless an
+            // authority change touched a comment on the way.
+            let areas = t.escalated.take().unwrap_or_default();
+            *stats.entry("escalated_to_person").or_default() += 1;
+            if areas.contains("Comments") {
+                *stats.entry("escalated_comments").or_default() += 1;
+            } else {
+                *stats.entry("escalated_prose").or_default() += 1;
+            }
+            match t.authority_touches_comments() {
+                Ok(f) => Ok(f.map(|f| (f, t.log.clone()))),
+                Err(e) => Err((e, t.log.clone())),
+            }
+        }
         Err(e) => Err((e, t.log.clone())),
     }
 }

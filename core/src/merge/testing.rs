@@ -470,3 +470,58 @@ pub fn text_replayed(engine: &Engine, path: &Path, order: &[ChangeHash]) -> Resu
         .ok_or_else(|| Error::new("not tracked"))?;
     View::new(engine.raw_changes(), &txn, &scratch).text(v0)
 }
+
+/// The text change `h` writes as new vertices, and the text of the
+/// vertices it deletes (an edge made deleted that was alive), each split
+/// in lines. Edges it makes alive again (resurrection) are neither.
+pub fn written_and_deleted(engine: &Engine, h: ChangeHash) -> Result<(Vec<String>, Vec<String>)> {
+    use pc::change::{Atom, Hunk};
+    use pc::changestore::ChangeStore;
+    use pc::EdgeFlags;
+    let c = engine
+        .raw_changes()
+        .get_change(&raw::pijul_hash(h))
+        .map_err(|e| Error::new(format!("{e:?}")))?;
+    let lines = |b: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(b)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    let (mut written, mut deleted) = (Vec::new(), Vec::new());
+    for hunk in &c.changes {
+        if matches!(hunk, Hunk::ResurrectZombies { .. }) {
+            continue;
+        }
+        for a in hunk.iter() {
+            match a {
+                Atom::NewVertex(n) => {
+                    let (s, e) = (n.start.0.as_u64() as usize, n.end.0.as_u64() as usize);
+                    written.extend(lines(&c.contents[s.min(e)..e.min(c.contents.len())]));
+                }
+                Atom::EdgeMap(m) => {
+                    for edge in &m.edges {
+                        if !edge.flag.contains(EdgeFlags::DELETED)
+                            || edge.previous.contains(EdgeFlags::DELETED)
+                        {
+                            continue;
+                        }
+                        let Some(owner) = edge.to.change else {
+                            continue;
+                        };
+                        let other = engine
+                            .raw_changes()
+                            .get_change(&owner)
+                            .map_err(|e| Error::new(format!("{e:?}")))?;
+                        let (s, e) = (
+                            edge.to.start.0.as_u64() as usize,
+                            (edge.to.end.0.as_u64() as usize).min(other.contents.len()),
+                        );
+                        deleted.extend(lines(&other.contents[s.min(e)..e]));
+                    }
+                }
+            }
+        }
+    }
+    Ok((written, deleted))
+}

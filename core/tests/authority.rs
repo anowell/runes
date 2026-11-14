@@ -114,6 +114,12 @@ fn same_paragraph_later_edit_wins_and_loser_is_superseded() {
             text.contains("Bob's two.") && !text.contains("Alice's two."),
             "{text}"
         );
+        // Every change it knew is a dependency (none merely known): it is
+        // never applied before one of them (0xa0c00079).
+        for h in authority_changes(&hub) {
+            let t = testing::change_text(&hub.engine, h).unwrap();
+            assert!(!t.lines().any(|l| l.starts_with("[*]")), "{t}");
+        }
         let sup: Vec<_> = reports.iter().flat_map(|r| r.superseded.clone()).collect();
         assert_eq!(sup.len(), 1, "{sup:?}");
         assert_eq!(sup[0].2.text, "Alice's two.\n");

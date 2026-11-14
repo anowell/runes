@@ -558,11 +558,12 @@ hash) unless said otherwise:
   hunk, as Pijul records a person keeping it): it keeps its vertex, so
   its author.
 - **Nested conflicts and the comment section** follow the same rules in
-  place. One fallback: when an authority resolution already built from
-  every person's change the file holds leaves a conflict standing, a span
-  outside the comment section is written again as drawn (its lines then
-  credited to `runes`). In the comment section no line is ever written
-  again, so every line, comments included,
+  place. No line is ever written again: when an authority resolution
+  already built from every person's change the file holds leaves a
+  conflict standing, the file is escalated to a person (a prose
+  conflict, exit 3 on every replica after a whole sync), never
+  rewritten. An authority change never writes or deletes a comment line
+  (the fuzz asserts it), so every line, comments included,
   stays credited to the change that wrote it (rn-52k;
   `comment_deletion_conflict_keeps_comments_and_their_authors`, and the
   fuzz's credit check). Before (protocol draft of 705a388f) such spans
@@ -574,6 +575,11 @@ hash) unless said otherwise:
   cycle members' histories, is dropped (`dep-cycle` kind). The field
   resolver counts such a drop as a removal, so a later field merge does
   not add the edge back.
+- **Dependencies.** Every change of the file's history is a dependency of
+  the resolution, none merely known (`extra_known`): a deletion applied
+  before a change it knew of turns that change's lines next to the
+  deleted ones into a deletion conflict in some apply orders only
+  (trials 0xa07504eb, 0xa0c00079).
 - **Dangling references** (a `dep` on a tombstoned or missing rune) are
   kept and listed in `Report::dangling`.
 

@@ -519,8 +519,12 @@ fn pass(
         && !stuck.contains_key(&Area::Frontmatter)
         && crate::layout::path_id(path).is_some()
     {
-        if let Outcome::Built(b, _) = authority::build(view, file, &hist, &items)? {
-            return done(ResolutionKind::Authority, b, None);
+        match authority::build(view, file, &hist, &items)? {
+            Outcome::Built(b, _) => return done(ResolutionKind::Authority, b, None),
+            Outcome::Escalate(why) => {
+                stuck.insert(Area::Prose, why);
+            }
+            Outcome::Nothing => {}
         }
     }
     Ok(Pass::Stuck(stuck))

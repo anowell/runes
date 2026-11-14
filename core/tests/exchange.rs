@@ -1687,7 +1687,13 @@ fn hello_advertises_an_authority() {
     assert!(!wire.authority());
     wire.hello(Some(&store_id(7))).unwrap();
     assert!(wire.authority());
-    fs::write(a.root.join(runes_core::engine::DOT_DIR).join(exchange::AUTHORITY_MARKER), "").unwrap();
+    fs::write(
+        a.root
+            .join(runes_core::engine::DOT_DIR)
+            .join(exchange::AUTHORITY_MARKER),
+        "",
+    )
+    .unwrap();
     let mut server = a.server();
     Peer::hello(&mut server, Some(&store_id(7))).unwrap();
     assert!(Peer::authority(&server));
