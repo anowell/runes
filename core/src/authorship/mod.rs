@@ -18,6 +18,7 @@
 pub mod keys;
 pub mod session;
 pub mod sshsig;
+pub mod trust;
 
 use crate::engine::Author;
 use crate::identity::Identity;

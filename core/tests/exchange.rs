@@ -1545,3 +1545,84 @@ fn a_batch_that_fails_to_save_leaves_no_change_files() {
         assert!(b.engine.change_size(*h).is_err(), "{h} was left behind");
     }
 }
+
+fn cut(file: &Path) {
+    let len = fs::metadata(file).unwrap().len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_len(len / 2)
+        .unwrap();
+}
+
+/// A file a pull fetched and a crash then cut (or lost) is fetched again
+/// by the next pull, though nothing read it in between and the peer has
+/// nothing new: the pull checks the files it fetched last time.
+#[test]
+fn pull_refetches_a_file_the_last_pull_fetched_and_a_crash_cut() {
+    let (a, b) = pair("fetched-cut");
+    a.new_rune("uuuuu", "body");
+    a.new_rune("vvvvv", "body");
+    pull(&b, &a);
+    let fetched = b.engine.last_fetched().unwrap();
+    assert!(fetched.len() >= 2, "{fetched:?}");
+    let (first, second) = (fetched[0], *fetched.last().unwrap());
+    cut(&b.engine.change_file(first));
+    fs::remove_file(b.engine.change_file(second)).unwrap();
+    assert!(b.engine.damaged().unwrap().is_empty(), "nothing read them");
+    let report = pull(&b, &a);
+    assert_eq!(report.repaired, 2);
+    assert_eq!(report.fetched, 0);
+    for h in [first, second] {
+        assert_eq!(
+            fs::read(b.engine.change_file(h)).unwrap(),
+            fs::read(a.engine.change_file(h)).unwrap()
+        );
+    }
+    assert!(b.engine.damaged().unwrap().is_empty());
+    // The repaired files stay listed until a pull finds them whole; then
+    // the list is cleared and a no-op pull reads no header.
+    assert_eq!(pull(&b, &a).repaired, 0);
+    assert!(b.engine.last_fetched().unwrap().is_empty());
+}
+
+/// A held change's file is checked whenever the peer's log names it in a
+/// pull: with no list of the last fetch (lost with the crash, say) and no
+/// hint, the whole log is compared and a cut or missing file is fetched
+/// again.
+#[test]
+fn pull_checks_held_files_the_peers_log_names() {
+    let (a, b) = pair("log-cut");
+    let x = a.new_rune("wwwww", "body");
+    pull(&b, &a);
+    a.edit(&x, "more");
+    let held = b.changes();
+    let victim = *held.last().unwrap();
+    cut(&b.engine.change_file(victim));
+    let lost = held[held.len() - 2];
+    fs::remove_file(b.engine.change_file(lost)).unwrap();
+    b.engine.note_fetched(&[]).unwrap();
+    fs::remove_file(
+        b.root
+            .join(runes_core::engine::DOT_DIR)
+            .join("runes-remotes.json"),
+    )
+    .unwrap();
+    // A new process, as after a crash: this one's engine caches open
+    // handles of the files it read before they were cut.
+    let fresh = Engine::open(&b.root).unwrap();
+    let report = exchange::pull(&fresh, &mut a.server(), "test").unwrap();
+    assert_eq!(report.repaired, 2);
+    assert_eq!(report.fetched, 1);
+    assert_eq!(a.changes(), b.changes());
+    for h in [victim, lost] {
+        assert_eq!(
+            fs::read(b.engine.change_file(h)).unwrap(),
+            fs::read(a.engine.change_file(h)).unwrap()
+        );
+    }
+    assert_eq!(b.read(&x), a.read(&x));
+    // The check is of lengths alone: whole files are not re-fetched.
+    assert_eq!(pull(&b, &a).repaired, 0);
+}

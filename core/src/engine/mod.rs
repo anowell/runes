@@ -67,7 +67,9 @@ pub(crate) use signatures::{signature_state, verdict_on as signatures_verdict_on
 /// per engine version, so bump it with the dependency.
 pub const ENGINE_VERSION: &str = "pijul-core-1.0.0-beta.26";
 
-const DOT_DIR: &str = ".pijul";
+/// Where a store keeps its pristine, change files and bookkeeping, under
+/// its root.
+pub const DOT_DIR: &str = ".pijul";
 const CHANNEL: &str = "main";
 const LOCK_FILE: &str = "runes.lock";
 /// Author of Runes' own bookkeeping changes (rn-a2j).
@@ -776,7 +778,7 @@ impl Engine {
             "open pristine",
             Pristine::new(dot.join("pristine").join("db"))
         )?;
-        let changes = ChangeFiles::from_root(root, 256);
+        let changes = ChangeFiles::from_changes(dot.join("changes"), 256);
         let mut root_change = root_change(store_id);
         let hash = e!(
             "save root change",
@@ -824,7 +826,7 @@ impl Engine {
             Pristine::new(dot.join("pristine").join("db"))
         )?;
         OPENS.fetch_add(1, Ordering::Relaxed);
-        let changes = ChangeFiles::from_root(root, 256);
+        let changes = ChangeFiles::from_changes(dot.join("changes"), 256);
         Ok(Engine {
             root: root.to_path_buf(),
             pristine,

@@ -223,11 +223,45 @@ pub struct Server {
     engine: Option<Engine>,
     options: ServeOptions,
     version: Option<u64>,
+    /// `hello` created the store ([`ServeOptions::init`]).
+    created: bool,
 }
 
 /// What a read-only server tells a peer that pushes.
 pub const READ_ONLY: &str =
     "push refused (read-only): this store is served read-only to you; nothing was pushed";
+
+/// The code of `hello`'s answer when no store is served at the address the
+/// peer asked for and it did not ask to create one ([`NO_STORE_MESSAGE`]).
+pub const NO_STORE: &str = "no-store";
+/// What the peer is told then. It names no path on the server.
+pub const NO_STORE_MESSAGE: &str = "session refused (no-store): there is no runes store at this remote yet; `runes store publish <remote>` creates it";
+/// The code of `hello`'s answer when the peer asked to create the store
+/// ([`ServeOptions::init`]) where something that is not a store already is
+/// ([`NOT_EMPTY_MESSAGE`]).
+pub const NOT_EMPTY: &str = "not-empty";
+/// What the peer is told then. Nothing is created or changed.
+pub const NOT_EMPTY_MESSAGE: &str = "publish refused (not-empty): the place for this store on the remote holds files but no runes store; nothing was created";
+
+/// The code of a refusal message, `<what> refused (<code>): <why>`, as the
+/// server sends it and the client shows it (`remote: …`): [`NO_STORE`],
+/// [`NOT_EMPTY`], `read-only`, or a [`Refusal`]'s code. `None` for any other
+/// message.
+pub fn refusal_code(message: &str) -> Option<&str> {
+    let (_, rest) = message.split_once(" refused (")?;
+    let (code, rest) = rest.split_once(')')?;
+    let token = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    (rest.starts_with(':') && !code.is_empty() && code.bytes().all(token)).then_some(code)
+}
+
+/// Whether `root` holds anything, or is something other than a directory.
+/// A directory that does not exist holds nothing.
+fn holds_anything(root: &Path) -> bool {
+    match fs::read_dir(root) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
 
 impl Server {
     pub fn new(root: &Path, init: bool) -> Self {
@@ -246,6 +280,7 @@ impl Server {
             engine: None,
             options,
             version: None,
+            created: false,
         }
     }
 
@@ -302,14 +337,21 @@ impl Server {
                 "publish refused (read-only): this store is served read-only to you; it cannot be created or pushed to",
             ));
         }
+        let mut created = false;
         let engine = match (crate::engine::is_store(&self.root), self.options.init, id) {
             (true, _, _) => Engine::open(&self.root)?,
-            (false, true, Some(id)) => Engine::init_with_id(&self.root, id)?,
+            (false, true, Some(id)) => {
+                if holds_anything(&self.root) {
+                    return Err(Error::new(NOT_EMPTY_MESSAGE));
+                }
+                created = true;
+                Engine::init_with_id(&self.root, id)?
+            }
             (false, true, None) => {
                 return Err(Error::new("exchange: creating a store needs its store id"))
             }
             // Never the path: the peer is told what it asked for is not here.
-            (false, false, _) => return Err(Error::new("no runes store at the path served")),
+            (false, false, _) => return Err(Error::new(NO_STORE_MESSAGE)),
         };
         let mine = engine.store_id()?;
         if let Some(id) = id {
@@ -321,6 +363,7 @@ impl Server {
         }
         self.engine = Some(engine);
         self.version = Some(version);
+        self.created = created;
         Ok((version, mine))
     }
 
@@ -389,6 +432,10 @@ impl Server {
                 let ctx = PushContext {
                     pusher: self.options.pusher.as_deref(),
                     engine,
+                    registry: self.options.registry.as_deref(),
+                    store: engine.store_id()?,
+                    protocol: self.version.unwrap_or(PROTOCOL_MIN),
+                    created: self.created,
                 };
                 receive_batch_with(engine, changes, &ctx, policy.as_ref())?
             }
@@ -458,7 +505,7 @@ pub struct Hints {
 }
 
 fn hints_path(root: &Path) -> PathBuf {
-    root.join(".pijul").join("runes-remotes.json")
+    root.join(crate::engine::DOT_DIR).join("runes-remotes.json")
 }
 
 impl Hints {
@@ -533,7 +580,13 @@ fn pull_saving(
     let mut hints = Hints::load(&root, remote);
     engine.sweep_incoming()?;
     peer.hello(Some(&engine.store_id()?))?;
-    let repaired = repair_damaged(engine, peer)?;
+    // The files the last pull fetched: a crash soon after it can have cut
+    // or lost one that was renamed into place before it reached the disk.
+    let fetched = engine.last_fetched()?;
+    if !fetched.is_empty() && engine.check_lengths(&fetched)?.is_empty() {
+        engine.note_fetched(&[])?;
+    }
+    let mut repaired = repair_damaged(engine, peer)?;
     let theirs = peer.state()?;
     let theirs = LogPosition {
         state: their_state(theirs.state)?,
@@ -563,6 +616,7 @@ fn pull_saving(
     // The log is read up to the length the peer claimed, each page exactly
     // where the last ended: a peer cannot keep a pull paging forever.
     let mut missing = Vec::new();
+    let mut cut = Vec::new();
     let mut end_state = theirs.state.clone();
     while from < theirs.changes {
         let want = (theirs.changes - from).min(wire::PAGE as u64) as usize;
@@ -573,9 +627,23 @@ fn pull_saving(
         {
             return Err(Error::new("exchange: the peer's log pages do not add up"));
         }
-        missing.extend(engine.lacks(&page.hashes)?);
+        let lacks = engine.lacks(&page.hashes)?;
+        // What the peer's log names and this store holds: its file must be
+        // whole (a header read each), or it is fetched again below.
+        let have: std::collections::HashSet<&ChangeHash> = lacks.iter().collect();
+        let held: Vec<ChangeHash> = page
+            .hashes
+            .iter()
+            .filter(|h| !have.contains(h))
+            .copied()
+            .collect();
+        cut.extend(engine.check_lengths(&held)?);
+        missing.extend(lacks);
         from = page.next;
         end_state = their_state(page.state)?;
+    }
+    if !cut.is_empty() {
+        repaired += repair_damaged(engine, peer)?;
     }
     let mut seen = std::collections::HashSet::new();
     if !missing.iter().all(|h| seen.insert(*h)) {
@@ -583,6 +651,9 @@ fn pull_saving(
     }
     let mut clock = crate::profile::clock();
     clock.lap("pull.log");
+    if !missing.is_empty() {
+        engine.note_fetched(&missing)?;
+    }
     for chunk in missing.chunks(GET_BATCH) {
         let bytes = crate::profile::time("pull.get", || peer.get(chunk))?;
         if bytes.len() != chunk.len() {

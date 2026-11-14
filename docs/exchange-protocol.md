@@ -244,6 +244,19 @@ short) is noted in `.pijul/runes-damaged`; reading it is an error, not a
 panic, and the next pull fetches it again before anything else (`repaired`
 in the report). Shown: `a_truncated_change_file_is_repaired_by_pull`.
 
+A pull also finds damage nothing has read yet, by length alone (the
+56-byte header gives the file's length; `Engine::check_lengths`): (a) the
+changes the last pull fetched, listed in `.pijul/runes-fetched`,
+written with `fsync` before any of their files, and cleared once a pull
+finds them whole; (b) every change the peer's log pages name that this
+store holds, so a pull that compares the whole log (no hint) checks every
+held file. A cut or missing file is noted damaged and fetched again in the
+same pull. Shown: `core/tests/exchange.rs::pull_refetches_a_file_the_last_pull_fetched_and_a_crash_cut`,
+`pull_checks_held_files_the_peers_log_names`. Not shown: damage inside a
+file of the right length (a hash check reads the whole file; `runes store
+doctor` does that), and a file cut after the pull that last checked it
+cleared the list, outside a page a later pull reads.
+
 One damaged file never stops the store (e2e finding H4). Any read that
 fails on a change file checks it (`Engine::heal_change`) and notes it, so a
 missing file is fetched again too (before, only a read through `log` noted
@@ -508,9 +521,44 @@ A host that serves stores to many people (a hub) runs the same server as
 changes the protocol: the bytes on the wire and the merge rules are v1's.
 
 - **Session.** `exchange::Server::with_options(root, ServeOptions { init,
-  read_only, pusher, policy })`, then `exchange::wire::serve(&mut server,
-  reader, writer)` on the connection. `pusher` is the host's name for who
-  connected; Runes passes it to the policy and nowhere else.
+  read_only, pusher, registry, policy })`, then `exchange::wire::serve(&mut
+  server, reader, writer)` on the connection. `pusher` is the host's name
+  for who connected and `registry` its `authorship::trust::KeyRegistry`
+  (user → email and Runes keys, built in memory); Runes passes both to the
+  policy and nowhere else.
+- **Identity.** The wire carries no identity, by design (Decided): who
+  pushes is what the transport authenticated (ssh's key, a forced command
+  naming the user), and the host says so in `ServeOptions`. A name the
+  client sent would be a claim the server cannot check, and a change's
+  authors are already claims, checked only by their signature against keys
+  someone trusts; a second, unchecked claim would add nothing a policy
+  could rely on. The policy's `PushContext` carries what the session knows:
+  `pusher`, `registry` (and `pusher_keys()`, the pusher's keys → email, to
+  pass to `ReceivedChange::verdict`), `engine` (read only), `store` (its
+  id), `protocol` (the version agreed at `hello`) and `created` (this
+  session created the store). Shown by
+  `core/tests/embed.rs::the_policy_is_told_the_session`.
+- **Creating a store.** `init` creates the store only where nothing is: a
+  missing directory or an empty one. A directory holding anything else (or
+  a file in its place) is refused at `hello`, before anything is written:
+  `publish refused (not-empty): …` (`exchange::NOT_EMPTY_MESSAGE`, code
+  `exchange::NOT_EMPTY`). Without `init`, a missing store is `session
+  refused (no-store): there is no runes store at this remote yet; …`
+  (`exchange::NO_STORE_MESSAGE`, code `exchange::NO_STORE`); the CLI
+  reports it as `unreachable` (exit 4), as before.
+  `exchange::refusal_code(message)` reads the code of any such refusal
+  (`no-store`, `not-empty`, `read-only`, a policy's), with or without the
+  client's `remote: ` prefix
+  (`core/tests/embed.rs::init_refuses_what_is_not_a_store`).
+- **Key trust.** `authorship::trust::Trust::new(engine, own, registry)` is
+  the store's backed key claims overlaid with a host's `KeyRegistry` (the
+  registry wins for a key both name; `own` is empty on a server).
+  `person(key)`, `attribute(authors)`, `verify(engine, hash)` (writes
+  nothing; a change file in doubt is `Unreadable`) and
+  `verify_mending(engine, hash)` (what `runes log` and `show` do: a damaged
+  signature section is mended, a damaged file noted for the next pull).
+  The CLI's own trust is this, with an empty registry
+  (`core/tests/embed.rs::trust_takes_a_registry_without_files`).
 - **Receive policy** (`exchange::ReceivePolicy`, a trait, or any
   `Fn(&PushContext, &[ReceivedChange]) -> Result<(), Refusal>`). Called once
   per `put` with the whole batch, after every change file is parsed with the
@@ -540,8 +588,8 @@ changes the protocol: the bytes on the wire and the merge rules are v1's.
   push then fails with exit 1, code `error`, message `remote: push refused
   (read-only): …` (`cli/tests/real_ssh.rs::read_only_forced_command_refuses_pushes`).
 - **No server paths.** Messages sent to the peer never name the store's path
-  on the server: a missing store is `no runes store at the path served`,
-  and every error is passed through `Server::public_message`, which replaces
+  on the server: a missing store is the `no-store` refusal above, and every
+  error is passed through `Server::public_message`, which replaces
   the store's path (as given and resolved) with `<store>`
   (`core/tests/embed.rs::no_server_path_reaches_the_peer`).
 - **Bytes.** `engine::verify_change_bytes(bytes, hash, known, epoch_year)`
@@ -555,4 +603,6 @@ changes the protocol: the bytes on the wire and the merge rules are v1's.
   wants it (no `RUNES_HOME`), and `index::Index::open(&store)` is a handle a
   thread owns (`Send`; open one per request or pool them), with
   `recent(limit)` for the store's latest commits and the runes they touched
-  (`core/tests/view.rs`).
+  (`core/tests/view.rs`). A reference's `deleted` is read from the recorded
+  text of the target, never its working file
+  (`core/tests/view.rs::deleted_reads_the_recorded_text`).

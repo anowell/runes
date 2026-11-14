@@ -295,3 +295,58 @@ fn shapes_for_a_server() {
     assert_eq!(keys.last(), Some(&"body"));
     assert!(!untouched_home().exists());
 }
+
+/// `deleted` of a reference is what the store recorded, not what the
+/// working file says: a server never has working-copy edits of its own, and
+/// a client's unrecorded edit is not yet part of the store.
+#[test]
+fn deleted_reads_the_recorded_text() {
+    let f = fixture("recorded-deleted");
+    let live = f.rel("hhhhh");
+    let gone = f.rel("iiiii");
+    f.commit(
+        &[
+            (&live, rune("rn-hhhhh", "Live", "", "x\n")),
+            (
+                &gone,
+                rune(
+                    "rn-iiiii",
+                    "Gone",
+                    "  archived #true\n  deleted #true\n",
+                    "x\n",
+                ),
+            ),
+        ],
+        None,
+    );
+    let ix = Index::open(&f.store).unwrap();
+    assert!(!view::target_deleted(&ix, "rn-hhhhh"));
+    assert!(view::target_deleted(&ix, "rn-iiiii"));
+    // Working files that disagree with what was recorded, not recorded.
+    fs::write(
+        f.store.path.join(&live),
+        rune(
+            "rn-hhhhh",
+            "Live",
+            "  archived #true\n  deleted #true\n",
+            "x\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        f.store.path.join(&gone),
+        rune("rn-iiiii", "Gone", "", "x\n"),
+    )
+    .unwrap();
+    for lookup in [&ix as &dyn view::Lookup, &f.store as &dyn view::Lookup] {
+        assert!(!view::target_deleted(lookup, "rn-hhhhh"));
+        assert!(view::target_deleted(lookup, "rn-iiiii"));
+        assert_eq!(
+            view::reference(lookup, None, "rn-iiiii")["deleted"],
+            json!(true)
+        );
+    }
+    // Nor does a working file that is gone change it.
+    fs::remove_file(f.store.path.join(&gone)).unwrap();
+    assert!(view::target_deleted(&ix, "rn-iiiii"));
+}

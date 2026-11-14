@@ -31,6 +31,8 @@ use std::sync::Arc;
 const INCOMING: &str = "runes-incoming";
 /// Under `.pijul`: changes whose file was found damaged.
 const DAMAGED: &str = "runes-damaged";
+/// Under `.pijul`: the changes the last pull fetched, which the next checks.
+const FETCHED: &str = "runes-fetched";
 /// Files a batch is about to write, for [`Engine::unwind_output`].
 const OUTPUT_UNDO: &str = "runes-applying.output";
 
@@ -733,6 +735,56 @@ impl Engine {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Check the files of `hashes`, changes the channel holds, against the
+    /// length their header gives (reads the 56-byte header only): those
+    /// cut short, too long or missing are noted damaged, for
+    /// [`crate::exchange::pull`] to fetch again, and returned. Changes the
+    /// channel does not hold are skipped.
+    pub fn check_lengths(&self, hashes: &[ChangeHash]) -> Result<Vec<ChangeHash>> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lacks: HashSet<ChangeHash> = self.lacks(hashes)?.into_iter().collect();
+        let mut cut = Vec::new();
+        for h in hashes.iter().filter(|h| !lacks.contains(h)) {
+            if !whole_length(&self.changes.filename(&h.0)) {
+                self.note_damaged(*h, "its length does not match its header");
+                cut.push(*h);
+            }
+        }
+        Ok(cut)
+    }
+
+    /// Record `hashes` as the changes a pull is about to fetch, replacing
+    /// the last list, durably (`fsync`) and before any of their files is
+    /// written: a crash that later loses or cuts one of those files leaves
+    /// it named here for the next pull to check ([`Engine::last_fetched`]).
+    pub fn note_fetched(&self, hashes: &[ChangeHash]) -> Result<()> {
+        let path = super::dot_dir(&self.root).join(FETCHED);
+        if hashes.is_empty() {
+            return match fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            };
+        }
+        let text: String = hashes.iter().map(|h| format!("{h}\n")).collect();
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_data()?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// The changes the last pull fetched ([`Engine::note_fetched`]).
+    pub fn last_fetched(&self) -> Result<Vec<ChangeHash>> {
+        match fs::read_to_string(super::dot_dir(&self.root).join(FETCHED)) {
+            Ok(t) => Ok(t.lines().filter_map(ChangeHash::parse).collect()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e.into()),
         }
@@ -1975,6 +2027,7 @@ mod tests {
             "/etc/passwd",
             "./a",
             ".pijul/pristine/db",
+            ".pijul-runes/pristine/db",
             "a\\b",
             "a/./b",
         ] {

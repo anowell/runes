@@ -161,21 +161,21 @@ impl Verification {
     }
 
     /// Verify change `hash` of `engine` against `known`, without repairing
-    /// anything: a change whose file does not match its hash is
-    /// `Unreadable`. (The CLI also mends a damaged signature section first;
-    /// see `runes store doctor`.)
+    /// anything: a change whose file is in doubt ([`Self::in_doubt`]: cut,
+    /// damaged, or not matching its hash) is `Unreadable`. (The CLI also
+    /// mends a damaged signature section first; see
+    /// [`crate::authorship::trust::Trust::verify_mending`].)
     pub fn check(engine: &Engine, hash: ChangeHash, known: &KnownKeys) -> Self {
         let verdict = engine.verify(hash, known);
         if Self::in_doubt(&verdict) {
-            if let Ok(Verdict::Invalid(Invalid::Tampered)) | Err(_) = &verdict {
-                return Self::Unreadable(format!(
-                    "{}; `runes pull` fetches it again from a replica that has it",
-                    match &verdict {
-                        Err(e) => e.to_string(),
-                        Ok(_) => Invalid::Tampered.to_string(),
-                    }
-                ));
-            }
+            let why = match &verdict {
+                Err(e) => e.to_string(),
+                Ok(Verdict::Invalid(why)) => why.to_string(),
+                Ok(_) => String::new(),
+            };
+            return Self::Unreadable(format!(
+                "{why}; `runes pull` fetches it again from a replica that has it"
+            ));
         }
         Self::of(verdict)
     }
@@ -249,6 +249,15 @@ pub trait Lookup {
     fn path(&self, id: &str) -> Option<PathBuf>;
     fn referrers(&self, id: &str) -> Result<Vec<index::Referrer>>;
     fn change(&self, hash: &str) -> Result<Option<index::HistoryEntry>>;
+    /// The text the store's channel holds for `rel` (store-relative), not
+    /// the working file: `None` when it is not recorded or cannot be read.
+    fn recorded_text(&self, rel: &Path) -> Option<String> {
+        engine::shared(self.root())
+            .ok()?
+            .recorded_text(rel)
+            .ok()
+            .flatten()
+    }
 }
 
 impl Lookup for Store {
@@ -285,6 +294,9 @@ impl Lookup for Index {
     fn change(&self, hash: &str) -> Result<Option<index::HistoryEntry>> {
         Index::change(self, hash)
     }
+    fn recorded_text(&self, rel: &Path) -> Option<String> {
+        self.engine().recorded_text(rel).ok().flatten()
+    }
 }
 
 /// The current status of a referenced rune, when it is in this store.
@@ -296,14 +308,18 @@ pub fn target_status(lookup: &(impl Lookup + ?Sized), id: &str) -> Option<String
 }
 
 /// Whether a referenced rune of this store was deleted (its tombstone
-/// still holds the last status it had).
+/// still holds the last status it had), as recorded: the working file,
+/// which may hold an edit not recorded yet, is not read.
 pub fn target_deleted(lookup: &(impl Lookup + ?Sized), id: &str) -> bool {
     if refs::is_foreign(id) {
         return false;
     }
     lookup
         .path(id)
-        .and_then(|rel| model::parse_doc(&lookup.root().join(rel)).ok())
+        .and_then(|rel| {
+            let text = lookup.recorded_text(&rel)?;
+            model::parse_doc_text(&text, &rel).ok()
+        })
         .is_some_and(|doc| doc.deleted)
 }
 

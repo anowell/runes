@@ -20,7 +20,8 @@
 //! removes the files step 3 saved. Either way the peer gets one error and
 //! the session ends.
 
-use crate::engine::{Author, ChangeHash, Engine, KnownKeys, SignatureState, Verdict};
+use crate::authorship::trust::KeyRegistry;
+use crate::engine::{Author, ChangeHash, Engine, KnownKeys, SignatureState, StoreId, Verdict};
 use pijul_core::change::Change;
 use std::sync::Arc;
 
@@ -118,12 +119,37 @@ impl Refusal {
 }
 
 /// The session a push arrived in, as the embedder set it up.
+///
+/// The protocol carries no identity (`docs/exchange-protocol.md`,
+/// "Embedding the exchange server"): who pushes is what the transport
+/// authenticated, and the embedder says so in [`super::ServeOptions`]. A
+/// policy reads it here, never from the peer.
 pub struct PushContext<'a> {
     /// Who pushes, as the embedder named them ([`super::ServeOptions::pusher`]).
     /// Opaque to Runes: never interpreted, never sent to the peer.
     pub pusher: Option<&'a str>,
     /// The receiving store (read it; do not write it from a policy).
     pub engine: &'a Engine,
+    /// The embedder's key registry ([`super::ServeOptions::registry`]).
+    pub registry: Option<&'a KeyRegistry>,
+    /// The receiving store's id.
+    pub store: StoreId,
+    /// The protocol version the session agreed on at `hello`.
+    pub protocol: u64,
+    /// This session created the store at `hello` ([`super::ServeOptions::init`]).
+    pub created: bool,
+}
+
+impl PushContext<'_> {
+    /// The pusher's registered keys → their email ([`KeyRegistry::keys_of`]):
+    /// what [`ReceivedChange::verdict`] judges a change by the pusher
+    /// against. Empty without a pusher or a registry.
+    pub fn pusher_keys(&self) -> KnownKeys {
+        match (self.pusher, self.registry) {
+            (Some(user), Some(registry)) => registry.keys_of(user),
+            _ => KnownKeys::new(),
+        }
+    }
 }
 
 /// Decides whether a received batch may be saved and applied. Called once
@@ -165,8 +191,12 @@ pub struct ServeOptions {
     /// Serve reads only: `put` is refused (the peer is told why), and so is
     /// `init`, at `hello`.
     pub read_only: bool,
-    /// Who the peer is, for the policy ([`PushContext::pusher`]).
+    /// Who the peer is, for the policy ([`PushContext::pusher`]), as the
+    /// transport authenticated them. The wire carries no identity.
     pub pusher: Option<String>,
+    /// The embedder's registry of users' keys, for the policy
+    /// ([`PushContext::registry`], [`PushContext::pusher_keys`]).
+    pub registry: Option<Arc<KeyRegistry>>,
     /// `None`: [`AcceptAll`], with no judging work done.
     pub policy: Option<Arc<dyn ReceivePolicy>>,
 }
@@ -177,6 +207,7 @@ impl std::fmt::Debug for ServeOptions {
             .field("init", &self.init)
             .field("read_only", &self.read_only)
             .field("pusher", &self.pusher)
+            .field("registry", &self.registry)
             .field("policy", &self.policy.is_some())
             .finish()
     }

@@ -49,7 +49,10 @@ pub fn error_kind(msg: &str) -> (&'static str, i32) {
         ("host-key", EXIT_UNREACHABLE)
     } else if has("refused this machine's ssh credentials") {
         ("auth", EXIT_UNREACHABLE)
-    } else if has("cannot reach the remote") || has("no runes store at") {
+    } else if has("cannot reach the remote")
+        || has("no runes store at")
+        || runes_core::exchange::refusal_code(msg) == Some(runes_core::exchange::NO_STORE)
+    {
         ("unreachable", EXIT_UNREACHABLE)
     } else if has("the far side has no runes") {
         ("no-remote-runes", EXIT_NO_REMOTE_RUNES)

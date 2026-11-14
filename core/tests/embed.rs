@@ -6,6 +6,7 @@
 //! Library only: no binary, no network.
 
 use runes_core::authorship::sshsig::SecretKey;
+use runes_core::authorship::trust::{KeyRegistry, Trust};
 use runes_core::engine::{
     verify_change_bytes, Author, ChangeHash, ChangeMeta, Engine, Invalid, KnownKeys,
     SignatureState, StoreId, Verdict,
@@ -16,6 +17,7 @@ use runes_core::exchange::{
     PROTOCOL_MAX,
 };
 use runes_core::layout;
+use runes_core::view::Verification;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -155,26 +157,38 @@ fn tree(root: &Path) -> Vec<String> {
     out
 }
 
-/// What a hub would do: the registered keys of the pusher (the session's
-/// opaque identity names them) → their email.
+/// What a policy was told: pusher, store, protocol, created.
+type Session = (Option<String>, StoreId, u64, bool);
+
+/// What a hub would do: judge each change against the pusher's registered
+/// keys, which the session's options carry (the transport named the pusher;
+/// the wire carries no identity).
 struct Hub {
-    users: Vec<(String, KnownKeys)>,
     /// Every batch the policy saw.
     seen: Mutex<Vec<Vec<ReceivedChange>>>,
+    /// What each call was told about its session.
+    sessions: Mutex<Vec<Session>>,
+    /// Accept changes signed by any registered user (relayed), not only by
+    /// the pusher.
+    relay: bool,
 }
 
 impl ReceivePolicy for Hub {
     fn review(&self, ctx: &PushContext<'_>, batch: &[ReceivedChange]) -> Result<(), Refusal> {
         self.seen.lock().unwrap().push(batch.to_vec());
-        let user = ctx
-            .pusher
-            .ok_or_else(|| Refusal::new("anonymous", "who?"))?;
-        let known = self
-            .users
-            .iter()
-            .find(|(u, _)| u == user)
-            .map(|(_, k)| k.clone())
-            .unwrap_or_default();
+        self.sessions.lock().unwrap().push((
+            ctx.pusher.map(str::to_string),
+            ctx.store,
+            ctx.protocol,
+            ctx.created,
+        ));
+        if ctx.pusher.is_none() {
+            return Err(Refusal::new("anonymous", "who?"));
+        }
+        let known = match (self.relay, ctx.registry) {
+            (true, Some(registry)) => registry.known(),
+            _ => ctx.pusher_keys(),
+        };
         for c in batch.iter().filter(|c| !c.held) {
             match c.verdict(&known) {
                 Verdict::Bookkeeping | Verdict::Signed { .. } => {}
@@ -188,33 +202,37 @@ impl ReceivePolicy for Hub {
     }
 }
 
-fn hub(users: &[(&str, &SecretKey, &str)]) -> Arc<Hub> {
-    let mut by_user: Vec<(String, KnownKeys)> = Vec::new();
-    for (user, key, email) in users {
-        let entry = match by_user.iter_mut().find(|(u, _)| u == user) {
-            Some(e) => e,
-            None => {
-                by_user.push((user.to_string(), KnownKeys::new()));
-                by_user.last_mut().unwrap()
-            }
-        };
-        entry.1.insert(key.public().to_base64(), email.to_string());
-    }
-    Arc::new(Hub {
-        users: by_user,
-        seen: Mutex::new(Vec::new()),
-    })
+/// The hub's policy and its registry: `(user, key, email)` rows.
+fn hub(users: &[(&str, &SecretKey, &str)]) -> (Arc<Hub>, Arc<KeyRegistry>) {
+    hub_with(users, false)
 }
 
-fn server(store: &TempStore, pusher: &str, policy: Arc<Hub>) -> Server {
-    let mut s = Server::with_options(
-        &store.root,
-        ServeOptions {
-            pusher: Some(pusher.to_string()),
-            policy: Some(policy),
-            ..ServeOptions::default()
-        },
-    );
+fn hub_with(users: &[(&str, &SecretKey, &str)], relay: bool) -> (Arc<Hub>, Arc<KeyRegistry>) {
+    let mut registry = KeyRegistry::new();
+    for (user, key, email) in users {
+        registry.register(*user, *email, [key.public().to_base64()]);
+    }
+    (
+        Arc::new(Hub {
+            seen: Mutex::new(Vec::new()),
+            sessions: Mutex::new(Vec::new()),
+            relay,
+        }),
+        Arc::new(registry),
+    )
+}
+
+fn options(pusher: &str, (policy, registry): &(Arc<Hub>, Arc<KeyRegistry>)) -> ServeOptions {
+    ServeOptions {
+        pusher: Some(pusher.to_string()),
+        registry: Some(registry.clone()),
+        policy: Some(policy.clone()),
+        ..ServeOptions::default()
+    }
+}
+
+fn server(store: &TempStore, pusher: &str, hub: &(Arc<Hub>, Arc<KeyRegistry>)) -> Server {
+    let mut s = Server::with_options(&store.root, options(pusher, hub));
     let id = store.engine.store_id().unwrap();
     Peer::hello(&mut s, Some(&id)).unwrap();
     s
@@ -242,13 +260,13 @@ fn hub_accepts_signed_changes_and_fixed_bookkeeping() {
     let policy = hub(&[("ana", &ana, "ana@example.com")]);
     a.new_rune("aaaaa", &person("Ana", "ana@example.com", &ana), Some(&ana));
     let batch = missing(&a, &h);
-    let report = server(&h, "ana", policy.clone()).put(&batch).unwrap();
+    let report = server(&h, "ana", &policy).put(&batch).unwrap();
     assert_eq!(report.applied.len(), batch.len());
     // The hub trusts Ana's key; the store holds no claim for it, which the
     // reply reports as it always has (the policy does not change it).
     assert_eq!(report.signatures.len(), 1, "{:?}", report.signatures);
     assert_eq!(a.changes(), h.changes());
-    let seen = policy.seen.lock().unwrap();
+    let seen = policy.0.seen.lock().unwrap();
     let judged = &seen[0];
     assert_eq!(judged.len(), batch.len());
     // The project and bucket directories are fixed bookkeeping; the rune
@@ -281,7 +299,7 @@ fn a_refused_push_leaves_nothing_behind() {
     let unsigned = a.new_rune("ccccc", &Author::new("Ana", "ana@example.com"), None);
     let before = tree(&h.root);
     let batch = missing(&a, &h);
-    let err = server(&h, "ana", policy.clone())
+    let err = server(&h, "ana", &policy)
         .put(&batch)
         .unwrap_err()
         .to_string();
@@ -305,7 +323,7 @@ fn a_refused_push_leaves_nothing_behind() {
         Some(&mallory),
     );
     let before = tree(&h2.root);
-    let err = server(&h2, "ana", policy.clone())
+    let err = server(&h2, "ana", &policy)
         .put(&missing(&m, &h2))
         .unwrap_err()
         .to_string();
@@ -314,7 +332,7 @@ fn a_refused_push_leaves_nothing_behind() {
     assert_eq!(tree(&h2.root), before);
     // The same push by another user whose key it is: their email differs.
     let policy = hub(&[("mal", &mallory, "mallory@example.com")]);
-    let err = server(&h2, "mal", policy)
+    let err = server(&h2, "mal", &policy)
         .put(&missing(&m, &h2))
         .unwrap_err()
         .to_string();
@@ -334,12 +352,12 @@ fn forged_bookkeeping_is_not_bookkeeping() {
     let policy = hub(&[("ana", &ana, "ana@example.com")]);
     let rel = a.new_rune("eeeee", &Author::runes(), None);
     let batch = missing(&a, &h);
-    let err = server(&h, "ana", policy.clone())
+    let err = server(&h, "ana", &policy)
         .put(&batch)
         .unwrap_err()
         .to_string();
     assert!(err.contains(&Invalid::NotBookkeeping.to_string()), "{err}");
-    let seen = policy.seen.lock().unwrap();
+    let seen = policy.0.seen.lock().unwrap();
     let forged = seen[0].iter().find(|c| c.message == "new").unwrap();
     assert!(!forged.bookkeeping);
     assert_eq!(forged.authors, vec![Author::runes()]);
@@ -374,10 +392,14 @@ fn resolutions_are_judged_against_the_store_and_the_batch() {
             a.engine.lacks(&[**c]).unwrap().len() == 1 && b.engine.signature(**c).unwrap().is_none()
         })
         .unwrap();
-    let policy = hub(&[
-        ("bo", &bo, "bo@example.com"),
-        ("bo", &ana, "ana@example.com"),
-    ]);
+    // Bo pushes Ana's edit too: this hub accepts any registered user's.
+    let policy = hub_with(
+        &[
+            ("bo", &bo, "bo@example.com"),
+            ("ana", &ana, "ana@example.com"),
+        ],
+        true,
+    );
     // The resolution first: its inputs come later in the same batch.
     let mut reordered = batch.clone();
     reordered.sort_by_key(|(c, _)| *c != resolution);
@@ -387,18 +409,18 @@ fn resolutions_are_judged_against_the_store_and_the_batch() {
         .filter(|(c, _)| *c == resolution)
         .cloned()
         .collect();
-    assert!(server(&h, "bo", policy.clone()).put(&alone).is_err());
+    assert!(server(&h, "bo", &policy).put(&alone).is_err());
     {
-        let seen = policy.seen.lock().unwrap();
+        let seen = policy.0.seen.lock().unwrap();
         let judged = seen.last().unwrap();
         assert_eq!(judged.len(), 1);
         assert!(!judged[0].bookkeeping);
         assert_eq!(judged[0].signature, SignatureState::Unsigned);
     }
     assert!(!h.engine.change_file(resolution).exists());
-    let report = server(&h, "bo", policy.clone()).put(&reordered).unwrap();
+    let report = server(&h, "bo", &policy).put(&reordered).unwrap();
     assert_eq!(report.applied.len(), 3);
-    let seen = policy.seen.lock().unwrap();
+    let seen = policy.0.seen.lock().unwrap();
     let judged = seen.last().unwrap();
     let r = judged.iter().find(|c| c.hash == resolution).unwrap();
     assert!(r.bookkeeping, "{judged:?}");
@@ -421,11 +443,11 @@ fn held_changes_are_reported_held() {
     let policy = hub(&[("ana", &ana, "ana@example.com")]);
     a.new_rune("ggggg", &person("Ana", "ana@example.com", &ana), Some(&ana));
     let batch = missing(&a, &h);
-    server(&h, "ana", policy.clone()).put(&batch).unwrap();
+    server(&h, "ana", &policy).put(&batch).unwrap();
     let other = hub(&[]);
-    let report = server(&h, "someone", other.clone()).put(&batch).unwrap();
+    let report = server(&h, "someone", &other).put(&batch).unwrap();
     assert!(report.applied.is_empty());
-    let seen = other.seen.lock().unwrap();
+    let seen = other.0.seen.lock().unwrap();
     assert!(seen[0].iter().all(|c| c.held));
 }
 
@@ -441,11 +463,11 @@ fn hostile_batches_never_reach_the_policy() {
     let before = tree(&h.root);
     let n = batch[0].1.len();
     batch[0].1[n - 2] ^= 0xff;
-    assert!(server(&h, "ana", policy.clone()).put(&batch).is_err());
+    assert!(server(&h, "ana", &policy).put(&batch).is_err());
     let mut truncated = missing(&a, &h);
     truncated[0].1.truncate(20);
-    assert!(server(&h, "ana", policy.clone()).put(&truncated).is_err());
-    assert!(policy.seen.lock().unwrap().is_empty());
+    assert!(server(&h, "ana", &policy).put(&truncated).is_err());
+    assert!(policy.0.seen.lock().unwrap().is_empty());
     assert_eq!(tree(&h.root), before);
 }
 
@@ -554,23 +576,15 @@ fn a_policy_refusal_reaches_the_client() {
     a.new_rune("kkkkk", &Author::new("Ana", "ana@example.com"), None);
     let policy = hub(&[("ana", &ana, "ana@example.com")]);
     let before = tree(&h.root);
-    let err = push_over_wire(
-        &a,
-        &h.root,
-        ServeOptions {
-            pusher: Some("ana".into()),
-            policy: Some(policy.clone()),
-            ..ServeOptions::default()
-        },
-    )
-    .unwrap_err()
-    .to_string();
+    let err = push_over_wire(&a, &h.root, options("ana", &policy))
+        .unwrap_err()
+        .to_string();
     assert!(
         err.starts_with("remote: push refused (unsigned): change "),
         "{err}"
     );
     assert_eq!(tree(&h.root), before);
-    assert_eq!(policy.seen.lock().unwrap().len(), 1);
+    assert_eq!(policy.0.seen.lock().unwrap().len(), 1);
 }
 
 fn session(server: &mut Server, input: Vec<u8>) -> Vec<serde_json::Value> {
@@ -593,7 +607,9 @@ fn no_server_path_reaches_the_peer() {
     write_frame(&mut input, hello.to_string().as_bytes()).unwrap();
     let frames = session(&mut Server::new(&missing_root, false), input);
     let err = frames[0]["error"].as_str().unwrap();
-    assert_eq!(err, "no runes store at the path served");
+    assert_eq!(err, exchange::NO_STORE_MESSAGE);
+    assert_eq!(exchange::refusal_code(err), Some(exchange::NO_STORE));
+    assert!(!err.contains(&*missing_root.to_string_lossy()));
     // Any message naming the store's path, as given or resolved.
     let a = TempStore::new("scrub");
     let s = Server::new(&a.root, false);
@@ -605,4 +621,212 @@ fn no_server_path_reaches_the_peer() {
     );
     let public = s.public_message(&msg);
     assert_eq!(public, "x <store>/a.md y <store>/.pijul/changes/b z");
+}
+
+/// `init` creates a store only where there is nothing: a missing or empty
+/// directory. Anything else is refused with code `not-empty`, nothing is
+/// written, and the message names no path.
+#[test]
+fn init_refuses_what_is_not_a_store() {
+    let a = TempStore::new("init-src");
+    let id = a.engine.store_id().unwrap();
+    let init = ServeOptions {
+        init: true,
+        ..ServeOptions::default()
+    };
+    let refused = |root: &Path| {
+        let before = tree(root);
+        let mut s = Server::with_options(root, init.clone());
+        let err = Peer::hello(&mut s, Some(&id)).unwrap_err().to_string();
+        assert_eq!(err, exchange::NOT_EMPTY_MESSAGE);
+        assert_eq!(exchange::refusal_code(&err), Some(exchange::NOT_EMPTY));
+        assert_eq!(tree(root), before);
+        assert!(!runes_core::engine::is_store(root));
+    };
+    let with_file = temp_root("init-file");
+    fs::create_dir_all(&with_file).unwrap();
+    fs::write(with_file.join("README"), "not a store").unwrap();
+    refused(&with_file);
+    let with_dir = temp_root("init-dir");
+    fs::create_dir_all(with_dir.join("empty")).unwrap();
+    refused(&with_dir);
+    let a_file = temp_root("init-is-file");
+    fs::write(&a_file, "x").unwrap();
+    let mut s = Server::with_options(&a_file, init.clone());
+    let err = Peer::hello(&mut s, Some(&id)).unwrap_err().to_string();
+    assert_eq!(err, exchange::NOT_EMPTY_MESSAGE);
+    // Over the wire: the code and no path.
+    let mut input = Vec::new();
+    let hello =
+        serde_json::json!({"op": "hello", "versions": [1, PROTOCOL_MAX], "store": id.to_text()});
+    write_frame(&mut input, hello.to_string().as_bytes()).unwrap();
+    let frames = session(&mut Server::with_options(&with_file, init.clone()), input);
+    let err = frames[0]["error"].as_str().unwrap();
+    assert_eq!(err, exchange::NOT_EMPTY_MESSAGE);
+    assert!(!err.contains(&*with_file.to_string_lossy()));
+    // A missing directory and an empty one are created.
+    for root in [temp_root("init-missing"), temp_root("init-empty")] {
+        if root.to_string_lossy().contains("empty") {
+            fs::create_dir_all(&root).unwrap();
+        }
+        let mut s = Server::with_options(&root, init.clone());
+        assert_eq!(Peer::hello(&mut s, Some(&id)).unwrap(), id);
+        assert!(runes_core::engine::is_store(&root));
+        fs::remove_dir_all(&root).unwrap();
+    }
+    for p in [&with_file, &with_dir] {
+        fs::remove_dir_all(p).unwrap();
+    }
+    fs::remove_file(&a_file).unwrap();
+    // Codes of other refusals parse the same way; other messages have none.
+    assert_eq!(
+        exchange::refusal_code(exchange::READ_ONLY),
+        Some("read-only")
+    );
+    assert_eq!(
+        exchange::refusal_code("remote: push refused (unknown-key): change X: y"),
+        Some("unknown-key")
+    );
+    assert_eq!(exchange::refusal_code("refused (x y): z"), None);
+    assert_eq!(exchange::refusal_code("nothing to see"), None);
+}
+
+/// The policy is told the session as the embedder set it up: the pusher
+/// and their registered keys (from the embedder's registry, not the wire),
+/// the store, the protocol version, and whether this session created the
+/// store.
+#[test]
+fn the_policy_is_told_the_session() {
+    let a = TempStore::new("ctx-src");
+    let ana = ana_key();
+    let bo = bo_key();
+    let policy = hub(&[
+        ("ana", &ana, "ana@example.com"),
+        ("bo", &bo, "bo@example.com"),
+    ]);
+    a.new_rune("lllll", &person("Ana", "ana@example.com", &ana), Some(&ana));
+    let id = a.engine.store_id().unwrap();
+    // Published by this session.
+    let fresh = temp_root("ctx-fresh");
+    let mut s = Server::with_options(
+        &fresh,
+        ServeOptions {
+            init: true,
+            ..options("ana", &policy)
+        },
+    );
+    Peer::hello(&mut s, Some(&id)).unwrap();
+    let mut log = a.engine.log_page(0, 1000).unwrap().hashes;
+    log.sort();
+    let batch: Vec<_> = log
+        .iter()
+        .map(|h| (*h, a.engine.change_bytes(*h).unwrap()))
+        .collect();
+    s.put(&batch).unwrap();
+    // A later session on the same store, by someone else.
+    let mut later = Server::with_options(&fresh, options("bo", &policy));
+    Peer::hello(&mut later, Some(&id)).unwrap();
+    later.put(&batch).unwrap();
+    let sessions = policy.0.sessions.lock().unwrap().clone();
+    assert_eq!(
+        sessions,
+        vec![
+            (Some("ana".to_string()), id, PROTOCOL_MAX, true),
+            (Some("bo".to_string()), id, PROTOCOL_MAX, false),
+        ]
+    );
+    // What `pusher_keys` reads.
+    let engine = Engine::open(&fresh).unwrap();
+    let ctx = |pusher, registry| PushContext {
+        pusher,
+        engine: &engine,
+        registry,
+        store: id,
+        protocol: PROTOCOL_MAX,
+        created: false,
+    };
+    let keys = ctx(Some("ana"), Some(&*policy.1)).pusher_keys();
+    assert_eq!(
+        keys,
+        KnownKeys::from([(ana.public().to_base64(), "ana@example.com".to_string())])
+    );
+    assert!(ctx(None, Some(&*policy.1)).pusher_keys().is_empty());
+    assert!(ctx(Some("ana"), None).pusher_keys().is_empty());
+    assert!(ctx(Some("eve"), Some(&*policy.1)).pusher_keys().is_empty());
+    drop(engine);
+    fs::remove_dir_all(&fresh).unwrap();
+}
+
+/// Key trust without files: the store's claims overlaid with a host's
+/// registry, built in memory. Attribution and verification follow it.
+#[test]
+fn trust_takes_a_registry_without_files() {
+    let a = TempStore::new("trust");
+    let ana = ana_key();
+    let rel = a.new_rune(
+        "mmmmm",
+        &person("Ana R", "ana@example.com", &ana),
+        Some(&ana),
+    );
+    let h = *a
+        .changes()
+        .iter()
+        .find(|h| a.engine.signature(**h).unwrap().is_some())
+        .unwrap();
+    let authors = a.engine.change_info(h).unwrap().authors;
+    // The store holds no claim for Ana's key: not trusted.
+    let none = Trust::new(&a.engine, &Default::default(), &KeyRegistry::new());
+    assert!(none.known().is_empty());
+    assert!(matches!(
+        none.verify(&a.engine, h),
+        Verification::Invalid(_)
+    ));
+    // A host vouches for it.
+    let mut registry = KeyRegistry::new();
+    registry.register("ana", "ana@example.com", [ana.public().to_base64()]);
+    let trust = Trust::new(&a.engine, &Default::default(), &registry);
+    assert_eq!(
+        trust.person(&ana.public().to_base64()).as_deref(),
+        Some("ana@example.com")
+    );
+    assert_eq!(
+        trust.verify(&a.engine, h),
+        Verification::Signed {
+            person: "ana@example.com".into()
+        }
+    );
+    assert_eq!(
+        trust.verify_mending(&a.engine, h),
+        trust.verify(&a.engine, h)
+    );
+    let who = trust.attribute(&authors);
+    assert_eq!(
+        (who.name.as_str(), who.email.as_str()),
+        ("Ana R", "ana@example.com")
+    );
+    // A registry saying the key is someone else's wins over the entry's text.
+    let mut other = KeyRegistry::new();
+    other.register("x", "someone@example.com", [ana.public().to_base64()]);
+    let trust_other = Trust::new(&a.engine, &Default::default(), &other);
+    assert_eq!(trust_other.attribute(&authors).email, "someone@example.com");
+    assert_eq!(
+        Trust::of_keys(registry.known()).verify(&a.engine, h),
+        trust.verify(&a.engine, h)
+    );
+    // A cut change file: `verify` writes nothing; `verify_mending` notes it
+    // for the next pull.
+    let file = a.engine.change_file(h);
+    let bytes = fs::read(&file).unwrap();
+    fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+    let read_only = trust.verify(&a.engine, h);
+    assert!(
+        matches!(read_only, Verification::Unreadable(_)),
+        "{read_only:?}"
+    );
+    assert!(matches!(
+        trust.verify_mending(&a.engine, h),
+        Verification::Unreadable(_)
+    ));
+    assert!(a.engine.damaged().unwrap().contains(&h));
+    let _ = rel;
 }

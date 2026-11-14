@@ -1,15 +1,15 @@
 //! Who the CLI records as a change's authors, and how it shows them
 //! (rn-a2j, rn-zoy). The model is in `runes_core::authorship`.
 
-use runes_core::authorship::keys::{load_claims, machine_label, KeyClaim, PersonKeys, CLAIMS_DIR};
+use runes_core::authorship::keys::{machine_label, KeyClaim, PersonKeys, CLAIMS_DIR};
+use runes_core::authorship::trust::{KeyRegistry, Trust};
 use runes_core::authorship::{self, session, sshsig::PublicKey};
 use runes_core::config::Store;
-use runes_core::engine::{self, ChangeHash, ChangeMeta, Engine, KnownKeys, WriteLock};
+use runes_core::engine::{self, ChangeHash, ChangeMeta, Engine, WriteLock};
 use runes_core::identity::{Identity, UserDisplay};
 use runes_core::paths::runes_home;
 use runes_core::Result;
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -150,71 +150,50 @@ impl std::fmt::Debug for LazyVerification {
 }
 
 /// The store's key claims, read once and only if a change needs them, and
-/// the signature check that trusts them.
+/// the signature check that trusts them (core's [`Trust`]).
 pub struct Claims {
     root: PathBuf,
-    map: OnceCell<BTreeMap<String, KeyClaim>>,
-    known: OnceCell<KnownKeys>,
+    trust: OnceCell<Trust>,
 }
 
 impl Claims {
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
-            map: OnceCell::new(),
-            known: OnceCell::new(),
+            trust: OnceCell::new(),
         }
     }
 
     /// Claims backed by their key; this machine's own keys count as backed
     /// before they are signed at push.
-    fn map(&self) -> &BTreeMap<String, KeyClaim> {
-        self.map.get_or_init(|| {
+    fn trust(&self) -> &Trust {
+        self.trust.get_or_init(|| {
             let own = runes_home()
                 .map(|h| PersonKeys::new(&h).own_public_keys())
                 .unwrap_or_default();
             engine::shared(&self.root)
-                .map(|e| load_claims(&e, &own))
+                .map(|e| Trust::new(&e, &own, &KeyRegistry::new()))
                 .unwrap_or_default()
         })
     }
 
     pub fn person(&self, key: &str) -> Option<String> {
-        self.map().get(key).map(|c| c.person.clone())
+        self.trust().person(key)
     }
 
     /// Who a change with these author entries is attributed to.
     pub fn attribute(&self, authors: &[engine::Author]) -> authorship::Attribution {
-        authorship::attribute(authors, &|key| self.person(key))
+        self.trust().attribute(authors)
     }
 
     /// The signature state of change `hash`, against the keys the store's
-    /// claims name.
+    /// claims name; a change file in doubt is mended or noted for the next
+    /// pull (e2e finding H4).
     pub fn verify(&self, hash: ChangeHash) -> Verification {
-        let known = self.known.get_or_init(|| {
-            self.map()
-                .iter()
-                .map(|(k, c)| (k.clone(), c.person.clone()))
-                .collect()
-        });
         let Ok(engine) = engine::shared(&self.root) else {
             return Verification::Invalid("the store cannot be opened".into());
         };
-        let mut verdict = engine.verify(hash, known);
-        // The file itself is in doubt: mend a damaged signature section, or
-        // note a damaged change for the next pull (e2e finding H4).
-        if Verification::in_doubt(&verdict) {
-            match engine.heal_change(hash) {
-                engine::ChangeHealth::Damaged(why) => {
-                    return Verification::Unreadable(format!(
-                        "{why}; `runes pull` fetches it again from a replica that has it"
-                    ))
-                }
-                engine::ChangeHealth::SignatureReplaced => verdict = engine.verify(hash, known),
-                engine::ChangeHealth::Sound => {}
-            }
-        }
-        Verification::of(verdict)
+        self.trust().verify_mending(&engine, hash)
     }
 }
 
