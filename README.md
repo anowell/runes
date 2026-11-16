@@ -315,7 +315,7 @@ How a store is laid out (details and the rules behind them in
 - `.pijul-runes/` holds the engine's data (changes, pristine) and Runes'
   markers (not `.pijul/`, so a jj-era `runes` binary does not find the store);
   `.mailmap` and `.runes/keys/` (key claims) sit at the store root.
-- The index lives in `$RUNES_HOME/cache/<store>.index.sqlite` (schema v10);
+- The index lives in `$RUNES_HOME/cache/<store>.index.sqlite` (schema v12);
   deleting it is safe.
 
 #### Converting a jj store
@@ -333,7 +333,7 @@ The conversion replays the store's jj history (main line) into a new Pijul store
 
 Status: Shown by the tests in `cli/tests/migrate_jj.rs` and `core/tests/migrate_jj.rs`, and on copies of two real stores (both "Verified"); no live store has been converted. The feature is off by default because it pulls in jj-lib.
 
-The jj-era binary is **not locked out** of a converted store (Shown: `cli/tests/commit_screen.rs::a_draft_outside_a_bucket_is_never_recorded`, `cli/tests/index.rs::foreign_runes_table_rebuilds`; the old binary itself was run by hand, not in the suite). It still lists the store, creates new runes directly in the project directory (outside the buckets), and writes an edit to the file before failing to record it. This build never records such a new rune (`runes commit` skips it, `runes list` and `runes store doctor` name it: recreate it with `runes new`), and keeps its index in `<store>.index.sqlite`, a file the old binary never opens. An edit the old binary wrote stays as an unrecorded edit of that rune. So relink before agents resume.
+Conversion removes the store from jj-era configuration and default autodetection; `.pijul-runes/` marks it as a converted store. `core/tests/migrate_jj.rs::a_jj_era_binary_does_not_find_the_converted_store` checks a static model of the old discovery code, rather than executing an old binary. Explicitly choosing the old backend and path can bypass discovery, so relink before agents resume. This build keeps a separate `<store>.index.sqlite` cache and refuses to record new rune files outside its bucket layout (`cli/tests/index.rs::foreign_runes_table_rebuilds`, `cli/tests/commit_screen.rs::a_draft_outside_a_bucket_is_never_recorded`). Edits left by an old process remain unrecorded.
 
 If the run is killed during the swap, `runes store doctor <store>` finishes it and `runes store doctor <store> --rollback` undoes it; until then, other commands refuse that store. A rollback refuses if the new store holds changes made after the conversion, and keeps the new store in the backup directory (`rolled-back-pijul-store`) if it holds unrecorded edits.
 
