@@ -94,7 +94,14 @@ changes. So:
 - Before recording a file that holds a recorded conflict, Runes gives its
   markers the labels the channel draws now (`merge::relabel_markers`):
   Pijul's record takes a marker whose label it does not draw for a line
-  of text (`edit_of_a_relabelled_conflict_records_no_marker_text`).
+  of text (`edit_of_a_relabelled_conflict_records_no_marker_text`). When
+  the channel now draws a block's sides in another order (recording an
+  edit to one side gives it a newer change), a side of the file equal to
+  a side drawn elsewhere moves there first: relabelled in place, the
+  record read the swap as text moved across a separator and recorded a
+  marker line as text, and the next record of that rune was refused (soak
+  trial 0xa0d20740;
+  `stale_side_order_after_editing_a_side_records_no_marker_line`).
 - A file holding a complete marker block that the channel does not draw
   (markers left in a draft by a fold, or pasted) is refused by `commit`
   and every record: "… holds conflict markers that are not a conflict
@@ -528,17 +535,17 @@ rune's: `File <path> has N conflict(s). It is not a rune...`, resolved by
 editing it and running `runes commit --store <store>`
 (`a_non_rune_conflict_prompt_names_the_file`).
 
-## Authority resolutions (v1, rn-zzo)
+## Authority resolutions (unreleased v1 draft, rn-rzf)
 
 A store may have one authority: the replica that settles what clients
 cannot settle deterministically (user decision 2026-11-13). A served store
 is its authority when its engine directory (`.pijul-runes`) holds `runes-authority`
 (`exchange::AUTHORITY_MARKER`), or when the embedding server builds its
 `Server` `with_authority(true)`. It says so at `hello`, and after every
-`put` it runs `merge::settle_as_authority` on the files the batch left in
-conflict. Its changes are authored `runes`, like every resolution, with
-the kinds `authority` and `dep-cycle` (`runes: resolve authority v1`), and
-are rebuilt and verified like the others; clients never build them
+`put` it runs `merge::settle_as_authority` on every file the batch touched,
+including clean merges that create dependency cycles or dangling references.
+Its changes are authored `runes`, with kind `authority` (`runes: resolve
+authority v1`), and are rebuilt and verified like the others; clients never build them
 (`clients_never_build_authority_resolutions`). It runs only where the
 field and comment resolvers built nothing, on the canonical replay.
 
@@ -546,7 +553,8 @@ Rules, per conflict, by the ladder (dependency, then time, then the lower
 hash) unless said otherwise:
 
 - **Prose block, title.** The later side stays; the others are deleted.
-  Two insertions at one spot count as one block. Decided.
+  Two insertions at one spot count as one block. This inherited draft policy
+  awaits confirmation; the baseline peer resolver still escalates prose.
 - **First comments.** Every side holding the `## Comments` heading stays,
   in history order: the first whole, the others from after their heading,
   joined by `---`. A side whose first line is already in the comments
@@ -557,12 +565,27 @@ hash) unless said otherwise:
   kept line has its deleted edges made alive again (a `ResurrectZombies`
   hunk, as Pijul records a person keeping it): it keeps its vertex, so
   its author.
+- **Causal order across comment sides** takes precedence over grouping a side:
+  a comment appended while a first-comment conflict awaits the hub may depend on
+  both sides, although the renderer puts it inside only one. Kept vertices are
+  topologically ordered by the graph's existing paths; among ready vertices the
+  side/history order above breaks ties. Nested selections are flattened before
+  any joins are emitted, so their planned orders cannot contradict each other.
+  Joins connect consecutive vertices not already ordered by a retained graph path. This avoids joining a later append back to a
+  comment it saw, while retaining content and original credit
+  (`comments_appended_while_first_comments_await_the_hub`).
 - **Nested conflicts and the comment section** follow the same rules in
   place. No line is ever written again: when an authority resolution
   already built from every person's change the file holds leaves a
-  conflict standing, the file is escalated to a person (a prose
-  conflict, exit 3 on every replica after a whole sync), never
-  rewritten. An authority change never writes or deletes a comment line
+  conflict standing outside the comments, the file is escalated to a
+  person (a prose conflict, exit 3 on every replica after a whole sync),
+  never rewritten. In the comments a second pass settles in place what
+  the first left: a first comment whose heading the first pass removed
+  keeps its text next to the line it was written below; when a person
+  replaced that line, the text is a deletion conflict, and its deleted
+  edges are made alive again
+  (`first_comment_below_a_concurrently_edited_last_line_settles`). An
+  authority change never writes or deletes a comment line
   (the fuzz asserts it), so every line, comments included,
   stays credited to the change that wrote it (rn-52k;
   `comment_deletion_conflict_keeps_comments_and_their_authors`, and the
@@ -571,17 +594,23 @@ hash) unless said otherwise:
   and, in soak trial 0xa07504eb, made a resolution that other apply
   orders draw as a deletion conflict around the comments (below).
 - **Dependency cycles** (after the text is settled, across the runes the
-  batch touched): the `dep` line added last, in the canonical order of the
-  cycle members' histories, is dropped (`dep-cycle` kind). The field
-  resolver counts such a drop as a removal, so a later field merge does
-  not add the edge back.
+  batch touched): every edge in a cycle is kept and listed in `Report::cycles`.
+  This follows rn-52k's accepted escalation policy. The earlier unconfirmed
+  authority draft deleted the later edge; that behavior was removed before release.
 - **Dependencies.** Every change of the file's history is a dependency of
   the resolution, none merely known (`extra_known`): a deletion applied
   before a change it knew of turns that change's lines next to the
   deleted ones into a deletion conflict in some apply orders only
   (trials 0xa07504eb, 0xa0c00079).
 - **Dangling references** (a `dep` on a tombstoned or missing rune) are
-  kept and listed in `Report::dangling`.
+  kept and listed in `Report::dangling` and the push/sync reply. Explicit
+  `<store>:<id>` references are outside this store and are never checked.
+  Push/sync reports domain conflicts with exit 3; it never silently removes a
+  reference to make the result valid. Validation currently walks dependencies
+  reachable from touched runes and reports missing targets on those touched runes.
+  Discovering untouched incoming dependents after a target is tombstoned, and
+  checking parent/milestone references, remain tracked separately in rn-25l; a
+  full-store scan is not substituted for an affected-reference lookup.
 
 The text a resolution deletes, by the change that wrote it, is its
 *superseded* record (`merge::superseded`): read from the resolution alone,

@@ -1698,3 +1698,21 @@ fn hello_advertises_an_authority() {
     Peer::hello(&mut server, Some(&store_id(7))).unwrap();
     assert!(Peer::authority(&server));
 }
+
+#[test]
+fn dependency_warnings_are_optional_and_bounded_on_the_wire() {
+    let base =
+        serde_json::json!({"paths": [], "conflicts": [], "drafts_kept": [], "state": "state"});
+    let read = |reply: serde_json::Value| Wire::new(Cursor::new(frame(reply)), Vec::new()).put(&[]);
+    assert!(read(base.clone()).unwrap().dangling.is_empty());
+    let mut reply = base;
+    reply["dangling"] = serde_json::json!([["rn-a", "rn-missing"]]);
+    assert_eq!(
+        read(reply.clone()).unwrap().dangling,
+        vec![("rn-a".into(), "rn-missing".into())]
+    );
+    reply["dangling"] = serde_json::json!([["rn-a", 42]]);
+    assert!(read(reply.clone()).is_err());
+    reply["dangling"] = serde_json::json!(vec![["rn-a", "rn-missing"]; 10_001]);
+    assert!(read(reply).is_err());
+}

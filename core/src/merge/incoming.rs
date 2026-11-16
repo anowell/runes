@@ -201,13 +201,8 @@ pub fn after_apply(engine: &Engine, lock: &WriteLock, applied: &[ChangeHash]) ->
     Ok(out)
 }
 
-/// Settle, as the store's authority, the files an apply left in conflict
-/// ([`super::resolve_as_authority`]), then bring the working copy up to
-/// the resolutions as [`after_apply`] does. The marker is written before
-/// the first resolution is recorded, so a crash is finished by the next
-/// command that takes the write lock ([`repair`]). Returns the authority's
-/// report (resolutions, what they superseded, conflicts left, dangling
-/// references) and the files written.
+/// Resolve touched files and validate their dependencies as the authority.
+/// The apply marker makes resolution output recoverable after a crash.
 pub fn settle_as_authority(
     engine: &Engine,
     lock: &WriteLock,

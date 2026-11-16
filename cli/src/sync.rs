@@ -91,6 +91,8 @@ struct Report {
     drafts: Vec<String>,
     /// Signature problems in what was received.
     signatures: Vec<String>,
+    dangling: Vec<(String, String)>,
+    cycles: Vec<(String, String)>,
     /// Pulled changes not applied, with why (an amended change, and what
     /// depends on one).
     refused: Vec<String>,
@@ -128,6 +130,8 @@ impl Report {
             "authority": self.authority,
             "draftsKept": self.drafts,
             "signatureProblems": self.signatures,
+            "dependencyCycles": self.cycles.iter().map(|(id, target)| serde_json::json!({"id": id, "target": target})).collect::<Vec<_>>(),
+            "dangling": self.dangling.iter().map(|(id, target)| serde_json::json!({"id": id, "target": target})).collect::<Vec<_>>(),
             "refused": self.refused,
             "repaired": self.repaired,
             "merge": self.merge_json(),
@@ -190,6 +194,16 @@ impl Report {
         for problem in &self.signatures {
             println!("signature: {problem}");
         }
+        for (id, target) in &self.cycles {
+            println!("dependency cycle: {} -> {}", escape(id), escape(target));
+        }
+        for (id, target) in &self.dangling {
+            println!(
+                "dependency: {} refers to missing or deleted {} on the authority",
+                escape(id),
+                escape(target)
+            );
+        }
         for why in &self.refused {
             println!("not applied: {why}");
         }
@@ -204,7 +218,10 @@ impl Report {
     fn exit_code(&self) -> i32 {
         if let Some(e) = self.errors.first() {
             error_kind(e).1
-        } else if !self.conflicts.is_empty() && !self.awaiting {
+        } else if !self.cycles.is_empty()
+            || !self.dangling.is_empty()
+            || (!self.conflicts.is_empty() && !self.awaiting)
+        {
             EXIT_CONFLICTS
         } else {
             0
@@ -331,6 +348,12 @@ fn do_push(store: &Store, url: &str, remote: &str, init: bool, report: &mut Repo
     report.pushed += sent.len();
     report.signed += signed.len();
     report.conflicts.extend(labels(&put.conflicts));
+    report.dangling.extend(put.dangling);
+    report.dangling.sort();
+    report.dangling.dedup();
+    report.cycles.extend(put.cycles);
+    report.cycles.sort();
+    report.cycles.dedup();
     Ok(())
 }
 

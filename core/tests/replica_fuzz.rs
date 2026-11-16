@@ -55,6 +55,8 @@
 //!   stops starting trials once it is spent. Raise both for a soak.
 //! - `RUNES_FUZZ_REPLICAS`: 3 or 4; unset alternates.
 //! - `RUNES_FUZZ_STEPS`: operations and pulls per trial (default 40).
+//! - `RUNES_FUZZ_ESCALATED=1`: print each trial escalated to a person
+//!   (`=log`: with its operations).
 
 mod fuzz_classify;
 mod support_merge;
@@ -743,15 +745,10 @@ impl Trial {
                 merge::ResolutionKind::Authority => "authority_resolutions",
             });
         }
-        for res in &rep.resolutions {
-            if res.kind == merge::ResolutionKind::Authority
-                && testing::change_text(self.engine(r), res.change)
-                    .map_err(err("change text"))?
-                    .contains("resolve dep-cycle")
-            {
-                self.stat("dep_cycles_dropped");
-            }
-        }
+        *self
+            .stats
+            .entry("dependency_cycle_edges_reported")
+            .or_default() += rep.cycles.len() as u64;
         let superseded = rep.superseded.len() as u64;
         *self.stats.entry("superseded_texts").or_default() += superseded;
         for res in &rep.resolutions {
@@ -887,7 +884,10 @@ impl Trial {
                     merge::resolve_as_authority(e, &lock, &[PathBuf::from(&path)])
                         .map_err(err("authority resolve"))?
                 };
-                if left.is_quiet() && self.people_alone_marked(hub, &id)? {
+                if left.resolutions.is_empty()
+                    && left.conflicts.is_empty()
+                    && self.people_alone_marked(hub, &id)?
+                {
                     self.symptoms
                         .entry(id)
                         .or_default()
@@ -907,8 +907,11 @@ impl Trial {
                     let areas: Vec<String> = left
                         .conflicts
                         .iter()
-                        .map(|c| format!("{:?}", c.area))
+                        .map(|c| format!("{:?}: {}", c.area, c.reason))
                         .collect();
+                    if std::env::var("RUNES_FUZZ_ESCALATED").is_ok_and(|v| v == "log") {
+                        eprintln!("the hub's {path}:\n{text}");
+                    }
                     self.escalated = Some(areas.join(","));
                     return Err("escalated to a person".to_string());
                 }
@@ -1073,7 +1076,7 @@ impl Trial {
             }
             46..=52 => {
                 // With an authority, deps between the store's runes too, so
-                // cycles form (the hub drops the later edge).
+                // cycles form (the hub reports them without removing edges).
                 let v = if self.hub.is_some() {
                     self.rng.pick(&["rn-d1", "rn-d2", "rn-b0", "rn-b1"])
                 } else {
@@ -1485,6 +1488,32 @@ impl Trial {
         Ok(None)
     }
 
+    // Generated edits never add marker lines, so any recorded marker is a defect.
+    fn markers_recorded(&self) -> Res<Option<Failure>> {
+        let mut seen = BTreeSet::new();
+        for r in &self.rs {
+            for h in r.log() {
+                if !seen.insert(h) {
+                    continue;
+                }
+                let text = testing::change_text(&r.engine, h).map_err(err("change text"))?;
+                let bad = text.lines().find(|l| {
+                    ["+ >>>>>>>", "+ =======", "+ <<<<<<<"]
+                        .iter()
+                        .any(|p| l.starts_with(p))
+                });
+                if let Some(line) = bad {
+                    return Ok(Some(self.failure(
+                        FailureKind::MarkersRecorded,
+                        BTreeSet::new(),
+                        format!("change {h} records {line:?} as text"),
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Copy every replica (and the orders) to `dir`, to reduce a failure.
     fn dump(&self, dir: &str) {
         let d = PathBuf::from(dir).join(format!("0x{:x}", self.seed));
@@ -1759,6 +1788,9 @@ impl Trial {
                 detail,
             )));
         }
+        if let Some(f) = self.markers_recorded()? {
+            return Ok(Some(f));
+        }
         if let Some(f) = self.authority_touches_comments()? {
             return Ok(Some(f));
         }
@@ -1987,7 +2019,12 @@ fn trial(
             *e += v;
         }
     }
-    let failed = !matches!(res, Ok(None)) && t.escalated.is_none();
+    let failed = !matches!(res, Ok(None))
+        && (t
+            .escalated
+            .as_ref()
+            .is_none_or(|areas| areas.contains("Comments"))
+            || std::env::var("RUNES_FUZZ_ESCALATED").is_ok_and(|v| v == "log"));
     if failed {
         if let Ok(dir) = std::env::var("RUNES_FUZZ_DUMP") {
             t.dump(&dir);
@@ -1997,16 +2034,30 @@ fn trial(
         Ok(f) => Ok(f.map(|f| (f, t.log.clone()))),
         Err(_) if t.hub_drawn.is_some() => Ok(t.hub_drawn.take().map(|f| (f, t.log.clone()))),
         Err(_) if t.escalated.is_some() => {
-            // A person must resolve: counted, not a failure, unless an
-            // authority change touched a comment on the way.
+            // Prose may require a person; comment ordering must finish automatically.
             let areas = t.escalated.take().unwrap_or_default();
+            if std::env::var("RUNES_FUZZ_ESCALATED").is_ok() {
+                eprintln!("escalated: trial seed=0x{:x} ({areas})", t.seed);
+                if std::env::var("RUNES_FUZZ_ESCALATED").is_ok_and(|v| v == "log") {
+                    for l in &t.log {
+                        eprintln!("    {l}");
+                    }
+                }
+            }
             *stats.entry("escalated_to_person").or_default() += 1;
             if areas.contains("Comments") {
                 *stats.entry("escalated_comments").or_default() += 1;
             } else {
                 *stats.entry("escalated_prose").or_default() += 1;
             }
-            match t.authority_touches_comments() {
+            let found = t
+                .markers_recorded()
+                .and_then(|f| f.map_or_else(|| t.authority_touches_comments(), |f| Ok(Some(f))));
+            match found {
+                Ok(None) if areas.contains("Comments") => Err((
+                    format!("authority escalated comments: {areas}"),
+                    t.log.clone(),
+                )),
                 Ok(f) => Ok(f.map(|f| (f, t.log.clone()))),
                 Err(e) => Err((e, t.log.clone())),
             }
@@ -2087,6 +2138,26 @@ fn replica_fuzz_authority() {
     assert!(report.trials > 0);
     if let Err(e) = gate(&report, config.seed, &baseline()) {
         panic!("{e}");
+    }
+}
+
+#[test]
+fn authority_comment_and_stale_marker_regressions_converge() {
+    for seed in [
+        0xa0d0_0045,
+        0xa0d0_0147,
+        0xa0d1_00e1,
+        0xa0d2_0740,
+        0xa0d3_0528,
+    ] {
+        let mut stats = BTreeMap::new();
+        let outcome = trial(seed, 3 + (seed % 2) as usize, 40, false, true, &mut stats);
+        assert!(matches!(outcome, Ok(None)), "0x{seed:x}: {outcome:?}");
+        assert_eq!(
+            stats.get("escalated_to_person").copied().unwrap_or(0),
+            0,
+            "0x{seed:x}"
+        );
     }
 }
 

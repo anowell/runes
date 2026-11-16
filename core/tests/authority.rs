@@ -49,7 +49,11 @@ fn settled(hub: &Replica, clients: &[&Replica]) -> String {
         assert_eq!(c.read(PATH), text, "{} differs", c.name);
         assert_eq!(c.state(), hub.state());
     }
-    assert!(authority(hub).is_quiet());
+    let again = authority(hub);
+    assert!(
+        again.resolutions.is_empty() && again.conflicts.is_empty(),
+        "{again:?}"
+    );
     for h in hub.log() {
         if testing::change_text(&hub.engine, h)
             .unwrap()
@@ -646,49 +650,42 @@ fn authority_on(r: &Replica, paths: &[&str]) -> merge::Report {
 }
 
 #[test]
-fn dependency_cycle_drops_the_later_edge() {
-    for (x_at, y_at) in [(T0 + 10, T0 + 20), (T0 + 20, T0 + 10)] {
-        let hub = Replica::new("au-cycle", "hub");
-        hub.write(X, &plain("rn-x", ""), "origin", T0).unwrap();
-        hub.write(Y, &plain("rn-y", ""), "origin", T0).unwrap();
-        let (a, b) = (Replica::new("au-cycle", "a"), Replica::new("au-cycle", "b"));
-        a.pull(&hub, false);
-        b.pull(&hub, false);
-        a.write(X, &plain("rn-x", "  dep \"rn-y\"\n"), "alice", x_at)
-            .unwrap();
-        b.write(Y, &plain("rn-y", "  dep \"rn-x\"\n"), "bob", y_at)
-            .unwrap();
-        let mut reports = Vec::new();
-        for c in [&a, &b] {
-            hub.pull(c, false);
-            reports.push(authority_on(&hub, &[X, Y]));
-        }
-        for c in [&a, &b] {
-            c.pull(&hub, false);
-        }
-        let (x, y) = (hub.read(X), hub.read(Y));
-        // The later edge is dropped, the earlier kept.
-        assert_eq!(x.contains("dep \"rn-y\""), x_at < y_at, "{x}");
-        assert_eq!(y.contains("dep \"rn-x\""), y_at < x_at, "{y}");
-        assert!(reports.iter().any(|r| r
-            .resolutions
-            .iter()
-            .any(|res| res.kind == ResolutionKind::Authority)));
-        for c in [&a, &b] {
-            assert_eq!(c.read(X), x);
-            assert_eq!(c.read(Y), y);
-            assert_eq!(c.state(), hub.state());
-            let mut drops = 0;
-            for h in c.log() {
-                let t = testing::change_text(&c.engine, h).unwrap();
-                if t.contains("runes: resolve dep-cycle v1") {
-                    merge::verify(&c.engine, h).unwrap();
-                    drops += 1;
-                }
-            }
-            assert_eq!(drops, 1);
-        }
-        assert!(authority_on(&hub, &[X, Y]).resolutions.is_empty());
+fn clean_push_reports_dependency_cycles_without_removing_edges() {
+    let hub = Replica::new("au-cycle", "hub");
+    hub.write(X, &plain("rn-x", ""), "origin", T0).unwrap();
+    hub.write(Y, &plain("rn-y", ""), "origin", T0).unwrap();
+    let (a, b) = (Replica::new("au-cycle", "a"), Replica::new("au-cycle", "b"));
+    a.pull(&hub, false);
+    b.pull(&hub, false);
+    a.write(X, &plain("rn-x", "  dep \"rn-y\"\n"), "alice", T0 + 10)
+        .unwrap();
+    b.write(Y, &plain("rn-y", "  dep \"rn-x\"\n"), "bob", T0 + 20)
+        .unwrap();
+    let mut reports = Vec::new();
+    for c in [&a, &b] {
+        let mut server = runes_core::exchange::Server::new(&hub.root, false).with_authority(true);
+        reports.push(
+            runes_core::exchange::push(&c.engine, &mut server, "hub", None)
+                .unwrap()
+                .report,
+        );
+    }
+    assert!(reports[0].cycles.is_empty());
+    assert_eq!(
+        reports[1].cycles,
+        vec![
+            ("rn-x".into(), "rn-y".into()),
+            ("rn-y".into(), "rn-x".into())
+        ]
+    );
+    assert!(reports[1].conflicts.is_empty());
+    assert!(hub.read(X).contains("dep \"rn-y\""));
+    assert!(hub.read(Y).contains("dep \"rn-x\""));
+    for c in [&a, &b] {
+        c.pull(&hub, false);
+        assert_eq!(c.read(X), hub.read(X));
+        assert_eq!(c.read(Y), hub.read(Y));
+        assert_eq!(c.state(), hub.state());
     }
 }
 

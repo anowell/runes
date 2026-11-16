@@ -60,6 +60,10 @@ pub struct PutReport {
     pub drafts_kept: Vec<PathBuf>,
     /// Changes whose signature did not verify, and why.
     pub signatures: Vec<(ChangeHash, String)>,
+    /// Same-store dependency targets missing or tombstoned on the authority.
+    pub dangling: Vec<(String, String)>,
+    /// Dependency edges forming cycles on the authority.
+    pub cycles: Vec<(String, String)>,
     /// The receiver's state afterwards.
     pub state: String,
 }
@@ -469,23 +473,38 @@ impl Server {
                 receive_batch_with(engine, changes, &ctx, policy.as_ref())?
             }
         };
-        let conflicts = if self.authority && !out.conflicts.is_empty() {
+        let mut paths = out.applied.paths;
+        let mut drafts_kept = out.applied.drafts_kept;
+        let mut dangling = Vec::new();
+        let mut cycles = Vec::new();
+        let conflicts = if self.authority && !paths.is_empty() {
             let lock = engine.lock_write()?;
-            crate::merge::settle_as_authority(engine, &lock, &out.conflicts)?;
+            let (report, incoming) = crate::merge::settle_as_authority(engine, &lock, &paths)?;
+            dangling = report.dangling;
+            cycles = report.cycles;
+            paths.extend(incoming.written);
+            drafts_kept.extend(report.drafts_kept);
+            paths.sort();
+            paths.dedup();
+            drafts_kept.sort();
+            drafts_kept.dedup();
             drop(lock);
             let standing = engine.standing_conflicts()?;
-            out.conflicts
-                .into_iter()
+            paths
+                .iter()
                 .filter(|p| standing.contains(p))
+                .cloned()
                 .collect()
         } else {
             out.conflicts
         };
         Ok(PutReport {
             applied: out.applied.applied,
-            paths: out.applied.paths,
+            paths,
             conflicts,
-            drafts_kept: out.applied.drafts_kept,
+            drafts_kept,
+            dangling,
+            cycles,
             signatures: out.signatures,
             state: engine.channel_position()?.state,
         })
@@ -840,6 +859,8 @@ pub fn push(
         report.conflicts.extend(r.conflicts);
         report.drafts_kept.extend(r.drafts_kept);
         report.signatures.extend(r.signatures);
+        report.dangling.extend(r.dangling);
+        report.cycles.extend(r.cycles);
         report.state = their_state(r.state)?;
         batch.clear();
         Ok(())

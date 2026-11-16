@@ -129,7 +129,7 @@ Every request is `{"op": "<name>", ...}`; the first must be `hello`.
 | `log` | `from`, `limit` (≤ 10 000) | `hashes` (log order), `next`, `state` after the last listed, `done` | |
 | `lacks` | `hashes` (≤ 10 000) | `hashes` the server does not hold | |
 | `get` | `hashes` | `count` | `count` raw frames, the change files in order |
-| `put` | `hashes` | `applied`, `paths`, `conflicts`, `drafts_kept`, `signatures: [[hash, why]]`, `state` | (client sends one raw frame per hash before the reply) |
+| `put` | `hashes` | `applied`, `paths`, `conflicts`, `drafts_kept`, `signatures: [[hash, why]]`, optional `dangling: [[rune, target]]` and `cycles: [[rune, target]]`, `state` | (client sends one raw frame per hash before the reply) |
 | `bye` | | `ok` | the server closes |
 
 A store id is `<64 hex digits>.<epoch year>`. Replicas of one store share it
@@ -352,7 +352,7 @@ and for hand-edited fields under pulled field edits
 global `--json` they print one object (docs/schema.md, JSON output):
 `{"schema": 1, "store", "remote", "pulled", "pushed", "signed",
 "conflicts": [ids], "pending": [ids], "authority", "draftsKept": [ids],
-"signatureProblems", "refused", "repaired", "merge"}`, where `merge` is null when nothing was pulled, else
+"signatureProblems", "dangling": [{"id", "target"}], "dependencyCycles": [{"id", "target"}], "refused", "repaired", "merge"}`, where `merge` is null when nothing was pulled, else
 `{"merged", "draftKept", "resolutions", "conflicts": [{"area", "reason",
 "prompt"}]}` for the pull side;
 a failure adds `"error": {"code", "message"}` beside what did succeed, early

@@ -502,6 +502,8 @@ fn put_json(r: &PutReport) -> Value {
         "conflicts": paths_json(&r.conflicts),
         "drafts_kept": paths_json(&r.drafts_kept),
         "signatures": r.signatures.iter().map(|(h, why)| json!([h.to_string(), why])).collect::<Vec<_>>(),
+        "dangling": r.dangling,
+        "cycles": r.cycles,
         "state": r.state,
     })
 }
@@ -526,7 +528,27 @@ fn parse_put(v: &Value) -> Result<PutReport> {
                 .ok_or_else(|| Error::new("exchange: bad `signatures` from the peer"))?
         }
     };
+    let dependency_pairs = |key: &str| -> Result<Vec<(String, String)>> {
+        Ok(match v.get(key) {
+            None => Vec::new(),
+            Some(list) => list
+                .as_array()
+                .filter(|l| l.len() <= PAGE)
+                .and_then(|list| {
+                    list.iter()
+                        .map(|pair| {
+                            let id = pair.get(0)?.as_str().filter(|s| s.len() <= MAX_TEXT)?;
+                            let target = pair.get(1)?.as_str().filter(|s| s.len() <= MAX_TEXT)?;
+                            Some((id.to_string(), target.to_string()))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .ok_or_else(|| Error::new(format!("exchange: bad `{key}` from the peer")))?,
+        })
+    };
     Ok(PutReport {
+        dangling: dependency_pairs("dangling")?,
+        cycles: dependency_pairs("cycles")?,
         applied: match v.get("applied") {
             Some(_) => parse_hashes(v, "applied")?,
             None => Vec::new(),

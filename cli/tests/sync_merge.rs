@@ -1996,3 +1996,23 @@ fn after_a_whole_sync_what_the_authority_left_is_a_conflict() {
     assert_eq!(v["pending"], serde_json::json!([]), "{v}");
     assert!(v["conflicts"].to_string().contains("task.md"), "{v}");
 }
+
+#[test]
+fn authority_reports_missing_dependencies_after_a_clean_push() {
+    let (hub, ms, id) = network("sm-auth-dangling", 1);
+    make_authority(&hub);
+    ms[0].write(
+        &id,
+        "}\n---",
+        "  dep \"proj-missing\"\n  dep \"elsewhere:proj-external\"\n}\n---",
+        false,
+    );
+    let (code, report) = ms[0].sync();
+    assert_eq!(code, 3, "{report}");
+    assert_eq!(
+        report["dangling"],
+        serde_json::json!([{"id": id, "target": "proj-missing"}]),
+        "{report}"
+    );
+    assert!(hub.read(&id).contains("dep \"proj-missing\""));
+}
