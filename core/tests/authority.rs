@@ -399,6 +399,31 @@ fn an_earlier_prose_deletion_followed_by_a_comment_still_competes_with_an_edit()
 }
 
 #[test]
+fn a_comment_after_seeing_both_sides_does_not_resolve_their_prose_conflict() {
+    let (hub, a, b) = network("au-prefix-seen-delete", NO_COMMENTS);
+    let edited = NO_COMMENTS.replace("Paragraph one.", "Alice's edited paragraph.");
+    a.write(PATH, &edited, "alice", T0 + 10).unwrap();
+    let deleted = NO_COMMENTS.replace("Paragraph one.\n", "");
+    b.write(
+        PATH,
+        &first_comment(&deleted, "Bob comment"),
+        "bob",
+        T0 + 20,
+    )
+    .unwrap();
+    a.pull(&b, false);
+    a.edit(|text| comment(text, "Alice comment"), "alice", T0 + 30);
+    sync(&hub, &[&a, &b]);
+    prose_conflict(
+        &hub,
+        &[&a, &b],
+        &["Alice's edited paragraph.", "Alice comment", "Bob comment"],
+    );
+    assert_eq!(credited(&hub, "Alice comment"), "alice");
+    assert_eq!(credited(&hub, "Bob comment"), "bob");
+}
+
+#[test]
 fn a_prose_blank_line_deletion_is_not_proved_to_be_a_comment_append() {
     let (hub, a, b) = network("au-prefix-blank-delete", NO_COMMENTS);
     let edited = NO_COMMENTS.replace("Paragraph one.", "Alice's edited paragraph.");

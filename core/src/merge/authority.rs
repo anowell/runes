@@ -123,11 +123,9 @@ fn latest(view: &View, hist: &History, hs: &[Hash]) -> Result<Option<Hash>> {
     Ok(best)
 }
 
-/// Owners of the lines with text in `items[s..e]`, nested conflicts
-/// included.
-fn owners(view: &View, items: &[Item], s: usize, e: usize) -> Result<Vec<Hash>> {
+fn owners<'a>(view: &View, lines: impl Iterator<Item = &'a Line>) -> Result<Vec<Hash>> {
     let mut out = Vec::new();
-    for l in items[s..e].iter().filter_map(Item::line) {
+    for l in lines {
         if l.text.is_empty() {
             continue;
         }
@@ -305,7 +303,7 @@ fn order_conflict<'a>(
     let mut kept: Vec<(Role, usize, usize, Option<usize>)> = Vec::new();
     let mut best: Option<(usize, Option<Hash>)> = None;
     for (n, &(s, t)) in sides.iter().enumerate() {
-        let owners = owners(view, items, s, t)?;
+        let owners = owners(view, items[s..t].iter().filter_map(Item::line))?;
         let pos = owners
             .iter()
             .filter_map(|o| hist.index.get(o).copied())
@@ -602,7 +600,13 @@ fn noncompeting_prefix(
     let Some((start, stop)) = prefix else {
         return Ok(false);
     };
-    let owners = owners(view, items, start, stop)?;
+    let owners = owners(
+        view,
+        items[start..stop]
+            .iter()
+            .filter_map(Item::line)
+            .filter(|line| !line.text.trim().is_empty()),
+    )?;
     let Some(last) = latest(view, hist, &owners)?.and_then(|h| hist.index.get(&h).copied()) else {
         return Ok(false);
     };
