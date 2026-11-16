@@ -45,12 +45,32 @@ struct Prepared {
 
 impl Engine {
     /// Only independent content edits can be prepared against the same graph.
-    /// Preparation holds read guards; applying starts after both workers join.
+    /// Preparation holds read guards; applying starts after all workers join.
     pub(super) fn record_independent(
         &self,
         txn: &Txn,
         channel: &Channel,
         groups: &[(Vec<PathBuf>, ChangeMeta)],
+    ) -> Result<Option<Vec<Option<ChangeHash>>>> {
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        #[cfg(test)]
+        let workers = match std::env::var("RUNES_TEST_RECORD_WORKERS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            Some(0) => return Ok(None),
+            Some(n) => n.min(4),
+            None => workers,
+        };
+        self.record_independent_with_workers(txn, channel, groups, workers)
+    }
+
+    fn record_independent_with_workers(
+        &self,
+        txn: &Txn,
+        channel: &Channel,
+        groups: &[(Vec<PathBuf>, ChangeMeta)],
+        workers: usize,
     ) -> Result<Option<Vec<Option<ChangeHash>>>> {
         if groups.len() < 32 {
             return Ok(None);
@@ -158,14 +178,21 @@ impl Engine {
                 })
                 .collect()
         };
-        let middle = groups.len() / 2;
-        let (left, right) = std::thread::scope(|s| {
-            let left = s.spawn(|| prepare(0..middle));
-            let right = s.spawn(|| prepare(middle..groups.len()));
-            (left.join(), right.join())
+        let chunk = groups.len().div_ceil(workers);
+        let results = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..groups.len())
+                .step_by(chunk)
+                .map(|start| {
+                    let prepare = &prepare;
+                    s.spawn(move || prepare(start..(start + chunk).min(groups.len())))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join()).collect::<Vec<_>>()
         });
-        let mut prepared = left.map_err(|_| Error::new("record worker panicked"))??;
-        prepared.extend(right.map_err(|_| Error::new("record worker panicked"))??);
+        let mut prepared = Vec::with_capacity(groups.len());
+        for result in results {
+            prepared.extend(result.map_err(|_| Error::new("record worker panicked"))??);
+        }
         // A move, name conflict or graph resolution may couple otherwise distinct
         // files. Fall back before saving anything or changing the transaction.
         if prepared.iter().flatten().any(|p| {
@@ -190,14 +217,19 @@ impl Engine {
             }
             Ok(())
         };
-        let (left, right) = prepared.split_at_mut(middle);
-        let (left, right) = std::thread::scope(|s| {
-            let left = s.spawn(|| save(left));
-            let right = s.spawn(|| save(right));
-            (left.join(), right.join())
+        let results = std::thread::scope(|s| {
+            let handles: Vec<_> = prepared
+                .chunks_mut(chunk)
+                .map(|items| {
+                    let save = &save;
+                    s.spawn(move || save(items))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join()).collect::<Vec<_>>()
         });
-        left.map_err(|_| Error::new("save worker panicked"))??;
-        right.map_err(|_| Error::new("save worker panicked"))??;
+        for result in results {
+            result.map_err(|_| Error::new("save worker panicked"))??;
+        }
         crash_point("after-save");
         for (name, content) in wc.files.iter() {
             if fs::read(self.root.join(name))? != *content {

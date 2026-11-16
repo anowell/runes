@@ -2381,6 +2381,10 @@ fn crash_point(step: &str) {
         // SAFETY: sending a signal to this process.
         unsafe {
             libc::kill(libc::getpid(), libc::SIGKILL);
+            // Another thread may receive SIGKILL after this syscall returns.
+            loop {
+                std::thread::park();
+            }
         }
     }
 }

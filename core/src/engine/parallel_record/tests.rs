@@ -8,7 +8,9 @@ impl TempDir {
 }
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if !std::thread::panicking() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -47,7 +49,7 @@ fn fixture() -> (TempDir, Engine, Vec<(Vec<PathBuf>, ChangeMeta)>) {
 }
 
 fn groups() -> Vec<(Vec<PathBuf>, ChangeMeta)> {
-    (0..48)
+    (0..50)
         .map(|i| {
             let path = PathBuf::from(format!("rn/d{}/file{i}.md", i % 3));
             let mut meta =
@@ -61,37 +63,39 @@ fn groups() -> Vec<(Vec<PathBuf>, ChangeMeta)> {
 
 #[test]
 fn independent_records_match_serial_hashes_and_replay() {
-    let (_a, parallel, groups) = fixture();
-    let (_b, serial, _) = fixture();
-    let _lock = parallel.lock_write().unwrap();
-    let (txn, channel) = parallel.txn().unwrap();
-    let hashes = parallel
-        .record_independent(&txn, &channel, &groups)
-        .unwrap()
-        .expect("eligible edits");
-    txn.commit().unwrap();
-    let _serial_lock = serial.lock_write().unwrap();
-    let (txn, channel) = serial.txn().unwrap();
-    let wc = WorkingCopy::from_root(serial.root());
-    let expected: Vec<_> = groups
-        .iter()
-        .map(|(paths, meta)| {
-            serial
-                .record_group(&txn, &channel, &wc, paths, meta)
-                .unwrap()
-        })
-        .collect();
-    txn.commit().unwrap();
-    assert_eq!(
-        hashes, expected,
-        "headers, dependencies, extra_known and contents must all match"
-    );
-    for (paths, _) in &groups {
+    for workers in 1..=4 {
+        let (_a, parallel, groups) = fixture();
+        let (_b, serial, _) = fixture();
+        let _lock = parallel.lock_write().unwrap();
+        let (txn, channel) = parallel.txn().unwrap();
+        let hashes = parallel
+            .record_independent_with_workers(&txn, &channel, &groups, workers)
+            .unwrap()
+            .expect("eligible edits");
+        txn.commit().unwrap();
+        let _serial_lock = serial.lock_write().unwrap();
+        let (txn, channel) = serial.txn().unwrap();
+        let wc = WorkingCopy::from_root(serial.root());
+        let expected: Vec<_> = groups
+            .iter()
+            .map(|(paths, meta)| {
+                serial
+                    .record_group(&txn, &channel, &wc, paths, meta)
+                    .unwrap()
+            })
+            .collect();
+        txn.commit().unwrap();
         assert_eq!(
-            parallel.recorded_bytes(&paths[0]).unwrap(),
-            serial.recorded_bytes(&paths[0]).unwrap()
+            hashes, expected,
+            "headers, dependencies, extra_known and contents must all match"
         );
-        assert!(!parallel.is_modified(&paths[0]).unwrap());
+        for (paths, _) in &groups {
+            assert_eq!(
+                parallel.recorded_bytes(&paths[0]).unwrap(),
+                serial.recorded_bytes(&paths[0]).unwrap()
+            );
+            assert!(!parallel.is_modified(&paths[0]).unwrap());
+        }
     }
 }
 
@@ -122,28 +126,34 @@ fn repeated_file_and_new_file_use_serial_path_without_writes() {
 
 #[test]
 fn parallel_save_failure_leaves_the_entire_batch_as_drafts() {
-    let (_a, reference, groups) = fixture();
-    let (_b, engine, _) = fixture();
-    let hashes = reference
-        .record_each(&reference.lock_write().unwrap(), &groups)
-        .unwrap();
-    let hash = hashes[31].unwrap();
-    let blocked = engine.changes.filename(&hash.0);
-    fs::create_dir_all(&blocked).unwrap();
-    let before = engine.channel_position().unwrap();
-    let result = engine.record_each(&engine.lock_write().unwrap(), &groups);
-    assert!(result.is_err(), "saving over a directory must fail");
-    assert_eq!(engine.channel_position().unwrap(), before);
-    for (i, (paths, _)) in groups.iter().enumerate() {
-        assert_eq!(engine.is_modified(&paths[0]).unwrap(), i % 7 != 0);
+    for workers in 1..=4 {
+        let (_a, reference, groups) = fixture();
+        let (_b, engine, _) = fixture();
+        let hashes = reference
+            .record_each(&reference.lock_write().unwrap(), &groups)
+            .unwrap();
+        let hash = hashes[31].unwrap();
+        let blocked = engine.changes.filename(&hash.0);
+        fs::create_dir_all(&blocked).unwrap();
+        let before = engine.channel_position().unwrap();
+        let result = {
+            let _lock = engine.lock_write().unwrap();
+            let (txn, channel) = engine.txn().unwrap();
+            engine.record_independent_with_workers(&txn, &channel, &groups, workers)
+        };
+        assert!(result.is_err(), "saving over a directory must fail");
+        assert_eq!(engine.channel_position().unwrap(), before);
+        for (i, (paths, _)) in groups.iter().enumerate() {
+            assert_eq!(engine.is_modified(&paths[0]).unwrap(), i % 7 != 0);
+        }
+        fs::remove_dir(&blocked).unwrap();
+        assert_eq!(
+            engine
+                .record_each(&engine.lock_write().unwrap(), &groups)
+                .unwrap(),
+            hashes
+        );
     }
-    fs::remove_dir(&blocked).unwrap();
-    assert_eq!(
-        engine
-            .record_each(&engine.lock_write().unwrap(), &groups)
-            .unwrap(),
-        hashes
-    );
 }
 
 #[cfg(unix)]
@@ -188,55 +198,67 @@ fn record_crash_child() {
 #[cfg(unix)]
 #[test]
 fn process_kill_never_commits_a_partial_parallel_batch() {
-    use std::os::unix::process::ExitStatusExt;
-    for point in ["after-save", "after-apply", "before-commit", "after-commit"] {
-        let (dir, engine, groups) = fixture();
-        let before = engine.channel_position().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "engine::parallel_record::tests::record_crash_child",
-                "--nocapture",
-            ])
-            .env("RUNES_PARALLEL_CRASH_STORE", dir.path())
-            .env("RUNES_TEST_CRASH_AT", point)
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.signal(),
-            Some(9),
-            "{point}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let engine = Engine::open(dir.path()).unwrap();
-        let after = engine.channel_position().unwrap();
-        if point == "after-commit" {
-            assert_eq!(after.changes, before.changes + 41);
-        } else {
-            assert_eq!(after, before, "{point}");
-        }
-        for (i, (paths, _)) in groups.iter().enumerate() {
-            let changed = i % 7 != 0;
-            assert_eq!(
-                engine.is_modified(&paths[0]).unwrap(),
-                changed && point != "after-commit",
-                "{point}: {i}"
-            );
-            assert_eq!(
-                fs::read_to_string(dir.path().join(&paths[0]))
-                    .unwrap()
-                    .contains("changed"),
-                changed
-            );
-        }
-        if point != "after-commit" {
-            engine
-                .record_each(&engine.lock_write().unwrap(), &groups)
+    for workers in 0..=4 {
+        use std::os::unix::process::ExitStatusExt;
+        for point in ["after-save", "after-apply", "before-commit", "after-commit"] {
+            let (dir, engine, groups) = fixture();
+            let before = engine.channel_position().unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "engine::parallel_record::tests::record_crash_child",
+                    "--nocapture",
+                ])
+                .env("RUNES_PARALLEL_CRASH_STORE", dir.path())
+                .env("RUNES_TEST_CRASH_AT", point)
+                .env("RUNES_TEST_RECORD_WORKERS", workers.to_string())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
                 .unwrap();
+            let pid = child.id();
+            let output = child.wait_with_output().unwrap();
             assert_eq!(
-                engine.channel_position().unwrap().changes,
-                before.changes + 41
+                output.status.signal(),
+                Some(9),
+                "{point}: {}",
+                String::from_utf8_lossy(&output.stderr)
             );
+            let engine = Engine::open(dir.path()).unwrap();
+            let after = engine.channel_position().unwrap();
+            if point == "after-commit" {
+                assert_eq!(after.changes, before.changes + 42);
+            } else {
+                assert_eq!(
+                    after,
+                    before,
+                    "workers={workers}, point={point}, child={pid}, root={}",
+                    dir.path().display()
+                );
+            }
+            for (i, (paths, _)) in groups.iter().enumerate() {
+                let changed = i % 7 != 0;
+                assert_eq!(
+                    engine.is_modified(&paths[0]).unwrap(),
+                    changed && point != "after-commit",
+                    "{point}: {i}"
+                );
+                assert_eq!(
+                    fs::read_to_string(dir.path().join(&paths[0]))
+                        .unwrap()
+                        .contains("changed"),
+                    changed
+                );
+            }
+            if point != "after-commit" {
+                engine
+                    .record_each(&engine.lock_write().unwrap(), &groups)
+                    .unwrap();
+                assert_eq!(
+                    engine.channel_position().unwrap().changes,
+                    before.changes + 42
+                );
+            }
         }
     }
 }
