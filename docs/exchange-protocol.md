@@ -129,11 +129,14 @@ Every request is `{"op": "<name>", ...}`; the first must be `hello`.
 | `log` | `from`, `limit` (≤ 10 000) | `hashes` (log order), `next`, `state` after the last listed, `done` | |
 | `lacks` | `hashes` (≤ 10 000) | `hashes` the server does not hold | |
 | `get` | `hashes` | `count` | `count` raw frames, the change files in order |
-| `put` | `hashes` | `applied`, `paths`, `conflicts`, `drafts_kept`, `signatures: [[hash, why]]`, optional `dangling: [[rune, target]]`, `cycles: [[rune, target]]`, `conflict_details: [{path, id, area, reason, prompt}]`, `state` | (client sends one raw frame per hash before the reply) |
+| `put` | `hashes` | `applied`, `paths`, `conflicts`, `drafts_kept`, `signatures: [[hash, why]]`, optional `dangling: [[rune, target]]`, `cycles: [[rune, target]]`, `missing_references: [{id, kind, target}]`, `conflict_details: [{path, id, area, reason, prompt}]`, `state` | (client sends one raw frame per hash before the reply) |
 | `bye` | | `ok` | the server closes |
 
-An authority's `dangling` and `cycles` lists are current snapshots of observed
-issues (touched-source validation plus unresolved sources from earlier reports). Each batch
+An authority's `dangling`, `cycles`, and `missing_references` lists are current
+snapshots of observed issues. `dangling` retains dependency pairs;
+`missing_references` identifies `parent` (milestone-container placement) or
+`milestone` targets that are absent or deleted. Explicit foreign-store references
+are not checked. Each batch
 rechecks unresolved sources from earlier batches, so a target created later or a
 repaired cycle removes its earlier warning. `hello` also returns the snapshot in
 optional `domain`; no-op pushes still report standing domain conflicts. Missing
@@ -150,13 +153,24 @@ text is escaped for terminal display. A push leaving an acknowledged prose
 conflict returns exit 3 with details even without a pull; changes remain accepted
 on the hub. No-op sessions repeat standing conflicts until resolved.
 
-The authority persists unresolved source IDs and a validated channel checkpoint
-in `.pijul-runes/runes-domain.json`. Under the engine write lock, it reads only
-pending sources and file identities touched by changes since the checkpoint. A
-missing, damaged, or invalidated checkpoint rebuilds from the engine change feed
-(one header read per historical change), not a store-file scan. The checkpoint
-is written atomically after validation; a crash before the write replays the
-uncheckpointed changes on the next session.
+The authority keeps recorded references, file identities, unresolved source IDs
+and a validated channel checkpoint in `.pijul-runes/runes-domain.sqlite`. This is
+derived data; the earlier JSON pending-source cache is ignored. Rows come from the
+recorded graph, never from draft-influenced search rows or working files. Under the
+engine write lock, new feed identities update their rows and invalidate incoming
+references by both old and new rune ID. Removing or tombstoning a target therefore
+reports unchanged dependents too; renaming it preserves identity, and a new live
+target with the same ID clears the missing-target report.
+
+Warm validation reads only changed recorded files, then checks affected incoming
+references, pending sources and reachable dependency edges. A no-op with no pending
+issues reads no rune contents and writes no cache rows. Missing, damaged,
+version-mismatched or invalidated cache state rebuilds from the engine change feed
+(one header read per historical change and current recorded rune contents), not a
+store-file scan. Reference rows and checkpoint commit in one SQLite transaction;
+a crash cannot publish a checkpoint ahead of its reference data. The optional wire
+fields retain the existing bounded-list/frame limits; this is not a paginated
+unbounded conflict feed.
 
 A store id is `<64 hex digits>.<epoch year>`. Replicas of one store share it
 (their root change is a fixed function of it); a `hello` naming another id
@@ -378,7 +392,7 @@ and for hand-edited fields under pulled field edits
 global `--json` they print one object (docs/schema.md, JSON output):
 `{"schema": 1, "store", "remote", "pulled", "pushed", "signed",
 "conflicts": [ids], "pending": [ids], "authority", "draftsKept": [ids],
-"signatureProblems", "dangling": [{"id", "target"}], "dependencyCycles": [{"id", "target"}], "refused", "repaired", "merge"}`, where `merge` is null when nothing was pulled, else
+"signatureProblems", "dangling": [{"id", "target"}], "dependencyCycles": [{"id", "target"}], "missingReferences": [{"id", "kind", "target"}], "refused", "repaired", "merge"}`, where `merge` is null when nothing was pulled, else
 `{"merged", "draftKept", "resolutions", "conflicts": [{"area", "reason",
 "prompt"}]}` for the pull side;
 a failure adds `"error": {"code", "message"}` beside what did succeed, early

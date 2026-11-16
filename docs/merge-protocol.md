@@ -598,11 +598,14 @@ hash) unless said otherwise:
   `<store>:<id>` references are outside this store and are never checked.
   Push/sync, including a no-op after a new server session, reports standing
   domain conflicts with exit 3; it never silently removes a
-  reference to make the result valid. Validation currently walks dependencies
-  reachable from touched runes and reports missing targets on those touched runes.
-  Discovering untouched incoming dependents after a target is tombstoned, and
-  checking parent/milestone references, remain tracked separately in rn-25l; a
-  full-store scan is not substituted for an affected-reference lookup.
+  reference to make the result valid. A graph-derived reverse-reference index
+  finds untouched dependents when a target is removed or tombstoned; local drafts
+  cannot hide a recorded edge. The same validation checks `milestone` links and
+  the milestone-container parent implied by a rune's recorded path, reported as
+  typed `missing_references` (`missingReferences` in CLI JSON). Validation reads
+  changed recorded files and affected references, pending sources and reachable
+  dependency edges; it does not scan the store on each push. Rows and checkpoint
+  commit atomically in a rebuildable SQLite cache under the engine write lock.
 
 The text a resolution deletes, by the change that wrote it, is its
 *superseded* record (`merge::superseded`): read from the resolution alone,
@@ -639,8 +642,11 @@ there is no domain resolution change to rebuild.
 
 The authority signs nothing (its changes are rebuildable), uses draft protocol v1
 and remains opt-in. Only one authority per store is supported. Large-store cold
-rebuild cost of the derived domain cache and rn-25l's incoming-reference scope
-remain separate from the prose policy. Previously recorded engine exceptions
+rebuild cost of the derived domain cache remains separate from the prose policy.
+The `sync.authority-noop` benchmark warms that cache before timing and retains the
+existing no-op budgets: 14 ms at small, 50 ms at standard. Counted-work tests also
+check that one target change reads one recorded file and visits its incoming
+references, independent of unrelated store size. Previously recorded engine exceptions
 remain limitations; earlier draft-policy soak results apply only to their exact
 revisions, not automatically to this policy change.
 

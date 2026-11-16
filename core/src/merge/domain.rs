@@ -4,11 +4,14 @@
 use super::fields::{self, Field};
 use crate::engine::Engine;
 use crate::Result;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+mod cache;
 
 struct Decl {
-    deps: Vec<String>,
+    id: String,
+    refs: Vec<(String, String)>,
     deleted: bool,
 }
 
@@ -19,24 +22,32 @@ fn declared(text: &str) -> Option<Decl> {
     if lines.next()? != "---" {
         return None;
     }
-    fields::parse_root(lines.next()?)?;
-    let mut deps = Vec::new();
+    let (_, id) = fields::parse_root(lines.next()?)?;
+    let mut refs = Vec::new();
     let mut deleted = false;
     for l in lines {
         if l == "}" || l.starts_with(">>>>>>>") {
             break;
         }
         match fields::parse(l) {
-            Some(Field::Elems("dep", v)) => deps.extend(
+            Some(Field::Elems("dep", v)) => refs.extend(
                 v.into_iter()
                     .map(|d| d.trim_matches('"').to_string())
-                    .filter(|d| !crate::refs::is_foreign(d)),
+                    .filter(|d| !crate::refs::is_foreign(d))
+                    .map(|d| ("dep".into(), d)),
             ),
+            Some(Field::Single(k, v)) if k == "milestone" => {
+                if let Some(target) = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+                    if !crate::refs::is_foreign(target) {
+                        refs.push((k, target.into()));
+                    }
+                }
+            }
             Some(Field::Single(k, v)) if k == "deleted" && v == "#true" => deleted = true,
             _ => {}
         }
     }
-    Some(Decl { deps, deleted })
+    Some(Decl { id, refs, deleted })
 }
 
 /// The edges of `graph` that lie on a cycle (both ends in one strongly
@@ -120,122 +131,41 @@ fn cycle_edges(graph: &BTreeMap<String, Vec<String>>) -> Vec<(String, String)> {
     out
 }
 
+/// A missing or deleted same-store target of a structural reference.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MissingReference {
+    pub id: String,
+    pub kind: String,
+    pub target: String,
+}
+
 #[derive(Default)]
 pub(crate) struct Found {
     pub cycles: Vec<(String, String)>,
     pub dangling: Vec<(String, String)>,
+    pub missing_references: Vec<MissingReference>,
+}
+
+fn parent(path: &Path) -> Option<String> {
+    let mut dir = path.parent()?;
+    if path.file_name()? == crate::layout::MILESTONE_FILE {
+        dir = dir.parent()?;
+    }
+    crate::layout::path_id(&dir.join(crate::layout::MILESTONE_FILE))
 }
 
 pub(crate) fn check(engine: &Engine, paths: &[PathBuf]) -> Result<Found> {
-    let mut found = Found::default();
-    let root = engine.root().to_path_buf();
-    let path_of = |id: &str| -> Result<Option<PathBuf>> {
-        let Ok(found) = crate::layout::resolve(&root, id) else {
-            return Ok(None);
-        };
-        Ok(found.into_iter().next())
-    };
-    // The dependency graph reachable from the touched runes.
-    let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut at: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut deleted: BTreeSet<String> = BTreeSet::new();
-    let mut todo: Vec<(String, Option<PathBuf>)> = paths
-        .iter()
-        .filter_map(|p| crate::layout::path_id(p).map(|id| (id, Some(p.clone()))))
-        .collect();
-    let touched: BTreeSet<String> = todo.iter().map(|(id, _)| id.clone()).collect();
-    while let Some((id, path)) = todo.pop() {
-        if graph.contains_key(&id) || deleted.contains(&id) {
-            continue;
-        }
-        let path = match path {
-            Some(p) => Some(p),
-            None => path_of(&id)?,
-        };
-        let text = match &path {
-            Some(p) => engine.recorded_text(p)?,
-            None => None,
-        };
-        let Some(decl) = text.as_deref().and_then(declared) else {
-            graph.insert(id, Vec::new());
-            continue;
-        };
-        if decl.deleted {
-            deleted.insert(id);
-            continue;
-        }
-        for d in &decl.deps {
-            todo.push((d.clone(), None));
-        }
-        at.insert(id.clone(), path.expect("a rune read has a path"));
-        graph.insert(id, decl.deps);
-    }
-    for id in &touched {
-        for d in graph.get(id).into_iter().flatten() {
-            let missing = deleted.contains(d) || !at.contains_key(d);
-            if missing {
-                found.dangling.push((id.clone(), d.clone()));
-            }
-        }
-    }
-    found.dangling.sort();
-    found.dangling.dedup();
-    found.cycles = cycle_edges(&graph);
-    Ok(found)
-}
-
-#[derive(Default)]
-struct Checkpoint {
-    changes: u64,
-    state: String,
-    pending: BTreeSet<String>,
+    cache::check(engine, paths)
 }
 
 pub(crate) fn standing(engine: &Engine) -> Result<Found> {
-    let path = engine
-        .root()
-        .join(crate::engine::DOT_DIR)
-        .join("runes-domain.json");
-    let previous = std::fs::read(&path).ok();
-    let mut saved = previous
-        .as_deref()
-        .and_then(|bytes| {
-            let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-            Some(Checkpoint {
-                changes: v.get("changes")?.as_u64()?,
-                state: v.get("state")?.as_str()?.to_string(),
-                pending: serde_json::from_value(v.get("pending")?.clone()).ok()?,
-            })
-        })
-        .unwrap_or_default();
-    if saved.changes > 0 && !engine.has_state_at(&saved.state, saved.changes - 1)? {
-        saved = Checkpoint::default();
-    }
-    let feed = engine.changes_since(saved.changes)?;
-    let keys: BTreeSet<_> = feed.changes.iter().flat_map(|c| &c.files).collect();
-    let mut paths = BTreeSet::new();
-    for key in keys {
-        if let Some(path) = engine.path_of_key(key)? {
-            paths.insert(PathBuf::from(path));
-        }
-    }
-    for id in saved.pending {
-        paths.extend(crate::layout::resolve(engine.root(), &id)?);
-    }
-    let found = check(engine, &paths.into_iter().collect::<Vec<_>>())?;
-    let saved = Checkpoint {
-        changes: feed.position.changes,
-        state: feed.position.state,
-        pending: found
-            .dangling
-            .iter()
-            .chain(&found.cycles)
-            .map(|(id, _)| id.clone())
-            .collect(),
-    };
-    let encoded = serde_json::json!({"changes": saved.changes, "state": saved.state, "pending": saved.pending}).to_string();
-    if previous.as_deref() != Some(encoded.as_bytes()) {
-        crate::write_atomic(&path, encoded)?;
-    }
-    Ok(found)
+    check(engine, &[])
+}
+
+pub(crate) fn reads() -> usize {
+    cache::reads()
+}
+
+pub(crate) fn checks() -> usize {
+    cache::checks()
 }

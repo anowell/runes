@@ -49,6 +49,7 @@ pub const NAMES: &[&str] = &[
     "pull.500",
     "push.100",
     "sync.noop",
+    "sync.authority-noop",
     "clone",
 ];
 
@@ -105,6 +106,7 @@ enum Prep {
     DropCache,
     /// Make sure the store has remote `origin`, a replica of it (rn-esd).
     Mirror,
+    AuthorityMirror,
     /// Record this many new runes, one change each, in the mirror
     /// (`true`) or in the store (`false`), after making sure of the mirror.
     Add(usize, bool),
@@ -357,6 +359,10 @@ fn plan(name: &str, spec: &Spec) -> Plan {
             args: args(&["sync"]),
             prep: Prep::Mirror,
         },
+        "sync.authority-noop" => Plan::Run {
+            args: args(&["sync"]),
+            prep: Prep::AuthorityMirror,
+        },
         _ => Plan::Unsupported("unknown scenario"),
     }
 }
@@ -451,6 +457,20 @@ impl Bench {
                 set_rune_mtimes(&self.store, std::time::SystemTime::now()).map(|_| ())
             }
             Prep::Mirror => self.ensure_mirror(),
+            Prep::AuthorityMirror => {
+                self.ensure_mirror()?;
+                if round == 1 {
+                    fs::write(
+                        self.mirror()
+                            .join(runes_core::engine::DOT_DIR)
+                            .join(runes_core::exchange::AUTHORITY_MARKER),
+                        "",
+                    )
+                    .map_err(|e| e.to_string())?;
+                    self.runes(&["sync"])?;
+                }
+                Ok(())
+            }
             Prep::FreshClone => {
                 let source = self.clone_source();
                 if !source.exists() {

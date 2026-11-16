@@ -2068,3 +2068,23 @@ fn authority_reports_missing_dependencies_after_a_clean_push() {
         assert_eq!(fixed["dangling"], serde_json::json!([]));
     }
 }
+
+#[test]
+fn authority_reports_missing_milestones_on_push_and_noop() {
+    let (hub, ms, id) = network("sm-auth-milestone", 1);
+    make_authority(&hub);
+    ms[0].write(&id, "}\n---", "  milestone \"proj-missing\"\n}\n---", false);
+    let expected = serde_json::json!([{"id": id, "kind":"milestone", "target":"proj-missing"}]);
+    for _ in 0..2 {
+        let out = ms[0].run(&["push", "--store", "s", "--json"]);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(3), "{report}");
+        assert_eq!(report["missingReferences"], expected);
+    }
+    let out = ms[0].run(&["push", "--store", "s"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("milestone target proj-missing"));
+    assert!(hub.read(&id).contains("milestone \"proj-missing\""));
+    ms[0].write(&id, "  milestone \"proj-missing\"\n", "", false);
+    assert_eq!(ms[0].sync().0, 0);
+}

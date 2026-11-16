@@ -510,6 +510,7 @@ fn put_json(r: &PutReport) -> Value {
         "drafts_kept": paths_json(&r.drafts_kept),
         "signatures": r.signatures.iter().map(|(h, why)| json!([h.to_string(), why])).collect::<Vec<_>>(),
         "dangling": r.dangling,
+        "missing_references": r.missing_references.iter().map(|r| json!({"id":r.id,"kind":r.kind,"target":r.target})).collect::<Vec<_>>(),
         "cycles": r.cycles,
         "state": r.state,
     })
@@ -553,6 +554,35 @@ fn parse_put(v: &Value) -> Result<PutReport> {
                 .ok_or_else(|| Error::new(format!("exchange: bad `{key}` from the peer")))?,
         })
     };
+    let missing_references = match v.get("missing_references") {
+        None => Vec::new(),
+        Some(value) => {
+            let list = value
+                .as_array()
+                .filter(|l| l.len() <= PAGE)
+                .ok_or_else(|| Error::new("exchange: bad missing references from peer"))?;
+            let mut refs = Vec::with_capacity(list.len());
+            for item in list {
+                let text = |key: &str| {
+                    item.get(key)
+                        .and_then(Value::as_str)
+                        .filter(|s| s.len() <= MAX_TEXT)
+                        .map(str::to_owned)
+                        .ok_or_else(|| Error::new("exchange: bad missing reference from peer"))
+                };
+                let kind = text("kind")?;
+                if !matches!(kind.as_str(), "parent" | "milestone") {
+                    return Err(Error::new("exchange: bad reference kind from peer"));
+                }
+                refs.push(crate::merge::MissingReference {
+                    id: text("id")?,
+                    kind,
+                    target: text("target")?,
+                });
+            }
+            refs
+        }
+    };
     let conflict_details = match v.get("conflict_details").filter(|v| !v.is_null()) {
         None => None,
         Some(value) => {
@@ -592,6 +622,7 @@ fn parse_put(v: &Value) -> Result<PutReport> {
     };
     Ok(PutReport {
         conflict_details,
+        missing_references,
         dangling: dependency_pairs("dangling")?,
         cycles: dependency_pairs("cycles")?,
         applied: match v.get("applied") {

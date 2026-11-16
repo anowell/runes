@@ -49,6 +49,7 @@ use std::path::{Path, PathBuf};
 pub use authority::Superseded;
 pub use comments::comments_heading;
 pub(crate) use domain::standing as standing_domain;
+pub use domain::MissingReference;
 pub(crate) use incoming::{abandon_apply, begin_apply, refuse_if_amended};
 pub use incoming::{after_apply, apply_incoming, repair, settle_as_authority, Incoming};
 pub use save::{save, Base, Edit, Saved, DRAFT_AUTHOR};
@@ -347,6 +348,7 @@ pub struct Report {
     /// (rune id, dep target) where the target is deleted or not in the
     /// store: kept, reported (authority only).
     pub dangling: Vec<(String, String)>,
+    pub missing_references: Vec<MissingReference>,
     /// Dependency edges that form a cycle, preserved for resolution.
     pub cycles: Vec<(String, String)>,
 }
@@ -358,6 +360,7 @@ impl Report {
             && self.drafts_kept.is_empty()
             && self.duplicate_ids.is_empty()
             && self.dangling.is_empty()
+            && self.missing_references.is_empty()
             && self.cycles.is_empty()
     }
 }
@@ -410,6 +413,7 @@ fn resolve_with(
         let runes: Vec<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
         let found = domain::check(engine, &runes)?;
         report.dangling = found.dangling;
+        report.missing_references = found.missing_references;
         report.cycles = found.cycles;
     }
     for (path, before, after) in writes {

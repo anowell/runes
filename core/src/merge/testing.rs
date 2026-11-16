@@ -525,3 +525,13 @@ pub fn written_and_deleted(engine: &Engine, h: ChangeHash) -> Result<(Vec<String
     }
     Ok((written, deleted))
 }
+
+/// Recorded rune reads used to update the authority's reference index on this thread.
+pub fn domain_reads() -> usize {
+    super::domain::reads()
+}
+
+/// Indexed target checks made by authority domain validation on this thread.
+pub fn domain_reference_checks() -> usize {
+    super::domain::checks()
+}

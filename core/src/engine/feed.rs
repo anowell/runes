@@ -291,6 +291,32 @@ impl Engine {
         pc::fs::inode_filename(&*t, inode).map_err(|e| Error::new(format!("tree: {e}")))
     }
 
+    /// Files inside a tracked directory, bounded by that subtree rather than the store.
+    pub(crate) fn descendant_file_keys(&self, path: &std::path::Path) -> Result<Vec<String>> {
+        let (txn, _) = self.read_txn()?;
+        let t = txn.read();
+        let inode = match pc::fs::find_inode(&*t, &internal(path)?) {
+            Ok(inode) => inode,
+            Err(_) => return Ok(Vec::new()),
+        };
+        if !pc::fs::is_directory(&*t, inode).map_err(|e| Error::new(format!("tree: {e}")))? {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for item in pc::fs::iter_working_copy(&*t, inode) {
+            let (inode, _, dir) = item.map_err(|e| Error::new(format!("tree: {e}")))?;
+            if !dir {
+                if let Some(pos) = t
+                    .get_inodes(&inode, None)
+                    .map_err(|e| Error::new(format!("inodes: {e}")))?
+                {
+                    out.push(self.key_of_position(&*t, pos)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Every tracked file with its key, in one pass over the tree.
     pub fn file_keys(&self) -> Result<Vec<(String, String)>> {
         let (txn, _) = self.read_txn()?;
