@@ -39,7 +39,7 @@ use crate::{Error, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use scan::{Entry, Scanned};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -806,7 +806,7 @@ fn rebuild_in(conn: &Connection, engine: &Engine, root: &Path) -> Result<()> {
     // Reading the graph avoids trusting copied files' timestamps or contents.
     let snapshot = engine.recorded_snapshot()?;
     {
-        let mut ins = Inserter::new(conn)?;
+        let mut ins = Inserter::new(conn, None)?;
         scan::scan_stream(
             root,
             &rels,
@@ -876,16 +876,43 @@ fn touched(
     }
 }
 
+/// Search rows deferred within an ingest transaction. SQLite flushes its
+/// pending FTS index whenever rowids go backwards; alternating an old row's
+/// deletion and a newly allocated row's insertion would flush for every file.
+#[derive(Default)]
+struct FtsBatch(BTreeMap<i64, Option<(String, String)>>);
+
+impl FtsBatch {
+    fn flush(self, conn: &Connection) -> Result<()> {
+        let mut delete = conn.prepare_cached("DELETE FROM rune_fts WHERE rowid = ?1")?;
+        let mut insert =
+            conn.prepare_cached("INSERT INTO rune_fts (rowid, title, body) VALUES (?1, ?2, ?3)")?;
+        // FTS stores its own old content: it is still available even when the
+        // main row has gone. Clear every touched row before inserting its final
+        // value, including rowids reused or removed again during this ingest.
+        for rowid in self.0.keys() {
+            delete.execute([rowid])?;
+        }
+        for (rowid, text) in self.0 {
+            if let Some((title, body)) = text {
+                insert.execute(params![rowid, title, body])?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Inserter<'c> {
     conn: &'c Connection,
     row: rusqlite::CachedStatement<'c>,
     fts: rusqlite::CachedStatement<'c>,
     dep: rusqlite::CachedStatement<'c>,
     link: rusqlite::CachedStatement<'c>,
+    pending_fts: Option<&'c mut FtsBatch>,
 }
 
 impl<'c> Inserter<'c> {
-    fn new(conn: &'c Connection) -> Result<Self> {
+    fn new(conn: &'c Connection, pending_fts: Option<&'c mut FtsBatch>) -> Result<Self> {
         Ok(Inserter {
             conn,
             row: conn.prepare_cached(
@@ -897,6 +924,7 @@ impl<'c> Inserter<'c> {
             link: conn.prepare_cached(
                 "INSERT OR IGNORE INTO rune_links (rune, kind, target) VALUES (?1, ?2, ?3)",
             )?,
+            pending_fts,
         })
     }
 
@@ -945,7 +973,13 @@ impl<'c> Inserter<'c> {
         } else {
             e.title.as_str()
         };
-        self.fts.execute(params![rowid, fts_title, e.body])?;
+        if let Some(pending) = &mut self.pending_fts {
+            pending
+                .0
+                .insert(rowid, Some((fts_title.to_string(), e.body.clone())));
+        } else {
+            self.fts.execute(params![rowid, fts_title, e.body])?;
+        }
         for dep in &e.deps {
             self.dep.execute(params![rowid, dep])?;
         }
@@ -994,9 +1028,14 @@ fn old_rows(conn: &Connection, sql: &str, arg: &str) -> Result<Vec<OldRow>> {
 
 const OLD_COLS: &str = "SELECT rowid, id, path, vertex, recorded FROM runes";
 
-fn delete_row(conn: &Connection, rowid: i64) -> Result<()> {
+fn delete_row(conn: &Connection, rowid: i64, pending_fts: Option<&mut FtsBatch>) -> Result<()> {
+    if let Some(pending) = pending_fts {
+        pending.0.insert(rowid, None);
+    } else {
+        conn.prepare_cached("DELETE FROM rune_fts WHERE rowid = ?1")?
+            .execute([rowid])?;
+    }
     for sql in [
-        "DELETE FROM rune_fts WHERE rowid = ?1",
         "DELETE FROM rune_deps WHERE rune = ?1",
         "DELETE FROM rune_links WHERE rune = ?1",
         "DELETE FROM runes WHERE rowid = ?1",
@@ -1024,7 +1063,7 @@ fn ingest_path(
     rel: &str,
     rule: Recorded,
 ) -> Result<Vec<String>> {
-    ingest_scanned(conn, engine, root, rel, scan::scan(root, rel), rule)
+    ingest_scanned(conn, engine, root, rel, scan::scan(root, rel), rule, None)
 }
 
 /// [`ingest_path`] of a file already read (`None`: it is gone).
@@ -1035,6 +1074,7 @@ fn ingest_scanned(
     rel: &str,
     scanned: Option<Scanned>,
     rule: Recorded,
+    mut pending_fts: Option<&mut FtsBatch>,
 ) -> Result<Vec<String>> {
     let mut touched = Vec::new();
     let at_path = old_rows(conn, &format!("{OLD_COLS} WHERE path = ?1"), rel)?;
@@ -1043,7 +1083,7 @@ fn ingest_scanned(
     }
     let Some(s) = scanned else {
         for old in at_path {
-            delete_row(conn, old.rowid)?;
+            delete_row(conn, old.rowid, pending_fts.as_deref_mut())?;
             touched.push(old.id);
         }
         return Ok(touched);
@@ -1091,13 +1131,19 @@ fn ingest_scanned(
                 params![old.id, s.entry.id],
             )?;
         }
-        delete_row(conn, old.rowid)?;
+        delete_row(conn, old.rowid, pending_fts.as_deref_mut())?;
         touched.push(old.id.clone());
     }
     // An id that comes back is no longer an old name.
     conn.prepare_cached("DELETE FROM identities WHERE old_id = ?1")?
         .execute([&s.entry.id])?;
-    Inserter::new(conn)?.insert(&s, vertex.as_deref(), created, updated, recorded.as_deref())?;
+    Inserter::new(conn, pending_fts)?.insert(
+        &s,
+        vertex.as_deref(),
+        created,
+        updated,
+        recorded.as_deref(),
+    )?;
     touched.push(s.entry.id.clone());
     Ok(touched)
 }
@@ -1164,6 +1210,7 @@ fn ingest_feed(
     laps.lap("files and recorded read");
     let mut ids = Vec::new();
     let mut settled = BTreeSet::new();
+    let mut fts = FtsBatch::default();
     for rel in &present {
         ids.extend(match read.remove(rel) {
             Some((s, hash)) => {
@@ -1177,15 +1224,33 @@ fn ingest_feed(
                     rel,
                     Some(s),
                     Recorded::Read(hash.as_deref()),
+                    Some(&mut fts),
                 )?
             }
             // Gone since: drop its row.
-            None => ingest_path(conn, engine, root, rel, Recorded::Keep)?,
+            None => ingest_scanned(
+                conn,
+                engine,
+                root,
+                rel,
+                scan::scan(root, rel),
+                Recorded::Keep,
+                Some(&mut fts),
+            )?,
         });
     }
     for rel in gone {
-        ids.extend(ingest_path(conn, engine, root, rel, Recorded::Keep)?);
+        ids.extend(ingest_scanned(
+            conn,
+            engine,
+            root,
+            rel,
+            scan::scan(root, rel),
+            Recorded::Keep,
+            Some(&mut fts),
+        )?);
     }
+    fts.flush(conn)?;
     laps.lap("rows written");
     update_blocked(conn, &ids)?;
     laps.lap("blocked updated");
@@ -2278,6 +2343,85 @@ fn change_on(index: &Index, hash: &str) -> Result<Option<HistoryEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_search_handles_rowid_reuse_and_transaction_rollback() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let scanned = |word: &str| Scanned {
+            rel: "proj/aa--rune.md".into(),
+            stat: scan::Stat {
+                size: 1,
+                mtime_ns: 1,
+            },
+            hash: word.into(),
+            entry: scan::Entry {
+                id: "proj-aa".into(),
+                title: word.into(),
+                body: word.into(),
+                ..Default::default()
+            },
+        };
+        let original = Inserter::new(&conn, None)
+            .unwrap()
+            .insert(&scanned("originalword"), None, None, None, None)
+            .unwrap();
+        let matches = |db: &Connection, word: &str| -> i64 {
+            db.query_row(
+                "SELECT count(*) FROM rune_fts WHERE rune_fts MATCH ?1",
+                [word],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        // First abort after flushing; then commit the same sequence. This
+        // exercises real SQLite rowid allocation, including reuse of the max.
+        for commit in [false, true] {
+            let tx = conn.transaction().unwrap();
+            let mut pending = FtsBatch::default();
+            delete_row(&tx, original, Some(&mut pending)).unwrap();
+            let reused = Inserter::new(&tx, Some(&mut pending))
+                .unwrap()
+                .insert(&scanned("intermediateword"), None, None, None, None)
+                .unwrap();
+            assert_eq!(reused, original);
+            delete_row(&tx, reused, Some(&mut pending)).unwrap();
+            let final_row = Inserter::new(&tx, Some(&mut pending))
+                .unwrap()
+                .insert(&scanned("finalword"), None, None, None, None)
+                .unwrap();
+            assert_eq!(final_row, original);
+            let mut removed = scanned("removedword");
+            removed.rel = "proj/bb--removed.md".into();
+            removed.entry.id = "proj-bb".into();
+            let removed_row = Inserter::new(&tx, Some(&mut pending))
+                .unwrap()
+                .insert(&removed, None, None, None, None)
+                .unwrap();
+            delete_row(&tx, removed_row, Some(&mut pending)).unwrap();
+            pending.flush(&tx).unwrap();
+            for absent in ["originalword", "intermediateword", "removedword"] {
+                assert_eq!(matches(&tx, absent), 0);
+            }
+            assert_eq!(matches(&tx, "finalword"), 1);
+            if commit {
+                tx.commit().unwrap();
+            } else {
+                // A later constraint error must not expose the flushed search
+                // rows independently of the main rows/checkpoint transaction.
+                assert!(tx
+                    .execute("INSERT INTO runes(path) VALUES ('invalid')", [])
+                    .is_err());
+                drop(tx);
+            }
+            assert_eq!(matches(&conn, "originalword"), i64::from(!commit));
+            assert_eq!(matches(&conn, "finalword"), i64::from(commit));
+            let hash: String = conn
+                .query_row("SELECT hash FROM runes", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(hash, if commit { "finalword" } else { "originalword" });
+        }
+    }
 
     #[test]
     fn status_filter_matches_substates_of_a_core_state() {

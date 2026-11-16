@@ -306,6 +306,7 @@ fn dump(s: &S) -> Vec<String> {
         "SELECT vertex, seq FROM history ORDER BY vertex, seq",
         "SELECT r.path, d.dep_id FROM rune_deps d JOIN runes r ON r.rowid = d.rune ORDER BY 1, 2",
         "SELECT r.path, l.kind, l.target FROM rune_links l JOIN runes r ON r.rowid = l.rune ORDER BY 1, 2, 3",
+        "SELECT r.path, f.title, f.body FROM rune_fts f JOIN runes r ON r.rowid = f.rowid ORDER BY r.path",
         "SELECT old_id, new_id FROM identities ORDER BY 1",
     ] {
         let mut stmt = conn.prepare(sql).unwrap();
@@ -1357,6 +1358,93 @@ fn rebuild_and_catch_up_agree_on_times() {
     assert_eq!(incremental, dump(&s));
     let row = s.row(&[], &id).unwrap();
     assert!(row["created"].as_str() <= row["updated"].as_str(), "{row}");
+}
+
+#[test]
+fn catch_up_search_matches_rebuild_after_moves_duplicates_and_broken_text() {
+    let s = setup("idx-fts-batch");
+    let ids: Vec<_> = (0..4)
+        .map(|i| s.new_rune(&format!("obsoleteword{i}")))
+        .collect();
+    s.list(&["--all"]);
+    let paths: Vec<_> = ids
+        .iter()
+        .map(|id| s.file(id).strip_prefix(&s.path).unwrap().to_path_buf())
+        .collect();
+    let engine = s.engine();
+    let lock = engine.lock_write().unwrap();
+    fs::write(s.path.join(&paths[0]), format!(
+        "---\ntask \"{}\" {{\n  status \"wip\"\n  dep \"{}\"\n}}\n---\n\n# currentword\n\ncurrentbody\n", ids[0], ids[1]
+    )).unwrap();
+    let moved = paths[1].with_file_name(format!(
+        "{}--moved.md",
+        ids[1].strip_prefix("proj-").unwrap()
+    ));
+    engine.move_path(&lock, &paths[1], &moved).unwrap();
+    let text = fs::read_to_string(s.path.join(&moved))
+        .unwrap()
+        .replace("obsoleteword1", "movedword");
+    fs::write(s.path.join(&moved), text).unwrap();
+    fs::write(
+        s.path.join(&paths[2]),
+        "---\nbroken {\n---\n\nbrokentextword\n",
+    )
+    .unwrap();
+    fs::remove_file(s.path.join(&paths[3])).unwrap();
+    let duplicate = paths[0].with_file_name(format!(
+        "{}--duplicate.md",
+        ids[0].strip_prefix("proj-").unwrap()
+    ));
+    let text = fs::read_to_string(s.path.join(&paths[0]))
+        .unwrap()
+        .replace("currentword", "duplicateword");
+    fs::write(s.path.join(&duplicate), text).unwrap();
+    engine
+        .record(
+            &lock,
+            &[
+                paths[0].clone(),
+                moved,
+                paths[2].clone(),
+                paths[3].clone(),
+                duplicate,
+            ],
+            &ChangeMeta::new("mixed cache catch-up", Author::new("Other", "o@x")),
+        )
+        .unwrap()
+        .unwrap();
+    drop(lock);
+    drop(engine);
+    s.list(&["--all"]);
+    let incremental = dump(&s);
+    let search_count = |word: &str| -> i64 {
+        s.db()
+            .query_row(
+                "SELECT count(*) FROM rune_fts WHERE rune_fts MATCH ?1",
+                [word],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    for word in [
+        "obsoleteword0",
+        "obsoleteword1",
+        "obsoleteword2",
+        "obsoleteword3",
+    ] {
+        assert_eq!(search_count(word), 0, "old token {word} survived");
+    }
+    for word in [
+        "currentword",
+        "movedword",
+        "brokentextword",
+        "duplicateword",
+    ] {
+        assert_eq!(search_count(word), 1, "new token {word} missing");
+    }
+    s.remove_index();
+    s.list(&["--all"]);
+    assert_eq!(incremental, dump(&s));
 }
 
 /// M5, a documented limit: a same-size edit that keeps the file's mtime
