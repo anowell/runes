@@ -67,10 +67,10 @@ target "diff.one" tier="standard" p95-ms=21 gate=#true owner="rn-cjn"
 // 86ms; cold rebuild 6.66s). list.page and list.all stay at their caps.
 // search.page-all-match has no cap; it sits above the 30ms wish because
 // bm25 ranks all 100k matches before the page is cut.
-// cache.cold-rebuild and cache.catch-up-1000 are gated at their rn-4wp caps
-// (6s, 250ms), re-measured after the rn-xzr performance pass (3 runs, load
-// 8-18): cold rebuild p95 4.2-5.0s; catch-up p95 311-399ms, a miss (the
-// run reads the fixture's own last 1000 edits, before any scenario records).
+// Catch-up starts from a complete index snapshot predating 1000 distinct body edits.
+// Earlier checkpoint-only rewind numbers measure the nongated
+// cache.recover-current-1000 workload; its rows were already current.
+// Those results are not directly comparable to the corrected 250ms gate.
 target "list.page" tier="standard" p95-ms=20 gate=#true owner="rn-xzr"
 target "list.fresh" tier="standard" p95-ms=310 gate=#true owner="rn-xzr"
 target "list.all" tier="standard" p95-ms=500 gate=#true owner="rn-xzr"

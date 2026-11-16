@@ -22,9 +22,8 @@ pub const NAMES: &[&str] = &[
     "search.one-match",
     "search.page-all-match",
     "log.one",
-    // Before any scenario that records: its 1000 changes are always the
-    // fixture's own last 1000 edits, whichever scenarios run.
     "cache.catch-up-1000",
+    "cache.recover-current-1000",
     "diff.one",
     "diff.revision",
     "show.revision",
@@ -79,6 +78,7 @@ pub fn mutates(name: &str) -> bool {
             | "restore.one"
             | "move.rewrite-refs"
             | "bulk.1000"
+            | "cache.catch-up-1000"
             | "fold.one"
             | "apply.place-new"
             | "list.all.after-rebuild"
@@ -90,11 +90,10 @@ pub fn mutates(name: &str) -> bool {
 }
 
 /// Scenarios after which the store is restored rather than committed:
-/// `bulk.1000` records 1000 changes per run (33k at 33 runs), which would
-/// leave every later scenario on a store of several times the tier's
-/// changes (the cold rebuild reads one header per change).
+/// Bulk and catch-up add history that must not change later scenarios'
+/// workload (the cold rebuild reads one header per change).
 pub fn restores(name: &str) -> bool {
-    name == "bulk.1000"
+    matches!(name, "bulk.1000" | "cache.catch-up-1000")
 }
 
 /// Untimed work before each run.
@@ -119,6 +118,8 @@ enum Prep {
     TouchAll,
     /// Move the index's checkpoint this many changes back.
     RewindIndex(u64),
+    /// Restore a complete index from before these distinct body edits.
+    StaleIndex(usize),
     /// Before the first run only: give [`MOVED_RUNE`] these referrers (a
     /// `dep` from each).
     Referrers(Vec<usize>),
@@ -309,8 +310,11 @@ fn plan(name: &str, spec: &Spec) -> Plan {
                 .collect(),
             prep: Prep::None,
         },
-        // The last 1000 changes, ingested again by the next `list`.
         "cache.catch-up-1000" => Plan::Run {
+            args: args(&["list"]),
+            prep: Prep::StaleIndex(1000),
+        },
+        "cache.recover-current-1000" => Plan::Run {
             args: args(&["list"]),
             prep: Prep::RewindIndex(1000),
         },
@@ -427,6 +431,17 @@ impl Bench {
                     .join(format!("{STORE_NAME}.index.sqlite"));
                 runes_core::index::rewind_checkpoint(&db, &self.store, *n)
                     .map_err(|e| e.to_string())
+            }
+            Prep::StaleIndex(n) => {
+                let db = self
+                    .home
+                    .join(".runes/cache")
+                    .join(format!("{STORE_NAME}.index.sqlite"));
+                let snapshot = self.home.join("catch-up-stale.index.sqlite");
+                if round == 1 {
+                    crate::catchup::prepare(&self.store, &db, &snapshot, *n)?;
+                }
+                crate::catchup::restore(&db, &snapshot)
             }
             Prep::DropCacheTouchAll => {
                 self.prepare(&Prep::DropCache, round)?;

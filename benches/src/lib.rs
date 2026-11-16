@@ -6,6 +6,7 @@
 //! `<target>/bench-results/latest.json`, and exits non-zero if a gated
 //! target in `benches/targets.kdl` misses.
 
+pub mod catchup;
 pub mod fixture;
 pub mod incoming;
 pub mod merge;
