@@ -107,7 +107,7 @@ struct Report {
     /// The remote said it is its store's authority.
     authority: bool,
     remote_conflicts: Vec<Conflict>,
-    remote_confirmed: bool,
+    remote_paths: Vec<PathBuf>,
     /// What stands in conflict here waits for the authority (reported as
     /// `pending`): the remote is the authority and this exchange did not
     /// complete both ways. After a whole sync the authority holds every
@@ -351,8 +351,8 @@ fn do_push(store: &Store, url: &str, remote: &str, init: bool, report: &mut Repo
     report.authority |= peer.authority();
     report.pushed += sent.len();
     report.signed += signed.len();
-    report.remote_confirmed |= !put.conflicts.is_empty();
-    report.conflicts.extend(labels(&put.conflicts));
+    report.remote_paths = put.conflicts;
+    report.conflicts.extend(labels(&report.remote_paths));
     report.remote_conflicts = put.conflict_details.unwrap_or_default();
     report.dangling.extend(put.dangling);
     report.dangling.sort();
@@ -430,7 +430,7 @@ fn exchange_with(
         // Under an authority, a prompt to resolve by hand is shown only for
         // what still stands (it settled the rest).
         report.awaiting = report.authority
-            && !report.remote_confirmed
+            && report.remote_paths.is_empty()
             && !(direction == Direction::Both && report.errors.is_empty());
         if report.authority {
             report
@@ -438,6 +438,8 @@ fn exchange_with(
                 .retain(|c| standing.contains(&c.path));
         }
     }
+    // A local rename or apply-order drawing can omit a conflict the authority confirmed.
+    report.conflicts.extend(labels(&report.remote_paths));
     report
         .remote_conflicts
         .retain(|c| !report.merge_conflicts.contains(c));

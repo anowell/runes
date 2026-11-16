@@ -61,17 +61,100 @@ impl Section {
     }
 }
 
-/// Where the comment section starts: the heading line, at depth 0.
+type LineKey = (Vertex<ChangeId>, pc::pristine::ChangePosition);
+
+#[derive(Default)]
+pub(crate) struct Regions {
+    pub comments: std::collections::HashSet<LineKey>,
+    pub headings: std::collections::HashSet<LineKey>,
+}
+
+impl Regions {
+    pub fn read(items: &[Item]) -> Self {
+        let mut states = vec![Section::default()];
+        let mut stack: Vec<(Vec<Section>, Vec<Section>)> = Vec::new();
+        let mut lines = std::collections::HashMap::<LineKey, (bool, bool)>::new();
+        for item in items {
+            match item {
+                Item::Begin(kind) => {
+                    // A deletion conflict may omit its fence or heading entirely.
+                    let absent = if *kind == ZOMBIE {
+                        states.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    stack.push((states.clone(), absent));
+                }
+                Item::Next => {
+                    if let Some((before, ends)) = stack.last_mut() {
+                        ends.extend(states.iter().copied());
+                        states = before.clone();
+                    }
+                }
+                Item::End => {
+                    if let Some((_, mut ends)) = stack.pop() {
+                        ends.extend(states);
+                        states = Vec::new();
+                        for end in ends {
+                            if !states.contains(&end) {
+                                states.push(end);
+                            }
+                        }
+                    }
+                }
+                Item::Line(line) => {
+                    let heading = states
+                        .iter_mut()
+                        .fold(true, |all, state| state.push(&line.text) && all);
+                    let comment = states.iter().all(|s| s.started);
+                    let entry = lines.entry((line.v, line.start)).or_insert((true, true));
+                    entry.0 &= comment;
+                    entry.1 &= heading;
+                }
+            }
+        }
+        let mut regions = Self::default();
+        for (key, (comment, heading)) in lines {
+            if comment {
+                regions.comments.insert(key);
+            }
+            if heading {
+                regions.headings.insert(key);
+            }
+        }
+        // Only blanks contiguous with a real heading in its original vertex are separators.
+        for (at, item) in items.iter().enumerate() {
+            let Item::Line(heading) = item else {
+                continue;
+            };
+            if !regions.headings.contains(&(heading.v, heading.start)) {
+                continue;
+            }
+            let mut start = heading.start;
+            for item in items[..at].iter().rev() {
+                let Item::Line(line) = item else {
+                    break;
+                };
+                if line.v != heading.v || line.end != start || !line.text.trim().is_empty() {
+                    break;
+                }
+                regions.comments.insert((line.v, line.start));
+                start = line.start;
+            }
+        }
+        regions
+    }
+}
+
+/// A shared heading must be outside code fences in every possible preceding side.
 pub(crate) fn heading(items: &[Item]) -> Option<usize> {
-    let top: Vec<(usize, &str)> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, it)| match it {
-            Item::Line(l) if l.depth == 0 => Some((i, l.text.as_str())),
-            _ => None,
-        })
-        .collect();
-    comments_heading(top.iter().map(|(_, t)| *t)).map(|k| top[k].0)
+    let regions = Regions::read(items);
+    items.iter().enumerate().find_map(|(i, item)| match item {
+        Item::Line(line) if line.depth == 0 && regions.headings.contains(&(line.v, line.start)) => {
+            Some(i)
+        }
+        _ => None,
+    })
 }
 
 type V = Vertex<ChangeId>;

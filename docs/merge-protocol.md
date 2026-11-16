@@ -565,6 +565,12 @@ hash) unless said otherwise:
   Heading recognition uses the same exact level-2, outside-code-fence rules as
   `runes comment`, separately in every conflict branch. A mixed prose/comment
   span remains unresolved; no join crosses it and no prose prefix is discarded.
+  A narrow exception preserves a single noncompeting prose prefix before first
+  comments: every human change outside that prefix's causal history must contain
+  no deletions and only currently visible comment insertions. Only blank lines
+  contiguous with the real heading in its original vertex count as separators;
+  arbitrary prose whitespace is not ignored. Nested prefix conflicts or an
+  exclusive earlier deletion fail this proof and remain reported.
 - **Causal order across comment sides** takes precedence over grouping a side:
   a comment appended while a first-comment conflict awaits the hub may depend on
   both sides, although the renderer puts it inside only one. Kept vertices are

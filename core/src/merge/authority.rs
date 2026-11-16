@@ -2,7 +2,7 @@
 //! conflicts by the history ladder. Concurrent prose stays for a person to resolve.
 
 use super::build::{self, Built, Outcome};
-use super::comments::HEADING;
+use super::comments::{Regions, HEADING};
 use super::fields;
 use super::graph::{b32, cp, e, Item, Line, View, ZOMBIE};
 use super::history::{FileRef, History};
@@ -183,72 +183,6 @@ fn delete_all<'a>(items: &'a [Item], s: usize, e: usize, plan: &mut Plan<'a>) {
     );
 }
 
-type LineKey = (Vertex<ChangeId>, pc::pristine::ChangePosition);
-
-#[derive(Default)]
-struct Regions {
-    comments: std::collections::HashSet<LineKey>,
-    headings: std::collections::HashSet<LineKey>,
-}
-
-impl Regions {
-    fn read(items: &[Item]) -> Self {
-        use super::comments::Section;
-        let mut states = vec![Section::default()];
-        let mut stack: Vec<(Vec<Section>, Vec<Section>)> = Vec::new();
-        let mut lines = std::collections::HashMap::<LineKey, (bool, bool)>::new();
-        for item in items {
-            match item {
-                Item::Begin(kind) => {
-                    // A deletion conflict may omit its fence or heading entirely.
-                    let absent = if *kind == ZOMBIE {
-                        states.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    stack.push((states.clone(), absent));
-                }
-                Item::Next => {
-                    if let Some((before, ends)) = stack.last_mut() {
-                        ends.extend(states.iter().copied());
-                        states = before.clone();
-                    }
-                }
-                Item::End => {
-                    if let Some((_, mut ends)) = stack.pop() {
-                        ends.extend(states);
-                        states = Vec::new();
-                        for end in ends {
-                            if !states.contains(&end) {
-                                states.push(end);
-                            }
-                        }
-                    }
-                }
-                Item::Line(line) => {
-                    let heading = states
-                        .iter_mut()
-                        .fold(true, |all, state| state.push(&line.text) && all);
-                    let comment = states.iter().all(|s| s.started);
-                    let entry = lines.entry((line.v, line.start)).or_insert((true, true));
-                    entry.0 &= comment;
-                    entry.1 &= heading;
-                }
-            }
-        }
-        let mut regions = Self::default();
-        for (key, (comment, heading)) in lines {
-            if comment {
-                regions.comments.insert(key);
-            }
-            if heading {
-                regions.headings.insert(key);
-            }
-        }
-        regions
-    }
-}
-
 /// What stays of a conflict.
 #[derive(Default)]
 struct Settled<'a> {
@@ -415,9 +349,26 @@ fn order_conflict<'a>(
     }
     // Each kept piece: its item range and the text before it.
     let mut pieces: Vec<(usize, usize, &str)> = Vec::new();
+    let prefix = kept.iter().find_map(|&(_, _, n, heading)| {
+        let heading = heading?;
+        let (start, _) = sides[n];
+        items[start..heading]
+            .iter()
+            .filter_map(Item::line)
+            .any(|l| !l.text.trim().is_empty())
+            .then_some((n, start, heading))
+    });
+    if let Some((_, start, heading)) = prefix {
+        pieces.push((start, heading, ""));
+    }
     let mut headed = 0;
     for &(role, _, n, h) in &kept {
-        let (s, t) = sides[n];
+        let (mut s, t) = sides[n];
+        if let Some((owner, _, heading)) = prefix {
+            if owner == n {
+                s = heading;
+            }
+        }
         match (role, h) {
             (Role::Headed, Some(h)) if headed > 0 => {
                 plan.delete
@@ -616,9 +567,77 @@ fn only_comments(regions: &Regions, items: &[Item]) -> bool {
     lines
         .iter()
         .any(|line| regions.comments.contains(&(line.v, line.start)))
-        && lines.iter().all(|line| {
-            line.text.trim().is_empty() || regions.comments.contains(&(line.v, line.start))
-        })
+        && lines
+            .iter()
+            .all(|line| line.text.is_empty() || regions.comments.contains(&(line.v, line.start)))
+}
+
+// A comment append can keep the old paragraph anchor alive without editing prose.
+// Every change outside the prefix's causal history must be only visible comment insertions.
+fn noncompeting_prefix(
+    view: &View,
+    hist: &History,
+    items: &[Item],
+    b: usize,
+    end: usize,
+    regions: &Regions,
+) -> Result<bool> {
+    let mut prefix = None;
+    for (start, stop) in sides(items, b, end) {
+        let Some(heading) = (start..stop).find(
+            |&i| matches!(&items[i], Item::Line(l) if regions.headings.contains(&(l.v, l.start))),
+        ) else {
+            return Ok(false);
+        };
+        if !only_comments(regions, &items[heading..stop]) {
+            return Ok(false);
+        }
+        if items[start..heading]
+            .iter()
+            .filter_map(Item::line)
+            .any(|l| !l.text.trim().is_empty())
+        {
+            if prefix.is_some()
+                || items[start..heading]
+                    .iter()
+                    .any(|it| matches!(it, Item::Begin(_) | Item::Next))
+            {
+                return Ok(false);
+            }
+            prefix = Some((start, heading));
+        }
+    }
+    let Some((start, stop)) = prefix else {
+        return Ok(false);
+    };
+    let owners = owners(view, items, start, stop)?;
+    let Some(last) = latest(view, hist, &owners)?.and_then(|h| hist.index.get(&h).copied()) else {
+        return Ok(false);
+    };
+    if owners.iter().any(|h| {
+        hist.index
+            .get(h)
+            .is_none_or(|&i| i != last && !super::history::bit(&hist.closure[last], i))
+    }) {
+        return Ok(false);
+    }
+    let mut comments = std::collections::HashSet::new();
+    for line in items.iter().filter_map(Item::line) {
+        if regions.comments.contains(&(line.v, line.start)) {
+            if let Some(owner) = view.ext(line.v.change)? {
+                comments.insert((owner, line.start.0.as_u64()));
+            }
+        }
+    }
+    Ok(hist.nodes.iter().enumerate().all(|(i, node)| {
+        node.runes
+            || i == last
+            || super::history::bit(&hist.closure[last], i)
+            || (node.del.is_empty()
+                && node.ins.iter().all(|(owner, pos, text)| {
+                    text.is_empty() || comments.contains(&(*owner, *pos))
+                }))
+    }))
 }
 
 /// Build the authority resolution of the file, if it has a conflict
@@ -649,7 +668,10 @@ pub(crate) fn build(
             continue;
         }
         // Mixed title/body or comment-heading/prose spans must retain every prose side.
-        if pure_title(items, fence, b, e) || only_comments(&plan.regions, &items[b..=e]) {
+        if pure_title(items, fence, b, e)
+            || only_comments(&plan.regions, &items[b..=e])
+            || noncompeting_prefix(view, hist, items, b, e, &plan.regions)?
+        {
             kept.last_mut()
                 .expect("a region")
                 .extend(settle(view, hist, items, b, e, &mut plan)?.lines);

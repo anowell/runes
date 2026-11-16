@@ -1842,11 +1842,21 @@ impl Trial {
             );
             let forbidden =
                 |t: &str| has_markers(t) && (!self.reported_prose || markers_outside_prose(t));
-            if a != b || b.values().any(|t| forbidden(t)) {
+            let same = |left: &str, right: &str| {
+                left == right || (self.reported_prose && canonical(left) == canonical(right))
+            };
+            if a.len() != b.len()
+                || a.iter()
+                    .any(|(p, t)| b.get(p).is_none_or(|other| !same(t, other)))
+                || b.values().any(|t| forbidden(t))
+            {
                 let files: BTreeSet<String> = a
                     .keys()
                     .chain(b.keys())
-                    .filter(|k| a.get(*k) != b.get(*k) || b.get(*k).is_some_and(|t| forbidden(t)))
+                    .filter(|k| match (a.get(*k), b.get(*k)) {
+                        (Some(left), Some(right)) => !same(left, right) || forbidden(right),
+                        _ => true,
+                    })
                     .map(|k| file_key(k))
                     .collect();
                 let detail = files
@@ -2172,7 +2182,7 @@ fn authority_comment_and_stale_marker_regressions_converge() {
         let outcome = trial(seed, 3 + (seed % 2) as usize, 40, false, true, &mut stats);
         assert!(matches!(outcome, Ok(None)), "0x{seed:x}: {outcome:?}");
         assert_eq!(
-            stats.get("escalated_to_person").copied().unwrap_or(0),
+            stats.get("escalated_comments").copied().unwrap_or(0),
             0,
             "0x{seed:x}"
         );

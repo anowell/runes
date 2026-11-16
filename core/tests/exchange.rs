@@ -1868,3 +1868,29 @@ fn authority_prose_details_survive_wire_and_noop_sessions() {
     assert_eq!(noop.report.conflict_details, Some(details));
     assert!(hub.read(&path).contains("Alice's body.") && hub.read(&path).contains("Bob's body."));
 }
+
+#[test]
+fn authority_conflict_details_are_optional_and_bounded() {
+    let base =
+        serde_json::json!({"paths": [], "conflicts": [], "drafts_kept": [], "state": "state"});
+    let read = |reply: serde_json::Value| Wire::new(Cursor::new(frame(reply)), Vec::new()).put(&[]);
+    assert!(read(base.clone()).unwrap().conflict_details.is_none());
+    let mut reply = base;
+    reply["conflict_details"] = serde_json::json!([]);
+    assert_eq!(
+        read(reply.clone()).unwrap().conflict_details,
+        Some(Vec::new())
+    );
+    let detail = serde_json::json!({"path": "rn/x.md", "id": "rn-x", "area": "prose", "reason": "prose conflict", "prompt": "resolve"});
+    reply["conflict_details"] = serde_json::json!([detail.clone()]);
+    assert_eq!(
+        read(reply.clone()).unwrap().conflict_details.unwrap()[0]
+            .id
+            .as_deref(),
+        Some("rn-x")
+    );
+    reply["conflict_details"][0]["area"] = serde_json::json!("unknown");
+    assert!(read(reply.clone()).is_err());
+    reply["conflict_details"] = serde_json::json!(vec![detail; wire::PAGE + 1]);
+    assert!(read(reply).is_err());
+}

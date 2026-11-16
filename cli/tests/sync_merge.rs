@@ -21,6 +21,8 @@ use std::process::Output;
 #[path = "../../core/tests/fuzz_classify/mod.rs"]
 mod fuzz_classify;
 mod support;
+#[path = "../../core/tests/support_merge/mod.rs"]
+mod support_merge;
 
 use fuzz_classify::{classify, Failure, FailureKind, Symptom};
 use runes_core::engine::Engine;
@@ -1894,14 +1896,49 @@ fn authority_later_push_preserves_prose_and_reports_recorded_authors() {
     );
     let reports = sync_until_quiet(&ms, &[1, 0]);
     assert!(reports.iter().all(|(_, code, _)| *code == 3), "{reports:?}");
-    assert_converged(&hub, &ms);
     for machine in &ms {
+        assert_eq!(
+            support_merge::canonical(&machine.read(&id)),
+            support_merge::canonical(&hub.read(&id))
+        );
         let before = machine.changes();
         let (code, report) = machine.sync();
         assert_eq!(code, 3, "{report}");
         assert!(!moved(&report), "{report}");
         assert_eq!(machine.changes(), before);
+        let prompts = report["merge"]["conflicts"].to_string();
+        assert!(
+            prompts.contains(&ms[0].user) && prompts.contains(&ms[1].user),
+            "{report}"
+        );
     }
+    let resolved: String = ms[0]
+        .read(&id)
+        .lines()
+        .filter(|line| {
+            !line.starts_with(">>>>>>>")
+                && !line.starts_with("=======")
+                && !line.starts_with("<<<<<<<")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(ms[0].file(&id), resolved).unwrap();
+    ms[0].ok(&["commit", &format!("s:{id}"), "-m", "resolve both plans"]);
+    sync_until_quiet(&ms, &[0, 1]);
+    assert_converged(&hub, &ms);
+    assert_second_sync_is_noop(&ms);
+    let fresh = Machine::new("sm-auth-prose", "fresh");
+    fresh.ok(&[
+        "store",
+        "clone",
+        hub.store().to_str().unwrap(),
+        "--name",
+        "s",
+        "--path",
+        fresh.store().to_str().unwrap(),
+        "--default",
+    ]);
+    assert_eq!(fresh.read(&id), hub.read(&id));
 }
 
 #[test]
@@ -1947,7 +1984,12 @@ fn awaiting_hub_a_pulled_conflict_is_pending_and_the_rune_stays_editable() {
     assert_eq!(v["pending"], serde_json::json!([]), "{v}");
     let reports = sync_until_quiet(&ms, &[1, 0]);
     assert!(reports.iter().all(|(_, code, _)| *code == 3), "{reports:?}");
-    assert_converged(&hub, &ms);
+    for machine in &ms {
+        assert_eq!(
+            support_merge::canonical(&machine.read(&id)),
+            support_merge::canonical(&hub.read(&id))
+        );
+    }
     let text = ms[0].read(&id);
     assert!(has_markers(&text), "{text}");
     for expected in ["# Renamed", "meanwhile", "The plan is A.", "The plan is B."] {
