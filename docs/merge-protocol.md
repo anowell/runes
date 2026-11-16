@@ -639,7 +639,8 @@ Shown:
 result in both push orders; concurrent titles; two first comments, also
 with a later comment; edit against delete; a resolution racing client
 edits settles the next round; the rn-c3w bug 1–3 shapes settle through
-the hub; dependency cycles reported with every edge kept; dangling reference kept),
+the hub; dependency cycles and dangling references reported with all reference
+edges preserved, including clean pushes and standing no-op/new-server sessions),
 `cli/tests/sync_merge.rs` (`authority_hub_settles_a_prose_conflict_within_one_sync`,
 `awaiting_hub_a_pulled_conflict_is_pending_and_the_rune_stays_editable`,
 `without_an_authority_a_prose_conflict_still_exits_3`),
@@ -647,16 +648,18 @@ the hub; dependency cycles reported with every edge kept; dangling reference kep
 fuzz's authority topology (`RUNES_FUZZ_TOPOLOGY=authority`,
 `replica_fuzz_authority`: replica 0 is the hub, clients sync only with it,
 keep editing runes that await the hub (fields, title, prose, comments,
-markers kept) and never resolve by hand; the hub must be clean after
-every push; at the end a new clone of the hub, every change in the hub's
-order, equals it byte for byte with no conflict, and every comment line
-is credited to the change that wrote it).
+markers kept) and never resolve by hand; unexpected comment escalation fails.
+A reported prose escalation stops simulated edits and drains deliveries, then
+replicas and fresh clones must agree on bytes, state and conflict reports.
+Preserved dependency cycles are checked against the report. Every retained
+comment line must keep its original credit).
 
 Decided: the authority signs nothing (its changes are rebuildable); the
 protocol stays v1 with new kinds; one authority per store, never checked.
 
-Not shown: the cost of the dangling scan on a large store; two
-authorities (they would conflict again); a client choosing its own side
+Not shown: large-store cold rebuild cost of the derived domain-report cache;
+untouched incoming references after target removal and parent/milestone validation
+(rn-25l); two authorities (they would conflict again); a client choosing its own side
 to show while awaiting the hub (it shows the conflict as drawn).
 
 ## Versions
