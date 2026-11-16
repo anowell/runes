@@ -2088,3 +2088,48 @@ fn authority_reports_missing_milestones_on_push_and_noop() {
     ms[0].write(&id, "  milestone \"proj-missing\"\n", "", false);
     assert_eq!(ms[0].sync().0, 0);
 }
+
+#[test]
+fn authority_pull_reports_duplicate_draft_id_even_while_awaiting_hub() {
+    let (hub, clients, base_id) = network("sm-duplicate-draft", 1);
+    make_authority(&hub);
+    let client = &clients[0];
+    let base = client.file(&base_id);
+    let dir = base.strip_prefix(client.store()).unwrap().parent().unwrap();
+    let ours = dir.join("collision--ours.md");
+    let theirs = dir.join("collision--theirs.md");
+    let text = |title: &str| {
+        format!("---\ntask \"proj-collision\" {{\n  status \"todo\"\n}}\n---\n\n# {title}\n")
+    };
+    fs::write(client.store().join(&ours), text("Our draft")).unwrap();
+    fs::write(hub.store().join(&theirs), text("Their recorded rune")).unwrap();
+    {
+        use runes_core::engine::{Author, ChangeMeta};
+        let engine = Engine::open(&hub.store()).unwrap();
+        let lock = engine.lock_write().unwrap();
+        engine
+            .record(
+                &lock,
+                std::slice::from_ref(&theirs),
+                &ChangeMeta::new("new rune", Author::new("them", "them@x")),
+            )
+            .unwrap();
+    }
+    let out = client.run(&["pull", "--store", "s", "--json"]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(3), "{report}");
+    assert_eq!(
+        report["duplicateIds"],
+        serde_json::json!([{
+            "id":"proj-collision", "paths":[client.store().join(&ours), client.store().join(&theirs)]
+        }])
+    );
+    assert_eq!(
+        fs::read_to_string(client.store().join(&ours)).unwrap(),
+        text("Our draft")
+    );
+    assert_eq!(
+        fs::read_to_string(client.store().join(&theirs)).unwrap(),
+        text("Their recorded rune")
+    );
+}

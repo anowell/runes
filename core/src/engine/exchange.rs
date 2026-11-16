@@ -1265,6 +1265,8 @@ impl Engine {
         // unrecorded), new and moved files placed. It drops the marker
         // `begin_apply` wrote.
         let mut merge = crate::merge::after_apply(self, lock, &applied)?;
+        merge.report.duplicate_ids =
+            crate::merge::duplicate_ids(self, paths.iter().map(Path::new))?;
         // The refused changes' files go: the channel does not hold them.
         for (h, _) in &refused {
             self.remove_change_file(*h);
