@@ -346,11 +346,8 @@ fn restore_roundtrip_and_diff_between_changes() {
     assert_eq!(e.resolve_change(prefix).unwrap(), c2);
 }
 
-/// `files_at` reads several points in one pass (a revision's diff: just
-/// before and just after it) and agrees with `file_at` at each, near (a
-/// rewind) and far back (a replay).
 #[test]
-fn files_at_agrees_with_file_at() {
+fn files_at_reads_before_and_after_without_changing_recorded_state() {
     let s = TempStore::new("files-at");
     let e = Engine::init(&s.root).unwrap();
     let lock = e.lock_write().unwrap();
@@ -369,12 +366,13 @@ fn files_at_agrees_with_file_at() {
         let both = e
             .files_at(&p("rn/a.md"), &[(hashes[n], false), (hashes[n], true)])
             .unwrap();
-        let before = e.file_at(&p("rn/a.md"), hashes[n], false).unwrap();
-        let after = e.file_at(&p("rn/a.md"), hashes[n], true).unwrap();
-        assert_eq!(both, vec![before, after], "change {n}");
+        let before = n
+            .checked_sub(1)
+            .map(|previous| rune("rn-a", &format!("v{previous}")));
         assert_eq!(
-            both[1].as_deref(),
-            Some(&rune("rn-a", &format!("v{n}"))[..])
+            both,
+            vec![before, Some(rune("rn-a", &format!("v{n}")))],
+            "change {n}"
         );
     }
     assert_eq!(
@@ -383,12 +381,6 @@ fn files_at_agrees_with_file_at() {
     );
 }
 
-/// `changed_paths` keeps the stats of the files it found clean (rn-ghj,
-/// `commit.store-100`; the speed is the benchmark's claim). What this
-/// shows is that keeping them hides no edit: pijul-core's stat is the
-/// later of mtime and ctime, so an edit is found even with its mtime set
-/// back to the cached one, and a file found changed is not cached, so it
-/// stays changed until it is recorded.
 #[test]
 fn changed_paths_keeps_clean_stats_and_still_finds_edits() {
     let s = TempStore::new("stat-cache");
@@ -412,16 +404,13 @@ fn changed_paths_keeps_clean_stats_and_still_finds_edits() {
             .set_modified(old)
             .unwrap();
     };
-    // Content kept, stat moved (a copy, a touch): clean, and cached.
     set_mtime("rn/a.md");
     set_mtime("rn/b.md");
     assert!(e.changed_paths().unwrap().is_empty());
     assert!(e.changed_paths().unwrap().is_empty());
-    // An edit of the same size, its mtime put back: still found.
     s.write("rn/a.md", &rune("rn-a", "BODY"));
     set_mtime("rn/a.md");
     assert_eq!(e.changed_paths().unwrap(), vec![p("rn/a.md")]);
-    // Found again: a changed file's stat is not kept.
     assert_eq!(e.changed_paths().unwrap(), vec![p("rn/a.md")]);
     s.write("rn/b.md", &rune("rn-b", "edited body"));
     assert_eq!(e.changed_paths().unwrap(), vec![p("rn/a.md"), p("rn/b.md")]);

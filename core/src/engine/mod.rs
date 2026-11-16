@@ -1114,9 +1114,7 @@ impl Engine {
                 continue;
             }
             let disk = fs::read(&full)?;
-            // Without a line opening a conflict block (`merge::marker_blocks`
-            // starts each at `>>>>>>>`) there is nothing to refuse or
-            // relabel, and the channel's rendering is not read.
+            // Avoid rendering clean files just to check conflict-marker labels.
             if !disk
                 .split(|c| *c == b'\n')
                 .any(|l| l.starts_with(b">>>>>>>"))
@@ -1352,10 +1350,7 @@ impl Engine {
 
     /// Paths the working copy changed, found by a full record that is not
     /// kept (stat cache first, then content). Deleted tracked files count.
-    /// The stats of the tracked files the scan found to match the pristine
-    /// are kept in the stat cache, so the next scan reads only files whose
-    /// stat moved since (without it, every scan after a copy or a touch of
-    /// the store read and diffed every file again).
+    /// Retains clean-file stats so later scans do not rediff files after a touch.
     /// pijul-core's record needs a mutable transaction (`RecordBuilder::record`
     /// takes `T: ChannelMutTxnT`, record.rs:465), so this holds the
     /// pristine's writer lock for a scan of the whole store: callers are
@@ -1407,9 +1402,7 @@ impl Engine {
         }
         // Dropped without commit: nothing of this record is kept.
         drop(txn);
-        // Only the clean files' stats, in a transaction of their own: their
-        // inodes are in the committed tree (a file this scan began to track
-        // is never clean: its record adds it).
+        // Clean-file stats refer to inodes that survived the discarded transaction.
         if stats.iter().any(|(_, _, clean)| *clean) {
             let (txn, _) = self.txn()?;
             e!(
@@ -1933,9 +1926,7 @@ impl Engine {
         Ok(self.files_at(path, &[(change, inclusive)])?.pop().flatten())
     }
 
-    /// [`Engine::file_at`] at several points, `(change, inclusive)`, in one
-    /// pass over the file's history: a change's diff reads the text before
-    /// and after it for the cost of one read.
+    /// Read several `(change, inclusive)` points in one history pass.
     pub fn files_at(
         &self,
         path: &Path,

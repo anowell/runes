@@ -514,8 +514,7 @@ pub fn recorded_reads() -> usize {
 
 static FILE_INGESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// How many rune files' rows this process wrote from the file on disk
-/// (test hook: a recorded edit's file is ingested once).
+/// Rune files ingested from disk in this process (test hook).
 pub fn file_ingests() -> usize {
     FILE_INGESTS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1206,11 +1205,8 @@ fn rel_string(rel: &Path) -> String {
 /// store-relative paths. `updated` is `Some` when they were just recorded
 /// (their content is the recorded content), `None` for a draft save.
 ///
-/// A path the catch-up just ingested, its file found to hold what the
-/// channel outputs, is not read again: a re-ingest would make the same row
-/// (a bulk edit's 1000 runes were read twice). A file that differs from
-/// the output (a conflict drawn otherwise than on disk) is re-ingested as
-/// recorded now, as before.
+/// Catch-up already refreshed files matching the channel; only other paths
+/// need a second ingest (including conflicts rendered differently on disk).
 pub fn refresh(store: &Store, paths: &[PathBuf], updated: Option<i64>) -> Result<()> {
     healing(store, || {
         let (index, ingested) = get_caught_up(store)?;
