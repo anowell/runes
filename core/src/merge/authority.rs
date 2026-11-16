@@ -68,6 +68,7 @@ type Insert = (
 /// What to do to the drawn file.
 #[derive(Default)]
 struct Plan<'a> {
+    cyclic: bool,
     delete: Vec<&'a Line>,
     /// Lines deleted by some change and kept: their deleted edges are
     /// made alive again (Pijul's own resurrection), so each line keeps its
@@ -202,11 +203,7 @@ fn deleters_and_keepers(view: &View, v: Vertex<ChangeId>) -> Result<(Vec<Hash>, 
     Ok((del, keep))
 }
 
-/// Whether an authority resolution already settled this file from every
-/// person's change it now holds (they are all among its dependencies or
-/// the changes it knew) and a conflict still stands: settling in place
-/// did not take, and building again would build the same. The file is
-/// escalated to a person; no line is ever written again.
+/// Retrying prose resolution without new human changes cannot choose a new winner.
 fn in_place_failed(view: &View, hist: &History) -> Result<bool> {
     for (i, n) in hist.nodes.iter().enumerate() {
         if !n.runes || !n.message.starts_with("runes: resolve authority ") {
@@ -461,15 +458,7 @@ enum Role {
     Comment,
 }
 
-/// An order (or cycle) conflict. Of the text sides, the latest by the
-/// ladder stays and the others are deleted. Sides holding the comment
-/// heading (first comments made concurrently) and sides holding comments
-/// all stay, after the text, in history order; each headed side after the
-/// first loses its lines up to and including the heading and is joined to
-/// the previous side by a `---` rule. Sides are joined in place by empty
-/// vertices; when a kept side holds a conflict itself (a line deleted
-/// concurrently, where Pijul refuses a join) the whole conflict is written
-/// again instead.
+/// Keep the winning prose side and every comment, preserving original vertices.
 fn order_conflict<'a>(
     view: &View,
     hist: &History,
@@ -539,31 +528,162 @@ fn order_conflict<'a>(
         }
         headed += usize::from(role == Role::Headed);
     }
-    // Each piece settled in place (nested conflicts by the same rules),
-    // then joined to the previous one by an empty vertex, or by the rule
-    // between two first comments, from the last line kept to the first.
-    let mut out = Settled::default();
-    let mut prev: Option<&Line> = None;
+    let mut lines = Vec::new();
+    let mut separators = std::collections::HashMap::new();
     for &(s, t, sep) in &pieces {
         let mut piece = Settled::default();
         walk(view, hist, items, s, t, false, plan, &mut piece)?;
-        out.kept.push_str(sep);
-        out.kept.push_str(&piece.kept);
-        let real = |l: &&&Line| !l.v.change.is_root();
-        let first = piece.lines.iter().find(real).copied();
-        let last = piece.lines.iter().rev().find(real).copied();
-        out.lines.extend(piece.lines);
-        let Some(first) = first else { continue };
-        if let Some(p) = prev {
-            plan.insert.push((
-                end_pos(view, p)?,
-                Some(start_pos(view, first)?),
-                sep.to_string(),
-            ));
+        if let Some(first) = piece.lines.iter().find(|l| !l.v.change.is_root()) {
+            if !sep.is_empty() {
+                separators.insert((first.v, first.start), sep);
+            }
         }
-        prev = last;
+        lines.extend(piece.lines.into_iter().filter(|l| !l.v.change.is_root()));
+    }
+    let Some((lines, children)) = causal_lines(view, lines)? else {
+        plan.cyclic = true;
+        return Ok(Settled::default());
+    };
+    let deleted: std::collections::HashSet<_> = plan.delete.iter().map(|l| l.v).collect();
+    let mut out = Settled::default();
+    let mut prev: Option<&Line> = None;
+    for line in lines {
+        let sep = separators.get(&(line.v, line.start)).copied().unwrap_or("");
+        if let Some(p) = prev {
+            let connected = if p.v == line.v {
+                p.end == line.start
+            } else {
+                reaches(&children, p.v, line.v, &deleted)
+            };
+            if !sep.is_empty() || !connected {
+                plan.insert.push((
+                    end_pos(view, p)?,
+                    Some(start_pos(view, line)?),
+                    sep.to_string(),
+                ));
+            }
+        }
+        out.kept.push_str(sep);
+        out.kept.push_str(&line.text);
+        out.lines.push(line);
+        prev = Some(line);
     }
     Ok(out)
+}
+
+type Children = std::collections::HashMap<Vertex<ChangeId>, Vec<Vertex<ChangeId>>>;
+
+fn reaches(
+    children: &Children,
+    from: Vertex<ChangeId>,
+    to: Vertex<ChangeId>,
+    deleted: &std::collections::HashSet<Vertex<ChangeId>>,
+) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![from];
+    while let Some(v) = stack.pop() {
+        if v != from && deleted.contains(&v) {
+            continue;
+        }
+        if v == to {
+            return true;
+        }
+        if seen.insert(v) {
+            stack.extend(children.get(&v).into_iter().flatten().copied());
+        }
+    }
+    false
+}
+
+// Rendered sides can overlap causally: an append after seeing both first
+// comments may be drawn in only one side. Joining whole sides would form a cycle.
+fn causal_lines<'a>(
+    view: &View,
+    lines: Vec<&'a Line>,
+) -> Result<Option<(Vec<&'a Line>, Children)>> {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    let mut vertices = Vec::new();
+    let mut grouped: HashMap<_, Vec<&Line>> = HashMap::new();
+    for line in lines {
+        if !grouped.contains_key(&line.v) {
+            vertices.push(line.v);
+        }
+        grouped.entry(line.v).or_default().push(line);
+    }
+    let positions: HashMap<_, _> = vertices.iter().enumerate().map(|(i, v)| (*v, i)).collect();
+    let mut children = Children::new();
+    {
+        let t = view.txn.read();
+        let ch = view.channel.read();
+        let graph = t.graph(&*ch);
+        let mut stack = vertices.clone();
+        while let Some(v) = stack.pop() {
+            if children.contains_key(&v) {
+                continue;
+            }
+            let mut next = Vec::new();
+            for edge in e!(
+                "graph",
+                pc::pristine::iter_adjacent(&*t, graph, v, EdgeFlags::empty(), EdgeFlags::all())
+            )? {
+                let edge = e!("graph", edge)?;
+                if edge
+                    .flag()
+                    .intersects(EdgeFlags::PARENT | EdgeFlags::DELETED)
+                {
+                    continue;
+                }
+                let dest = *e!("graph", t.find_block(graph, edge.dest()))?;
+                if !dest.change.is_root() {
+                    next.push(dest);
+                    stack.push(dest);
+                }
+            }
+            children.insert(v, next);
+        }
+    }
+    let mut edges = vec![BTreeSet::new(); vertices.len()];
+    let mut incoming = vec![0; vertices.len()];
+    for (i, v) in vertices.iter().enumerate() {
+        let mut seen = HashSet::new();
+        let mut stack = children[v].clone();
+        while let Some(next) = stack.pop() {
+            if !seen.insert(next) {
+                continue;
+            }
+            if let Some(&j) = positions.get(&next) {
+                if edges[i].insert(j) {
+                    incoming[j] += 1;
+                }
+            } else {
+                stack.extend(children.get(&next).into_iter().flatten().copied());
+            }
+        }
+    }
+    let mut ready: BTreeSet<_> = incoming
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| (*n == 0).then_some(i))
+        .collect();
+    let mut out = Vec::new();
+    while let Some(i) = ready.pop_first() {
+        let mut block = grouped
+            .remove(&vertices[i])
+            .expect("each vertex visited once");
+        block.sort_by_key(|l| l.start);
+        block.dedup_by_key(|l| l.start);
+        out.extend(block);
+        for &j in &edges[i] {
+            incoming[j] -= 1;
+            if incoming[j] == 0 {
+                ready.insert(j);
+            }
+        }
+    }
+    if !grouped.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((out, children)))
 }
 
 /// Build the authority resolution of the file, if it has a conflict
@@ -584,19 +704,22 @@ pub(crate) fn build(
         Ok(f) => f.fence,
         Err(why) => return Ok(Outcome::Escalate(why)),
     };
-    if in_place_failed(view, hist)? {
-        return Ok(Outcome::Escalate(ESCALATED.to_string()));
-    }
+    let again = in_place_failed(view, hist)?;
+    let heading = super::comments::heading(items);
     let mut plan = Plan::default();
     for (b, e) in spans {
         if b < fence {
             continue;
         }
-        // In the comment section too (the comment resolver escalated it):
-        // a comment line is never deleted (`in_comments`), so its sides are
-        // joined and its deleted lines made alive again; never written
-        // again (rn-52k: a comment keeps its author).
+        // Removing a duplicate comment heading can expose a deletion conflict
+        // below it; a second pass must resurrect those comments in place.
+        if again && !heading.is_some_and(|h| b > h) {
+            return Ok(Outcome::Escalate(ESCALATED.to_string()));
+        }
         settle(view, hist, items, b, e, &mut plan)?;
+    }
+    if plan.cyclic {
+        return Ok(Outcome::Escalate("the kept comment vertices already form a cycle; their content and authorship were preserved".into()));
     }
     if plan.delete.is_empty() && plan.insert.is_empty() && plan.resurrect.is_empty() {
         return Ok(Outcome::Nothing);

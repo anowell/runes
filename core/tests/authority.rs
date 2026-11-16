@@ -235,6 +235,42 @@ fn first_comments_with_a_later_comment_on_one_side() {
 }
 
 #[test]
+fn first_comment_below_a_concurrently_edited_last_line_settles() {
+    for (i, alice_first) in [true, false].into_iter().enumerate() {
+        let (hub, a, b) = network(&format!("au-lastline{i}"), NO_COMMENTS);
+        let edited = NO_COMMENTS.replace("Paragraph one.", "Paragraph one, edited.");
+        a.write(PATH, &edited, "alice", T0 + 5).unwrap();
+        a.write(
+            PATH,
+            &first_comment(&edited, "from alice"),
+            "alice",
+            T0 + 20,
+        )
+        .unwrap();
+        b.write(
+            PATH,
+            &first_comment(NO_COMMENTS, "from bob"),
+            "bob",
+            T0 + 10,
+        )
+        .unwrap();
+        let order: [&Replica; 2] = if alice_first { [&a, &b] } else { [&b, &a] };
+        let reports = sync(&hub, &order);
+        assert!(
+            reports.iter().all(|r| r.conflicts.is_empty()),
+            "{reports:?}"
+        );
+        let text = settled(&hub, &[&a, &b]);
+        assert!(text.contains("Paragraph one, edited.\n"), "{text}");
+        assert_eq!(text.matches("## Comments").count(), 1, "{text}");
+        for (who, line) in [("alice", "from alice"), ("bob", "from bob")] {
+            assert_eq!(text.matches(line).count(), 1, "{text}");
+            assert_eq!(credited(&hub, line), who);
+        }
+    }
+}
+
+#[test]
 fn edit_against_delete_later_wins() {
     let two = BASE.replace("Paragraph two.\n", "Paragraph two\nline b.\n");
     for (edit_at, del_at) in [(T0 + 20, T0 + 10), (T0 + 10, T0 + 20)] {
@@ -683,4 +719,47 @@ fn dangling_reference_is_kept_and_reported() {
     );
     assert!(hub.read(X).contains("dep \"rn-gone\""));
     assert!(rep.resolutions.is_empty());
+}
+
+#[test]
+fn comments_appended_while_first_comments_await_the_hub() {
+    for alice_first in [false, true] {
+        let (hub, a, b) = network("au-pending-first", NO_COMMENTS);
+        a.write(
+            PATH,
+            &first_comment(NO_COMMENTS, "alice 1"),
+            "alice",
+            T0 + 1,
+        )
+        .unwrap();
+        a.edit(|t| comment(t, "alice 2"), "alice", T0 + 2);
+        b.write(PATH, &first_comment(NO_COMMENTS, "bob 1"), "bob", T0 + 3)
+            .unwrap();
+        hub.pull(&b, false);
+        a.pull(&hub, true);
+        a.edit(|t| comment(t, "alice 3"), "alice", T0 + 4);
+        b.edit(|t| comment(t, "bob 2"), "bob", T0 + 12);
+        let order = if alice_first { [&a, &b] } else { [&b, &a] };
+        let reports = sync(&hub, &order);
+        assert!(
+            reports.iter().all(|r| r.conflicts.is_empty()),
+            "{reports:?}"
+        );
+        let fresh = Replica::new("au-pending-first", "fresh");
+        fresh.pull(&hub, true);
+        let text = settled(&hub, &[&a, &b, &fresh]);
+        for (who, n) in [("alice", 3), ("bob", 2)] {
+            for i in 1..=n {
+                let line = format!("{who} {i}");
+                assert_eq!(text.matches(&line).count(), 1, "{text}");
+                for r in [&hub, &a, &b, &fresh] {
+                    assert_eq!(credited(r, &line), who);
+                }
+            }
+        }
+        assert!(
+            text.find("bob 1").unwrap() < text.find("alice 3").unwrap(),
+            "{text}"
+        );
+    }
 }
