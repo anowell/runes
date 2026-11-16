@@ -579,7 +579,7 @@ fn reaches(
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![from];
     while let Some(v) = stack.pop() {
-        if v != from && deleted.contains(&v) {
+        if deleted.contains(&v) {
             continue;
         }
         if v == to {
