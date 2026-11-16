@@ -323,11 +323,12 @@ fn do_pull(store: &Store, url: &str, remote: &str, report: &mut Report) -> Resul
     let engine = engine_for(store)?;
     // The index needs no refresh here: it catches up from its channel
     // checkpoint on its next read.
+    let source = runes_core::index::recorded_hash_source(store).ok();
     let PullReport {
         fetched,
         repaired,
         outcome,
-    } = exchange::pull(&engine, peer.as_mut(), remote)?;
+    } = exchange::pull_with_recorded_hashes(&engine, peer.as_mut(), remote, source.as_deref())?;
     report.authority |= peer.authority();
     report.pulled += fetched;
     report.repaired += repaired;
@@ -683,7 +684,11 @@ pub fn serve(path: &Path, init: bool, read_only: bool) -> Result<()> {
     // working directory happens to sit in.
     let known = crate::known_stores(&user_config::UserConfig::load_global()?)?;
     check_served(path, init, &known)?;
-    remote::serve_stdio(path, init, read_only)
+    let source = known
+        .iter()
+        .find(|store| remote::same_path(&store.path, path))
+        .and_then(|store| runes_core::index::recorded_hash_source(store).ok());
+    remote::serve_stdio(path, init, read_only, source)
 }
 
 /// What `serve` may serve (rn-esd review finding 15): the path comes from

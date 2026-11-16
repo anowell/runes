@@ -1708,6 +1708,40 @@ fn a_pull_killed_before_the_merge_step_is_finished_by_the_next_write() {
     assert_eq!(ms[0].read(&id), text);
 }
 
+#[test]
+fn indexed_pull_keeps_a_prose_draft_with_preserved_size_and_mtime() {
+    let (hub, ms, id) = network("sm-cached-draft", 1);
+    let local = &ms[0];
+    let path = local.file(&id); // Normal show primes the configured index.
+    let before = fs::read_to_string(&path).unwrap();
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    let draft = before.replace("The plan is unchanged.", "The plan is UNCHANGED.");
+    assert_ne!(draft, before);
+    assert_eq!(draft.len(), before.len());
+    fs::write(&path, &draft).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    hub.ok(&[
+        "comment",
+        &format!("s:{id}"),
+        "-m",
+        "incoming cached-index comment",
+    ]);
+    local.ok(&["pull", "--store", "s"]);
+    let disk = fs::read_to_string(&path).unwrap();
+    assert!(disk.contains("The plan is UNCHANGED."), "{disk}");
+    assert!(disk.contains("incoming cached-index comment"), "{disk}");
+    let engine = Engine::open(&local.store()).unwrap();
+    let rel = path.strip_prefix(local.store()).unwrap();
+    let recorded = engine.recorded_text(rel).unwrap().unwrap();
+    assert!(recorded.contains("The plan is unchanged."));
+    assert!(engine.is_modified(rel).unwrap());
+}
+
 /// A draft that edits a frontmatter field, on a rune that already had a
 /// field merge, survives a pull that folds it (review C1: the fold's
 /// temporary change was authored `runes`, so the field resolver dropped

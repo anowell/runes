@@ -416,7 +416,19 @@ impl Peer for SshPeer {
 /// opened, whoever applied the changes.
 pub fn connect(location: &Location, init: bool) -> Result<Box<dyn Peer>> {
     match location {
-        Location::Local(path) => Ok(Box::new(Server::new(path, init))),
+        Location::Local(path) => {
+            let mut server = Server::new(path, init);
+            let source = (|| {
+                let (_, cfg, _) = crate::load_context().ok()?;
+                let known = crate::known_stores(&cfg).ok()?;
+                let store = known.iter().find(|s| same_path(&s.path, path))?;
+                runes_core::index::recorded_hash_source(store).ok()
+            })();
+            if let Some(source) = source {
+                server = server.with_recorded_hashes(source);
+            }
+            Ok(Box::new(server))
+        }
         Location::Ssh { host, port, path } => Ok(Box::new(SshPeer::spawn(
             &ssh_command(host, *port, path, init),
             host,
@@ -434,7 +446,12 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 
 /// Serve one session of the exchange on stdin and stdout for the store at
 /// `path` (`runes serve --stdio`).
-pub fn serve_stdio(path: &Path, init: bool, read_only: bool) -> Result<()> {
+pub fn serve_stdio(
+    path: &Path,
+    init: bool,
+    read_only: bool,
+    source: Option<std::sync::Arc<dyn runes_core::engine::RecordedHashSource>>,
+) -> Result<()> {
     let mut server = Server::with_options(
         path,
         runes_core::exchange::ServeOptions {
@@ -443,6 +460,9 @@ pub fn serve_stdio(path: &Path, init: bool, read_only: bool) -> Result<()> {
             ..Default::default()
         },
     );
+    if let Some(source) = source {
+        server = server.with_recorded_hashes(source);
+    }
     let mut input = TimeoutReader::new(std::io::stdin(), wire::idle_timeout());
     let stdout = std::io::stdout();
     let mut output = stdout.lock();

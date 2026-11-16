@@ -914,8 +914,19 @@ impl Engine {
     /// The other touched files are written out, and checked afterwards:
     /// each must hold exactly what the pristine now outputs.
     pub fn apply_received(&self, lock: &WriteLock, hashes: &[ChangeHash]) -> Result<Applied> {
+        self.apply_received_with_recorded_hashes(lock, hashes, None)
+    }
+
+    /// Apply using optional receiver-configured graph-hash evidence. A missing
+    /// or stale cache leaves the ordinary native-rendering path unchanged.
+    pub fn apply_received_with_recorded_hashes(
+        &self,
+        lock: &WriteLock,
+        hashes: &[ChangeHash],
+        source: Option<&dyn super::RecordedHashSource>,
+    ) -> Result<Applied> {
         let committed = std::cell::Cell::new(false);
-        let result = self.apply_received_marked(lock, hashes, &committed);
+        let result = self.apply_received_marked(lock, hashes, &committed, source);
         if result.is_err() && !committed.get() {
             // Refused or failed before the channel changed: nothing to
             // finish, and files already written go back (e2e H2).
@@ -987,6 +998,7 @@ impl Engine {
         lock: &WriteLock,
         hashes: &[ChangeHash],
         committed: &std::cell::Cell<bool>,
+        source: Option<&dyn super::RecordedHashSource>,
     ) -> Result<Applied> {
         let mut clock = crate::profile::clock();
         self.sweep_incoming()?;
@@ -1098,29 +1110,13 @@ impl Engine {
         clock.lap("apply.allow");
         // Unrecorded edits: disk bytes that are not what the pristine output
         // before the batch.
-        let mut drafts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        for t in touched.iter().filter(|t| !t.is_dir) {
-            let at = t
-                .old
-                .as_ref()
-                .or(t.new.as_ref())
-                .expect("a touched file has a path");
-            let full = self.root.join(at);
-            if !full.is_file() {
-                continue;
-            }
-            let disk = fs::read(&full)?;
-            let recorded = match &t.old {
-                Some(old) => match Self::file_vertex(&before, old)? {
-                    Some(pos) => Some(render(&self.changes, &before, &before_channel, pos)?),
-                    None => None,
-                },
-                None => None,
-            };
-            if recorded.as_deref() != Some(&disk[..]) {
-                drafts.insert(at.clone(), disk);
-            }
-        }
+        let draft_paths: Vec<_> = touched
+            .iter()
+            .filter(|t| !t.is_dir)
+            .map(|t| (t.old.clone(), t.new.clone()))
+            .collect();
+        let detected = self.detect_drafts(&before, &before_channel, &draft_paths, source)?;
+        let drafts = detected.drafts;
         drop(before);
         clock.lap("apply.drafts");
         let is_draft = |t: &Touched| {
@@ -1264,7 +1260,8 @@ impl Engine {
         // resolutions, drafts folded on top of the new state (they stay
         // unrecorded), new and moved files placed. It drops the marker
         // `begin_apply` wrote.
-        let mut merge = crate::merge::after_apply(self, lock, &applied)?;
+        let mut merge =
+            crate::merge::after_apply_with_hashes(self, lock, &applied, Some(&detected.before))?;
         merge.report.duplicate_ids =
             crate::merge::duplicate_ids(self, paths.iter().map(Path::new))?;
         // The refused changes' files go: the channel does not hold them.
@@ -1811,22 +1808,6 @@ fn name_children<T: GraphTxnT>(
         }
     }
     Ok(out)
-}
-
-/// The bytes pijul-core's working-copy output writes for the file whose
-/// inode vertex is `pos` (see [`LineCapture`]).
-fn render<T: TreeTxnT + ChannelTxnT, C: ChangeStore>(
-    changes: &C,
-    txn: &ArcTxn<T>,
-    channel: &ChannelRef<T>,
-    pos: Position<ChangeId>,
-) -> Result<Vec<u8>> {
-    let mut out = LineCapture::default();
-    e!(
-        "output file",
-        pc::output::output_file(changes, txn, channel, pos, &mut out)
-    )?;
-    Ok(out.text)
 }
 
 /// A file's output, and whether it holds a conflict.

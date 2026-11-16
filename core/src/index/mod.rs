@@ -28,7 +28,9 @@
 //!   (busy timeout 5 s), and re-read the checkpoint inside the transaction,
 //!   so concurrent readers ingest each change once.
 
+mod recorded;
 pub(crate) mod scan;
+pub use recorded::recorded_hash_source;
 
 pub use scan::{conflict_label, has_conflict_markers};
 

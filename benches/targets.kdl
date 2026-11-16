@@ -110,7 +110,9 @@ target "comment.one" tier="standard" gate=#false owner="rn-ghj"
 // 13.2/13.2/40.6ms; apply.place-new 3.2/3.7/3.7ms.
 // Focused 30-run pass (2026-11-16): bulk.1000 p50/p95 1115/1296ms with
 // file fsync restored and cached-hash draft checks; catch-up 215/355ms.
-// Both retain their failing plan gates. fold.detect-1000 remains deferred.
+// The caps remain unchanged; fold.detect-1000 now measures the cached incoming detector.
+// Incoming detection reads and hashes 1000 touched files using a current index.
+target "fold.detect-1000" tier="standard" p95-ms=50 gate=#true owner="rn-ghj"
 target "fold.one" tier="standard" p95-ms=20 gate=#true owner="rn-ghj"
 target "apply.place-new" tier="standard" p95-ms=20 gate=#true owner="rn-ghj"
 target "bulk.1000" tier="standard" p95-ms=1000 gate=#true owner="rn-ghj"

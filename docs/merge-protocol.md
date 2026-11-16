@@ -774,3 +774,29 @@ Two runes made concurrently with the same id are both kept; the
   rewrite comments. Case 5 is not affected.
 - **pijul-core is pinned** (`=1.0.0-beta.26`, `engine_version_pinned`). An
   upgrade re-measures the fuzz baseline.
+
+
+### Cached incoming draft detection
+
+Store-aware receivers may supply their configured index as read-only graph-hash
+evidence. Each batch verifies one SQLite snapshot against the exact native
+pre-batch checkpoint, store root, schema, file path and external inode identity.
+Only the recorded-content hash is eligible; disk hashes and size/mtime flags never
+certify recorded state. Every touched file is read and hashed again. Marker-like
+bytes, missing or stale rows, unknown hashes and cache errors retain native
+rendering. Cache discovery is optional and cannot change the receiver's access
+or signature policy.
+
+Exchange forwards its pre-batch evidence to the later fold plan, explicitly tied
+to that log prefix. The plan checks current file bytes again and still recognizes
+pre-batch, post-apply and post-resolution renderings. Crash repair has no in-memory
+proof and uses the existing render path. Drafts, moves, deleted-file orphans and
+conflict normalization keep the same behavior.
+
+`fold.detect-1000` measures this actual detector on 1000 existing touched files
+with a current index and no drafts, including native identity lookup, index
+snapshot and disk reads/hashes. It excludes touched-set discovery, apply and fold
+execution, which have their own workloads. The standard budget is the existing
+50 ms rn-ghj target; it is not yet claimed passed on this source. Real equal-stat
+drafts and stale reused sources are covered in `core/tests/draft_detection.rs`
+and `cli/tests/sync_merge.rs`.

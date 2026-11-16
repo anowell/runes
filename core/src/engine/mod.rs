@@ -42,6 +42,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 mod batch_store;
+pub(crate) mod drafts;
+pub use drafts::{RecordedFile, RecordedHashSource};
 pub mod diff;
 pub use diff::{DiffHunk, DiffLine, FileDiff};
 mod feed;
@@ -2352,6 +2354,13 @@ impl Engine {
     /// Where the channel stands.
     pub fn channel_position(&self) -> Result<LogPosition> {
         let (txn, channel) = self.read_txn()?;
+        Self::position_in(&txn, &channel)
+    }
+
+    fn position_in(
+        txn: &ArcTxn<pc::pristine::sanakirja::Txn>,
+        channel: &ChannelRef<pc::pristine::sanakirja::Txn>,
+    ) -> Result<LogPosition> {
         let t = txn.read();
         let ch = channel.read();
         let changes = e!("log", t.reverse_log(&*ch, None))?

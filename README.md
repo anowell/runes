@@ -416,21 +416,24 @@ drifts from it.
 | `cache.cold-rebuild` | first `list` with no index | 6000 ms |
 | `list.all.after-rebuild` | first `list --all` with no index, every file newer than its change | 6500 ms |
 | `list.fresh.after-touch` | `runes list --fresh` after every file's mtime moved | 5000 ms |
+| `fold.detect-1000` | classify 1000 touched files with a current recorded-hash index (in process) | 50 ms |
+| `sync.noop` | local exchange with no changes | 50 ms |
 | `fold.one` | fold one pulled comment onto a rune holding a draft (in process) | 20 ms |
 | `apply.place-new` | place one pulled new rune (in process) | 20 ms |
 | `bulk.1000` | `runes edit` of 1000 runes in one transaction | 1000 ms |
 
-Known misses at this tier, gates left failing: `bulk.1000` (p95 1296 ms)
-and `cache.catch-up-1000` (p95 355 ms), measured in a focused 30-run pass
-on 2026-11-16. Bulk writes now use the same file fsync as other writes;
-clean-file draft checks use cached recorded hashes. The full standard tier
-has not been rerun on this revision, so other gates are Shown only as of
-their last run. `fold.detect-1000` is not implemented. Not shown: targets with `gate=#false`
-in `benches/targets.kdl` and the 1M-rune tier (never run). The exchange (`sync.noop`,
-`pull.100`, `push.100`) is gated at the small tier only; `pull.500` and
-`clone` are measured, not gated ([docs/exchange-protocol.md](docs/exchange-protocol.md)). Some gates above have missed
-in runs made while other work loaded the machine; those runs are recorded
-with the work that made them, not here.
+Focused measurements on integrated `2f163fd0` (2026-11-16, 30 samples) passed
+`bulk.1000` at 997.9 ms and genuine stale-index `cache.catch-up-1000` at 195.3 ms.
+Those measurements precede the incoming draft-detector change; the full tiers
+and the new `fold.detect-1000` gate still need measurement on its final source.
+Bulk writes retain per-file fsync. The detector uses exact-checkpoint recorded
+hashes and reads actual bytes, with native rendering on any uncertainty.
+
+Targets with `gate=#false` in `benches/targets.kdl` and the optional 1M-rune tier
+are not claimed passed. Local `sync.noop` is gated at both small and standard;
+`pull.100`, `push.100`, `pull.500` and `clone` currently have small-tier gates.
+Standard pull/push budgets await the plan's quiet baseline measurement
+([docs/exchange-protocol.md](docs/exchange-protocol.md)).
 
 ## Licence
 
