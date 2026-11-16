@@ -207,3 +207,5 @@ where
         .unwrap();
     Ok(hash)
 }
+
+mod resolution_kept_ranges;

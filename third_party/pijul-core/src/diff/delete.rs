@@ -352,6 +352,10 @@ fn resurrect_zombies<T: GraphTxnT>(
                 diff.vertex(i, pos, next_pos),
                 deletion,
             )?;
+            // Later kept ranges may still belong to this vertex.
+            if i + 1 < diff.pos_a.len() && diff.pos_a[i + 1].pos > next_pos {
+                break;
+            }
             i += 1
         }
         if r >= d.len() {

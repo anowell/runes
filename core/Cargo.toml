@@ -8,7 +8,7 @@ license = "GPL-3.0-or-later"
 rusqlite = { version = "0.35", features = ["bundled"] }
 # The only Pijul crate Runes links (rn-j5m, rn-4wp Licence). beta.26 does not
 # build without `git2` (record.rs, pristine/mod.rs), so all three are named.
-pijul-core = { version = "=1.0.0-beta.26", default-features = false, features = ["ondisk-repos", "text-changes", "git2"] }
+pijul-core = { version = "=1.0.0-beta.26", path = "../third_party/pijul-core", default-features = false, features = ["ondisk-repos", "text-changes", "git2"] }
 jiff = "0.2"
 similar = "2.7.0"
 getrandom = "0.4"

@@ -2349,8 +2349,6 @@ dependencies = [
 [[package]]
 name = "pijul-core"
 version = "1.0.0-beta.26"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97e3b7fbc1eb478b4a5ed74ec0200364d58df53d9fd2332c28579ed0d5dd28f1"
 dependencies = [
  "adler32",
  "bincode",

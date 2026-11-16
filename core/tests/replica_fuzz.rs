@@ -2723,8 +2723,12 @@ fn merged(tag: &str, base: &Replica, from: &[&Replica]) -> Replica {
 }
 
 #[test]
-fn known_c3w_bug1_recorded_resolution_not_reproduced() {
-    let rs = c3w_replicas("c3w1", &["Paragraph 1.", "Paragraph 2.", "Paragraph 4."], 3);
+fn engine_patch_resolution_roundtrip() {
+    let rs = c3w_replicas(
+        "roundtrip",
+        &["Paragraph 1.", "Paragraph 2.", "Paragraph 4."],
+        3,
+    );
     let (base, a, c) = (&rs[0], &rs[1], &rs[2]);
     a.write(
         F,
@@ -2744,20 +2748,15 @@ fn known_c3w_bug1_recorded_resolution_not_reproduced() {
         T0 + 2,
     );
     let resolved = paras(&["Resolved.", "Paragraph 4."]);
-    let mut shown = Vec::new();
     for order in [[a, c], [c, a]] {
-        let m = merged("c3w1", base, &order);
-        assert!(has_markers(&rendered(&m)), "the merge conflicts");
+        let m = merged("roundtrip", base, &order);
         m.write(F, &resolved, "u", T0 + 3).unwrap();
-        let back = rendered(&m);
-        if back != resolved && has_markers(&back) {
-            shown.push(back);
+        for _ in 0..3 {
+            assert_eq!(rendered(&m), resolved);
         }
+        let clone = merged("roundtrip", base, &[order[1], order[0], &m]);
+        assert_eq!(rendered(&clone), resolved);
     }
-    assert!(
-        !shown.is_empty(),
-        "rn-c3w bug 1 is gone: a recorded resolution comes back as recorded in both orders"
-    );
 }
 
 #[test]
