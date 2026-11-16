@@ -86,6 +86,9 @@ pub trait Peer {
     fn authority(&self) -> bool {
         false
     }
+    fn domain_report(&self) -> PutReport {
+        PutReport::default()
+    }
     fn bye(&mut self) -> Result<()> {
         Ok(())
     }
@@ -238,7 +241,7 @@ pub struct Server {
     /// in conflict ([`crate::merge::settle_as_authority`]) and says so at
     /// `hello`.
     authority: bool,
-    domain_pending: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    domain: PutReport,
 }
 
 /// A store whose engine directory (`engine::DOT_DIR`) holds this file is its store's authority when
@@ -300,7 +303,7 @@ impl Server {
             version: None,
             created: false,
             authority: false,
-            domain_pending: Default::default(),
+            domain: PutReport::default(),
         }
     }
 
@@ -396,6 +399,16 @@ impl Server {
             }
         }
         self.authority |= engine.raw_dot_dir().join(AUTHORITY_MARKER).is_file();
+        if self.authority {
+            let _lock = engine.lock_write()?;
+            let found = crate::merge::standing_domain(&engine)?;
+            self.domain = PutReport {
+                dangling: found.dangling,
+                cycles: found.cycles,
+                state: engine.channel_position()?.state,
+                ..PutReport::default()
+            };
+        }
         self.engine = Some(engine);
         self.version = Some(version);
         self.created = created;
@@ -480,25 +493,11 @@ impl Server {
         let mut dangling = Vec::new();
         let mut cycles = Vec::new();
         let conflicts = if self.authority && !paths.is_empty() {
-            let mut pending = self
-                .domain_pending
-                .lock()
-                .map_err(|_| Error::new("exchange: domain report lock poisoned"))?;
             let lock = engine.lock_write()?;
-            let mut checked = paths.clone();
-            for id in pending.iter() {
-                checked.extend(crate::layout::resolve(engine.root(), id)?);
-            }
-            checked.sort();
-            checked.dedup();
-            let (report, incoming) = crate::merge::settle_as_authority(engine, &lock, &checked)?;
-            dangling = report.dangling;
-            cycles = report.cycles;
-            *pending = dangling
-                .iter()
-                .chain(&cycles)
-                .map(|(id, _)| id.clone())
-                .collect();
+            let (report, incoming) = crate::merge::settle_as_authority(engine, &lock, &paths)?;
+            let found = crate::merge::standing_domain(engine)?;
+            dangling = found.dangling;
+            cycles = found.cycles;
             paths.extend(incoming.written);
             drafts_kept.extend(report.drafts_kept);
             paths.sort();
@@ -570,6 +569,9 @@ impl Peer for Server {
     }
     fn authority(&self) -> bool {
         self.authority
+    }
+    fn domain_report(&self) -> PutReport {
+        self.domain.clone()
     }
 }
 
@@ -823,8 +825,12 @@ pub fn push(
     };
     let ours = engine.channel_position()?;
     if theirs.state == ours.state {
+        let report = peer.domain_report();
         peer.bye()?;
-        return Ok(PushReport::default());
+        return Ok(PushReport {
+            report,
+            ..PushReport::default()
+        });
     }
     let mut from = 0;
     if let Some((n, state)) = &hints.pushed {
@@ -859,7 +865,7 @@ pub fn push(
     }
     let mut report = PutReport {
         state: theirs.state.clone(),
-        ..PutReport::default()
+        ..peer.domain_report()
     };
     let mut batch: Vec<(ChangeHash, Vec<u8>)> = Vec::new();
     let mut batch_bytes = 0;
@@ -876,7 +882,7 @@ pub fn push(
         report.conflicts.extend(r.conflicts);
         report.drafts_kept.extend(r.drafts_kept);
         report.signatures.extend(r.signatures);
-        // Each reply rechecks unresolved sources from earlier batches in this session.
+        // Each reply rechecks the authority's unresolved sources, including earlier batches.
         report.dangling = r.dangling;
         report.cycles = r.cycles;
         report.state = their_state(r.state)?;

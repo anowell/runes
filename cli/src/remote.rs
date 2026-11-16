@@ -390,6 +390,9 @@ impl Peer for SshPeer {
     fn authority(&self) -> bool {
         self.wire.authority()
     }
+    fn domain_report(&self) -> PutReport {
+        self.wire.domain_report()
+    }
     fn bye(&mut self) -> Result<()> {
         let r = self.wire.bye();
         let r = self.check(r);

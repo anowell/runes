@@ -605,7 +605,8 @@ hash) unless said otherwise:
 - **Dangling references** (a `dep` on a tombstoned or missing rune) are
   kept and listed in `Report::dangling` and the push/sync reply. Explicit
   `<store>:<id>` references are outside this store and are never checked.
-  Push/sync reports domain conflicts with exit 3; it never silently removes a
+  Push/sync, including a no-op after a new server session, reports standing
+  domain conflicts with exit 3; it never silently removes a
   reference to make the result valid. Validation currently walks dependencies
   reachable from touched runes and reports missing targets on those touched runes.
   Discovering untouched incoming dependents after a target is tombstoned, and

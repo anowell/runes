@@ -1746,3 +1746,59 @@ fn multi_batch_push_rechecks_earlier_dependency_warnings() {
     );
     assert!(hub.read(&path).contains("dep \"rn-late\""));
 }
+
+#[test]
+fn authority_domain_reports_survive_noop_sessions_and_target_creation() {
+    let (source, hub) = pair("authority-standing");
+    let path = source.new_rune("source", "start");
+    {
+        let lock = source.engine.lock_write().unwrap();
+        let text = source
+            .read(&path)
+            .replacen("}\n---", "  dep \"rn-late\"\n}\n---", 1);
+        fs::write(source.root.join(&path), text).unwrap();
+        source
+            .engine
+            .record(&lock, &[path], &meta("dependency"))
+            .unwrap();
+    }
+    let push = || {
+        exchange::push(
+            &source.engine,
+            &mut hub.server().with_authority(true),
+            "hub",
+            None,
+        )
+        .unwrap()
+    };
+    let first = push();
+    let expected = vec![("rn-source".into(), "rn-late".into())];
+    assert_eq!(first.report.dangling, expected);
+    let noop = push();
+    assert!(noop.sent.is_empty());
+    assert_eq!(noop.report.dangling, expected);
+    let mut output = Vec::new();
+    wire::serve(
+        &mut hub.server().with_authority(true),
+        &mut Cursor::new(hello(&store_id(7))),
+        &mut output,
+    )
+    .unwrap();
+    let mut client = Wire::new(Cursor::new(output), Vec::new());
+    client.hello(Some(&store_id(7))).unwrap();
+    assert_eq!(client.domain_report().dangling, expected);
+    fs::write(
+        hub.root
+            .join(runes_core::engine::DOT_DIR)
+            .join("runes-domain.json"),
+        b"torn cache",
+    )
+    .unwrap();
+    assert_eq!(push().report.dangling, expected);
+    hub.new_rune("late", "target created after the report");
+    for _ in 0..2 {
+        let fixed = push();
+        assert!(fixed.sent.is_empty());
+        assert!(fixed.report.dangling.is_empty(), "{:?}", fixed.report);
+    }
+}

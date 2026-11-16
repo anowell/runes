@@ -436,6 +436,7 @@ fn handle(
             let mut reply = json!({"version": version, "versions": [PROTOCOL_MIN, PROTOCOL_MAX], "store": id.to_text()});
             if server.is_authority() {
                 reply["authority"] = json!(true);
+                reply["domain"] = put_json(&server.domain_report());
             }
             (reply, vec![])
         }
@@ -569,6 +570,7 @@ pub struct Wire<R: FrameRead, W: Write> {
     budget: u64,
     /// The peer said at `hello` it is its store's authority.
     authority: bool,
+    domain: PutReport,
 }
 
 impl<R: FrameRead, W: Write> Wire<R, W> {
@@ -578,6 +580,7 @@ impl<R: FrameRead, W: Write> Wire<R, W> {
             w,
             budget: session_bytes(),
             authority: false,
+            domain: PutReport::default(),
         }
     }
 
@@ -616,12 +619,20 @@ impl<R: FrameRead, W: Write> Peer for Wire<R, W> {
             )));
         }
         self.authority = v.get("authority").and_then(Value::as_bool) == Some(true);
+        self.domain = v
+            .get("domain")
+            .map(parse_put)
+            .transpose()?
+            .unwrap_or_default();
         StoreId::from_text(get_str(&v, "store")?)
             .ok_or_else(|| Error::new("exchange: bad store id from the peer"))
     }
 
     fn authority(&self) -> bool {
         self.authority
+    }
+    fn domain_report(&self) -> PutReport {
+        self.domain.clone()
     }
 
     fn state(&mut self) -> Result<LogPosition> {

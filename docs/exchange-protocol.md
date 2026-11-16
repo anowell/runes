@@ -123,7 +123,7 @@ Every request is `{"op": "<name>", ...}`; the first must be `hello`.
 
 | op | request fields | reply | then |
 | --- | --- | --- | --- |
-| `hello` | `versions: [lo, hi]`, `store` (id text; absent when cloning) | `version`, `versions`, `store`, and `authority: true` from a store's authority (docs/merge-protocol.md, Authority resolutions) | |
+| `hello` | `versions: [lo, hi]`, `store` (id text; absent when cloning) | `version`, `versions`, `store`, and `authority: true` plus optional `domain` (a `put` report snapshot) from a store's authority (docs/merge-protocol.md, Authority resolutions) | |
 | `state` | | `changes` (log length), `state` (Merkle, base32) | |
 | `position` | `state` | `position`: the log position just after the change at which the channel had that state, or null | |
 | `log` | `from`, `limit` (≤ 10 000) | `hashes` (log order), `next`, `state` after the last listed, `done` | |
@@ -132,10 +132,21 @@ Every request is `{"op": "<name>", ...}`; the first must be `hello`.
 | `put` | `hashes` | `applied`, `paths`, `conflicts`, `drafts_kept`, `signatures: [[hash, why]]`, optional `dangling: [[rune, target]]` and `cycles: [[rune, target]]`, `state` | (client sends one raw frame per hash before the reply) |
 | `bye` | | `ok` | the server closes |
 
-An authority's `dangling` and `cycles` lists are current session snapshots: each
-batch rechecks unresolved sources from earlier batches, so a target created later
-or a repaired cycle removes its earlier warning. Missing optional fields mean no
-reported domain conflicts. No full-store scan is required.
+An authority's `dangling` and `cycles` lists are current snapshots of observed
+issues (touched-source validation plus unresolved sources from earlier reports). Each batch
+rechecks unresolved sources from earlier batches, so a target created later or a
+repaired cycle removes its earlier warning. `hello` also returns the snapshot in
+optional `domain`; no-op pushes still report standing domain conflicts. Missing
+optional fields mean no reported domain conflicts, for compatibility with older
+peers.
+
+The authority persists unresolved source IDs and a validated channel checkpoint
+in `.pijul-runes/runes-domain.json`. Under the engine write lock, it reads only
+pending sources and file identities touched by changes since the checkpoint. A
+missing, damaged, or invalidated checkpoint rebuilds from the engine change feed
+(one header read per historical change), not a store-file scan. The checkpoint
+is written atomically after validation; a crash before the write replays the
+uncheckpointed changes on the next session.
 
 A store id is `<64 hex digits>.<epoch year>`. Replicas of one store share it
 (their root change is a fixed function of it); a `hello` naming another id

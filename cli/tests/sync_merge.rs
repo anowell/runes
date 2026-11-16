@@ -2015,4 +2015,15 @@ fn authority_reports_missing_dependencies_after_a_clean_push() {
         "{report}"
     );
     assert!(hub.read(&id).contains("dep \"proj-missing\""));
+    let state = ms[0].changes();
+    let (code, again) = ms[0].sync();
+    assert_eq!(code, 3, "{again}");
+    assert_eq!(again["dangling"], report["dangling"]);
+    assert_eq!(ms[0].changes(), state);
+    ms[0].write(&id, "  dep \"proj-missing\"\n", "", false);
+    for _ in 0..2 {
+        let (code, fixed) = ms[0].sync();
+        assert_eq!(code, 0, "{fixed}");
+        assert_eq!(fixed["dangling"], serde_json::json!([]));
+    }
 }

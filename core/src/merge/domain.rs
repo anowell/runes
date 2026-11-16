@@ -183,3 +183,59 @@ pub(crate) fn check(engine: &Engine, paths: &[PathBuf]) -> Result<Found> {
     found.cycles = cycle_edges(&graph);
     Ok(found)
 }
+
+#[derive(Default)]
+struct Checkpoint {
+    changes: u64,
+    state: String,
+    pending: BTreeSet<String>,
+}
+
+pub(crate) fn standing(engine: &Engine) -> Result<Found> {
+    let path = engine
+        .root()
+        .join(crate::engine::DOT_DIR)
+        .join("runes-domain.json");
+    let previous = std::fs::read(&path).ok();
+    let mut saved = previous
+        .as_deref()
+        .and_then(|bytes| {
+            let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+            Some(Checkpoint {
+                changes: v.get("changes")?.as_u64()?,
+                state: v.get("state")?.as_str()?.to_string(),
+                pending: serde_json::from_value(v.get("pending")?.clone()).ok()?,
+            })
+        })
+        .unwrap_or_default();
+    if saved.changes > 0 && !engine.has_state_at(&saved.state, saved.changes - 1)? {
+        saved = Checkpoint::default();
+    }
+    let feed = engine.changes_since(saved.changes)?;
+    let keys: BTreeSet<_> = feed.changes.iter().flat_map(|c| &c.files).collect();
+    let mut paths = BTreeSet::new();
+    for key in keys {
+        if let Some(path) = engine.path_of_key(key)? {
+            paths.insert(PathBuf::from(path));
+        }
+    }
+    for id in saved.pending {
+        paths.extend(crate::layout::resolve(engine.root(), &id)?);
+    }
+    let found = check(engine, &paths.into_iter().collect::<Vec<_>>())?;
+    let saved = Checkpoint {
+        changes: feed.position.changes,
+        state: feed.position.state,
+        pending: found
+            .dangling
+            .iter()
+            .chain(&found.cycles)
+            .map(|(id, _)| id.clone())
+            .collect(),
+    };
+    let encoded = serde_json::json!({"changes": saved.changes, "state": saved.state, "pending": saved.pending}).to_string();
+    if previous.as_deref() != Some(encoded.as_bytes()) {
+        crate::write_atomic(&path, encoded)?;
+    }
+    Ok(found)
+}
