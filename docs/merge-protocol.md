@@ -639,7 +639,7 @@ Shown:
 result in both push orders; concurrent titles; two first comments, also
 with a later comment; edit against delete; a resolution racing client
 edits settles the next round; the rn-c3w bug 1–3 shapes settle through
-the hub; dependency cycle drops the later edge; dangling reference kept),
+the hub; dependency cycles reported with every edge kept; dangling reference kept),
 `cli/tests/sync_merge.rs` (`authority_hub_settles_a_prose_conflict_within_one_sync`,
 `awaiting_hub_a_pulled_conflict_is_pending_and_the_rune_stays_editable`,
 `without_an_authority_a_prose_conflict_still_exits_3`),
@@ -655,8 +655,7 @@ is credited to the change that wrote it).
 Decided: the authority signs nothing (its changes are rebuildable); the
 protocol stays v1 with new kinds; one authority per store, never checked.
 
-Not shown: a dependency-cycle rebuild when other files in the replay form
-other cycles; the cost of the dangling scan on a large store; two
+Not shown: the cost of the dangling scan on a large store; two
 authorities (they would conflict again); a client choosing its own side
 to show while awaiting the hub (it shows the conflict as drawn).
 
