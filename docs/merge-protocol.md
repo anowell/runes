@@ -794,8 +794,11 @@ proof and uses the existing render path. Drafts, moves, deleted-file orphans and
 conflict normalization keep the same behavior.
 
 `fold.detect-1000` measures this actual detector on 1000 existing touched files
-with a current index and no drafts, including native identity lookup, index
-snapshot and disk reads/hashes. It excludes touched-set discovery, apply and fold
+with a current index and ten equal-size/mtime drafts, including native identity
+lookup, index snapshot, disk reads/hashes and the ten required native fallback
+renders. Every run checks the exact draft set. `fold.detect-clean-1000` measures
+the same phase with no drafts. Both retain the 50 ms cap; fixture mutation and
+restoration occur outside timing. It excludes touched-set discovery, apply and fold
 execution, which have their own workloads. The standard budget is the existing
 50 ms rn-ghj target; it is not yet claimed passed on this source. Real equal-stat
 drafts and stale reused sources are covered in `core/tests/draft_detection.rs`

@@ -416,7 +416,8 @@ drifts from it.
 | `cache.cold-rebuild` | first `list` with no index | 6000 ms |
 | `list.all.after-rebuild` | first `list --all` with no index, every file newer than its change | 6500 ms |
 | `list.fresh.after-touch` | `runes list --fresh` after every file's mtime moved | 5000 ms |
-| `fold.detect-1000` | classify 1000 touched files with a current recorded-hash index (in process) | 50 ms |
+| `fold.detect-1000` | classify 1000 touched files including ten equal-stat drafts (in process) | 50 ms |
+| `fold.detect-clean-1000` | classify 1000 clean touched files with a current recorded-hash index | 50 ms |
 | `sync.noop` | local exchange with no changes | 50 ms |
 | `fold.one` | fold one pulled comment onto a rune holding a draft (in process) | 20 ms |
 | `apply.place-new` | place one pulled new rune (in process) | 20 ms |

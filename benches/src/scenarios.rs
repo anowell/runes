@@ -40,6 +40,7 @@ pub const NAMES: &[&str] = &[
     "list.all.after-rebuild",
     "list.fresh.after-touch",
     "fold.detect-1000",
+    "fold.detect-clean-1000",
     "fold.one",
     "apply.place-new",
     "merge.comment-resolve",
@@ -157,7 +158,7 @@ enum Plan {
     },
     /// `Engine::open` on the store, timed in this process.
     Open,
-    DetectDrafts,
+    DetectDrafts(usize),
     /// `layout::resolve` of a steady rune from the bucket listings alone (no
     /// cache), timed in this process.
     Resolve,
@@ -322,7 +323,8 @@ fn plan(name: &str, spec: &Spec) -> Plan {
             args: args(&["list"]),
             prep: Prep::RewindIndex(1000),
         },
-        "fold.detect-1000" => Plan::DetectDrafts,
+        "fold.detect-1000" => Plan::DetectDrafts(10),
+        "fold.detect-clean-1000" => Plan::DetectDrafts(0),
         "fold.one" => Plan::Incoming(crate::incoming::Kind::Fold),
         "apply.place-new" => Plan::Incoming(crate::incoming::Kind::PlaceNew),
         "commit.merge-clean" => Plan::Merge(crate::merge::Kind::SaveClean),
@@ -580,13 +582,14 @@ impl Bench {
         let (args, prep) = match plan(name, &self.spec) {
             Plan::Unsupported(why) => return Outcome::Unsupported(why.to_string()),
             Plan::Open => return self.run_open(),
-            Plan::DetectDrafts => {
+            Plan::DetectDrafts(dirty) => {
                 return crate::detection::run(
                     &self.store,
                     &self
                         .home
                         .join(".runes/cache")
                         .join(format!("{STORE_NAME}.index.sqlite")),
+                    dirty,
                 )
             }
             Plan::Resolve => return self.run_resolve(),
