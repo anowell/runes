@@ -1591,12 +1591,28 @@ impl Trial {
             .then(|| self.failure(FailureKind::Divergence, differ.clone(), detail));
         let out = checkout(&self.rs[0])?;
         if self.hub.is_some() && diverged.is_none() {
-            if let Some(cycle) = dep_cycle(&out) {
+            let paths: Vec<PathBuf> = out.keys().map(PathBuf::from).collect();
+            let domain = self.resolve(self.hub.expect("authority topology"), &paths)?;
+            let expected = dep_cycle(&out);
+            let reported = match &expected {
+                Some(cycle) => cycle.iter().enumerate().all(|(i, id)| {
+                    domain
+                        .cycles
+                        .contains(&(id.clone(), cycle[(i + 1) % cycle.len()].clone()))
+                }),
+                None => domain.cycles.is_empty(),
+            };
+            if !domain.resolutions.is_empty() || !reported {
                 return Ok(Some(self.failure(
                     FailureKind::NotSettled,
                     BTreeSet::new(),
-                    format!("a dependency cycle remains: {cycle:?}"),
+                    format!(
+                        "dependency cycle {expected:?} was not preserved and reported: {domain:?}"
+                    ),
                 )));
+            }
+            if expected.is_some() {
+                self.stat("trials_with_reported_dependency_cycles");
             }
             // No conflict remains anywhere.
             for r in &self.rs {
