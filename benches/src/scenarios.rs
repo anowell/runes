@@ -571,9 +571,8 @@ impl Bench {
         self.home.join("steady-store")
     }
 
-    /// Time `name`. A `gated` scenario always takes [`MEASURED_RUNS`] runs;
-    /// others stop at [`SCENARIO_BUDGET`].
-    pub fn run(&self, name: &str, gated: bool) -> Outcome {
+    /// Time `name`, taking every sample when required by a gate or the caller.
+    pub fn run(&self, name: &str, full_samples: bool) -> Outcome {
         let (args, prep) = match plan(name, &self.spec) {
             Plan::Unsupported(why) => return Outcome::Unsupported(why.to_string()),
             Plan::Open => return self.run_open(),
@@ -653,7 +652,7 @@ impl Bench {
                 Ok(ms) => samples.push(ms),
                 Err(e) => return failed(e),
             }
-            if !gated && started.elapsed() > SCENARIO_BUDGET {
+            if !full_samples && started.elapsed() > SCENARIO_BUDGET {
                 break;
             }
         }

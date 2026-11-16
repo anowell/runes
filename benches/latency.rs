@@ -1,8 +1,9 @@
 //! `cargo bench -p runes-bench -- [--tier small|standard|smoke-1m]
-//!  [--scenario NAME]... [--fixture-only]`
+//!  [--scenario NAME]... [--fixture-only] [--full-samples]`
 //!
 //! The tier defaults to `RUNES_BENCH_TIER`, else `small`. `--fixture-only`
-//! builds (or reuses) the fixture and reports its build time.
+//! builds (or reuses) the fixture and reports its build time. `--full-samples`
+//! prevents the ungated time budget from truncating a 30-sample baseline.
 
 use runes_bench::fixture::{self, Tier, STORE_NAME};
 use runes_bench::scenarios::{self, Bench, NAMES};
@@ -15,18 +16,21 @@ struct Args {
     tier: Tier,
     only: Vec<String>,
     fixture_only: bool,
+    full_samples: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut tier = std::env::var("RUNES_BENCH_TIER").unwrap_or_else(|_| "small".into());
     let mut only = Vec::new();
     let mut fixture_only = false;
+    let mut full_samples = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--tier" => tier = args.next().ok_or("--tier needs a value")?,
             "--scenario" => only.push(args.next().ok_or("--scenario needs a value")?),
             "--fixture-only" => fixture_only = true,
+            "--full-samples" => full_samples = true,
             // cargo passes `--bench`; libtest-style flags are ignored.
             _ => {}
         }
@@ -41,6 +45,7 @@ fn parse_args() -> Result<Args, String> {
         tier,
         only,
         fixture_only,
+        full_samples,
     })
 }
 
@@ -132,7 +137,7 @@ fn run() -> Result<bool, String> {
         }
         let outcome = bench.run(
             name,
-            targets::is_gated(&all_targets, name, args.tier.name()),
+            args.full_samples || targets::is_gated(&all_targets, name, args.tier.name()),
         );
         match &outcome {
             Outcome::Measured {
@@ -208,6 +213,7 @@ fn write_results(
         },
         "warmup_runs": scenarios::WARMUP_RUNS,
         "measured_runs": scenarios::MEASURED_RUNS,
+        "full_samples": args.full_samples,
         // Numbers from the workspace code as it stands: baselines until each
         // target's owning package gates it.
         "baseline": true,
