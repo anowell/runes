@@ -566,7 +566,8 @@ hash) unless said otherwise:
   `runes comment`, separately in every conflict branch. A mixed prose/comment
   span remains unresolved; no join crosses it and no prose prefix is discarded.
   A narrow exception preserves a single noncompeting prose prefix before first
-  comments: every human change outside that prefix's causal history must contain
+  comments: the causal cutoff comes only from nonblank prose owners, never from
+  a later separator or comment. Every human change outside that history must contain
   no deletions and only currently visible comment insertions. Only blank lines
   contiguous with the real heading in its original vertex count as separators;
   arbitrary prose whitespace is not ignored. Nested prefix conflicts or an
@@ -626,8 +627,12 @@ ordering and original credit), `cli/tests/sync_merge.rs`
 (`authority_later_push_preserves_prose_and_reports_recorded_authors`), and
 `core/tests/exchange.rs::authority_prose_details_survive_wire_and_noop_sessions`.
 The authority fuzz keeps editing while prose remains conflicted, then drains all
-held deliveries and compares states, bytes, conflict reports and comment credit
-on replicas and fresh clones. Comment escalation is a failure; prose conflicts
+held deliveries and compares states, retained alternatives, conflict reports and
+comment credit on replicas and fresh clones. While prose is unresolved, comparison
+allows side order and marker labels to differ, but preserves content and nested
+conflict structure; explicit native topology differences remain separately pinned
+engine exceptions. The later-push regression checks literal byte equality and a
+fresh clone after manual resolution. Comment escalation is a failure; prose conflicts
 must be reported consistently and never excuse missing comments or credit.
 Domain cycles and dangling targets are reported with reference edges preserved;
 there is no domain resolution change to rebuild.
