@@ -886,6 +886,76 @@ fn delete_keeps_unrecorded_draft() {
 }
 
 #[test]
+fn incoming_delete_or_cross_store_move_keeps_a_draft_on_its_tombstone() {
+    for moving in [false, true] {
+        let s = setup(&format!("mos-incoming-tombstone-{moving}"));
+        let id = s.new_rune("Draft survives remotely deleted rune");
+        let rel = s.rel(&id);
+        let original_key = s.engine().file_key(&rel).unwrap();
+        let env = TestEnv::new(&format!("mos-tombstone-remote-{moving}"));
+        let remote = S {
+            path: env.home().join("store"),
+            env,
+        };
+        remote.ok(&[
+            "store",
+            "clone",
+            s.path.to_str().unwrap(),
+            "--name",
+            "test",
+            "--path",
+            remote.path.to_str().unwrap(),
+            "--default",
+        ]);
+        write_draft(&s, &id);
+        let destination = remote.env.home().join("destination");
+        if moving {
+            remote.ok(&[
+                "store",
+                "init",
+                "destination",
+                "--path",
+                destination.to_str().unwrap(),
+            ]);
+            remote.ok(&["move", &id, "--project", "destination:proj"]);
+        } else {
+            remote.ok(&["delete", &id, "--force"]);
+        }
+        s.ok(&[
+            "store",
+            "remote",
+            "add",
+            "origin",
+            remote.path.to_str().unwrap(),
+        ]);
+        s.ok(&["pull"]);
+        assert_eq!(s.engine().file_key(&rel).unwrap(), original_key);
+        assert!(s.recorded(&id).contains("deleted #true"));
+        assert!(!s.recorded(&id).contains("DRAFT LINE"));
+        assert_draft_kept(&s, &id, "deleted #true");
+        assert_eq!(s.engine().file_key(&rel).unwrap(), original_key);
+        let visible = s.json(&["list", "--all"]);
+        assert!(
+            !visible["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == id),
+            "{visible}"
+        );
+        if moving {
+            let target = Engine::open(&destination).unwrap();
+            let path = runes_core::layout::resolve_one(&destination, &id).unwrap();
+            let text = target.recorded_text(&path).unwrap().unwrap();
+            assert!(
+                !text.contains("deleted #true") && !text.contains("DRAFT LINE"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn restore_keeps_unrecorded_draft() {
     let s = setup("mos-restore");
     let id = s.new_rune("Restored");
