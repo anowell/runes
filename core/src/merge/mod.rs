@@ -431,15 +431,15 @@ pub(crate) fn duplicate_ids<'a>(
     engine: &Engine,
     paths: impl Iterator<Item = &'a Path>,
 ) -> Result<Vec<(String, Vec<PathBuf>)>> {
-    let ids: BTreeSet<_> = paths.filter_map(crate::layout::path_id).collect();
-    let mut duplicates = Vec::new();
-    for id in ids {
-        let found = crate::layout::resolve(engine.root(), &id)?;
-        if found.len() > 1 {
-            duplicates.push((id, found));
-        }
-    }
-    Ok(duplicates)
+    crate::profile::time("merge.duplicate-ids", || {
+        let ids: BTreeSet<_> = paths.filter_map(crate::layout::path_id).collect();
+        Ok(
+            crate::layout::resolve_many(engine.root(), ids.iter().map(String::as_str))?
+                .into_iter()
+                .filter(|(_, paths)| paths.len() > 1)
+                .collect(),
+        )
+    })
 }
 
 /// [`resolve`] for files named by their inode vertex (`path` names each in
