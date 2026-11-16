@@ -150,6 +150,8 @@ const EXCHANGE: &[&str] = &[
     "authority",
     "dangling",
     "dependencyCycles",
+    "duplicateIds",
+    "missingReferences",
     "draftsKept",
     "signatureProblems",
     "repaired",
