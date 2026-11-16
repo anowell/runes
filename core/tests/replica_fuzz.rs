@@ -581,9 +581,9 @@ struct Trial {
     /// The hub drew a conflict its canonical replay does not (rn-c3w case 7
     /// on the authority): the trial ends with this failure.
     hub_drawn: Option<Failure>,
-    /// The hub escalated a file to a person (its resolvers left a conflict
-    /// they report): the trial ends there, not as a failure.
     escalated: Option<String>,
+    prose_escalated: bool,
+    draining_prose: bool,
     /// The fresh replica's random order (for `RUNES_FUZZ_DUMP`).
     fresh_order: Vec<runes_core::engine::ChangeHash>,
     rng: Rng,
@@ -629,6 +629,8 @@ impl Trial {
             symptoms: BTreeMap::new(),
             hub_drawn: None,
             escalated: None,
+            prose_escalated: false,
+            draining_prose: false,
             fresh_order: Vec::new(),
             reordered: BTreeSet::new(),
             log: Vec::new(),
@@ -902,6 +904,11 @@ impl Trial {
                     return Err("hub drawn by apply order".to_string());
                 }
                 if !left.conflicts.is_empty() {
+                    let prose_only = left.conflicts.iter().all(|c| c.area == merge::Area::Prose);
+                    if self.draining_prose && prose_only {
+                        continue;
+                    }
+                    self.prose_escalated = prose_only;
                     // Escalated to a person, alike everywhere (the report is
                     // built on the canonical replay).
                     let areas: Vec<String> = left
@@ -1614,11 +1621,16 @@ impl Trial {
             if expected.is_some() {
                 self.stat("trials_with_reported_dependency_cycles");
             }
-            // No conflict remains anywhere.
+            let allowed: BTreeSet<_> = domain
+                .conflicts
+                .iter()
+                .filter(|c| self.draining_prose && c.area == merge::Area::Prose)
+                .map(|c| file_key(&c.path.to_string_lossy()))
+                .collect();
             for r in &self.rs {
                 let marked: BTreeMap<String, String> = checkout(r)?
                     .into_iter()
-                    .filter(|(_, t)| has_markers(t))
+                    .filter(|(p, t)| has_markers(t) && !allowed.contains(&file_key(p)))
                     .collect();
                 if !marked.is_empty() {
                     let files = marked.keys().map(|f| file_key(f)).collect();
@@ -1830,11 +1842,13 @@ impl Trial {
                 by_id(&self.rs[hub], &self.renamed)?,
                 by_id(&clone, &self.renamed)?,
             );
-            if a != b || b.values().any(|t| has_markers(t)) {
+            let forbidden =
+                |t: &str| has_markers(t) && (!self.draining_prose || markers_outside_prose(t));
+            if a != b || b.values().any(|t| forbidden(t)) {
                 let files: BTreeSet<String> = a
                     .keys()
                     .chain(b.keys())
-                    .filter(|k| a.get(*k) != b.get(*k) || b.get(*k).is_some_and(|t| has_markers(t)))
+                    .filter(|k| a.get(*k) != b.get(*k) || b.get(*k).is_some_and(|t| forbidden(t)))
                     .map(|k| file_key(k))
                     .collect();
                 let detail = files
@@ -1853,34 +1867,40 @@ impl Trial {
             // never to a Runes resolution (rn-52k).
             let mut miscredited = BTreeSet::new();
             let mut why = String::new();
-            let e = &self.rs[hub].engine;
-            for (p, _) in out.iter().filter(|(p, _)| p.ends_with(".md")) {
-                let Some(ann) = e.annotate(Path::new(p), None).map_err(err("annotate"))? else {
-                    continue;
-                };
-                let lines: Vec<&str> = ann.text.lines().collect();
-                let Some(at) = lines.iter().position(|l| *l == "## Comments") else {
-                    continue;
-                };
-                for (n, l) in lines.iter().enumerate().skip(at + 1) {
-                    if l.trim().is_empty() || *l == "---" {
-                        continue;
-                    }
-                    let Some(c) = ann.credits.iter().find(|c| c.lines.contains(&n)) else {
+            for e in self
+                .rs
+                .iter()
+                .map(|r| &r.engine)
+                .chain([&clone.engine, &fresh.engine])
+            {
+                for (p, _) in out.iter().filter(|(p, _)| p.ends_with(".md")) {
+                    let Some(ann) = e.annotate(Path::new(p), None).map_err(err("annotate"))? else {
                         continue;
                     };
-                    let text = testing::change_text(e, c.change).map_err(err("change text"))?;
-                    let runes = text
-                        .lines()
-                        .any(|t| t.starts_with("message = \"runes: resolve "));
-                    if runes || !text.contains(&format!("+ {l}\n")) {
-                        miscredited.insert(file_key(p));
-                        why.push_str(&format!(
-                            "{p} line {n} {l:?} credited to {}\n",
-                            text.lines()
-                                .find(|t| t.starts_with("message"))
-                                .unwrap_or("")
-                        ));
+                    let lines: Vec<&str> = ann.text.lines().collect();
+                    let Some(at) = lines.iter().position(|l| *l == "## Comments") else {
+                        continue;
+                    };
+                    for (n, l) in lines.iter().enumerate().skip(at + 1) {
+                        if l.trim().is_empty() || *l == "---" {
+                            continue;
+                        }
+                        let Some(c) = ann.credits.iter().find(|c| c.lines.contains(&n)) else {
+                            continue;
+                        };
+                        let text = testing::change_text(e, c.change).map_err(err("change text"))?;
+                        let runes = text
+                            .lines()
+                            .any(|t| t.starts_with("message = \"runes: resolve "));
+                        if runes || !text.contains(&format!("+ {l}\n")) {
+                            miscredited.insert(file_key(p));
+                            why.push_str(&format!(
+                                "{p} line {n} {l:?} credited to {}\n",
+                                text.lines()
+                                    .find(|t| t.starts_with("message"))
+                                    .unwrap_or("")
+                            ));
+                        }
                     }
                 }
             }
@@ -2026,7 +2046,30 @@ fn trial(
     stats: &mut BTreeMap<&'static str, u64>,
 ) -> Result<Option<(Failure, Ops)>, (String, Ops)> {
     let mut t = Trial::new(seed, k, file_deletes, authority).map_err(|e| (e, Vec::new()))?;
-    let res = t.run(steps).and_then(|_| t.check());
+    let mut res = t.run(steps).and_then(|_| t.check());
+    if res.is_err() && t.prose_escalated {
+        // Stop edits, drain held changes, then prove reports, clone bytes and comment credit.
+        t.draining_prose = true;
+        res = t.check();
+    }
+    if let Some(areas) = &t.escalated {
+        if std::env::var("RUNES_FUZZ_ESCALATED").is_ok() {
+            eprintln!("escalated: trial seed=0x{:x} ({areas})", t.seed);
+            if std::env::var("RUNES_FUZZ_ESCALATED").is_ok_and(|v| v == "log") {
+                for line in &t.log {
+                    eprintln!("    {line}");
+                }
+            }
+        }
+        *stats.entry("escalated_to_person").or_default() += 1;
+        *stats
+            .entry(if areas.contains("Comments") {
+                "escalated_comments"
+            } else {
+                "escalated_prose"
+            })
+            .or_default() += 1;
+    }
     for (key, v) in &t.stats {
         let e = stats.entry(key).or_default();
         if *key == "max_converge_passes" {
@@ -2035,12 +2078,7 @@ fn trial(
             *e += v;
         }
     }
-    let failed = !matches!(res, Ok(None))
-        && (t
-            .escalated
-            .as_ref()
-            .is_none_or(|areas| areas.contains("Comments"))
-            || std::env::var("RUNES_FUZZ_ESCALATED").is_ok_and(|v| v == "log"));
+    let failed = !matches!(res, Ok(None));
     if failed {
         if let Ok(dir) = std::env::var("RUNES_FUZZ_DUMP") {
             t.dump(&dir);
@@ -2049,35 +2087,6 @@ fn trial(
     match res {
         Ok(f) => Ok(f.map(|f| (f, t.log.clone()))),
         Err(_) if t.hub_drawn.is_some() => Ok(t.hub_drawn.take().map(|f| (f, t.log.clone()))),
-        Err(_) if t.escalated.is_some() => {
-            // Prose may require a person; comment ordering must finish automatically.
-            let areas = t.escalated.take().unwrap_or_default();
-            if std::env::var("RUNES_FUZZ_ESCALATED").is_ok() {
-                eprintln!("escalated: trial seed=0x{:x} ({areas})", t.seed);
-                if std::env::var("RUNES_FUZZ_ESCALATED").is_ok_and(|v| v == "log") {
-                    for l in &t.log {
-                        eprintln!("    {l}");
-                    }
-                }
-            }
-            *stats.entry("escalated_to_person").or_default() += 1;
-            if areas.contains("Comments") {
-                *stats.entry("escalated_comments").or_default() += 1;
-            } else {
-                *stats.entry("escalated_prose").or_default() += 1;
-            }
-            let found = t
-                .markers_recorded()
-                .and_then(|f| f.map_or_else(|| t.authority_touches_comments(), |f| Ok(Some(f))));
-            match found {
-                Ok(None) if areas.contains("Comments") => Err((
-                    format!("authority escalated comments: {areas}"),
-                    t.log.clone(),
-                )),
-                Ok(f) => Ok(f.map(|f| (f, t.log.clone()))),
-                Err(e) => Err((e, t.log.clone())),
-            }
-        }
         Err(e) => Err((e, t.log.clone())),
     }
 }
@@ -2175,6 +2184,16 @@ fn authority_comment_and_stale_marker_regressions_converge() {
             "0x{seed:x}"
         );
     }
+}
+
+#[test]
+fn authority_prose_escalation_preserves_clone_reports_and_comments() {
+    let mut stats = BTreeMap::new();
+    let outcome = trial(0xa0e1_007b, 4, 40, false, true, &mut stats);
+    assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+    assert_eq!(stats.get("escalated_prose"), Some(&1));
+    assert!(stats.get("escalated_at_end").copied().unwrap_or(0) > 0);
+    assert!(stats.get("rebuilt").copied().unwrap_or(0) > 0);
 }
 
 /// What a trial produced: its op log, its outcome, every change on every
