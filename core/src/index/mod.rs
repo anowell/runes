@@ -1254,6 +1254,21 @@ pub fn settle_path(store: &Store, rel: &Path) -> Result<Option<CacheRow>> {
     healing(store, || settle_path_on(&*get(store)?, rel))
 }
 
+/// Compare bytes with the channel's cached content hash, ignoring marker labels.
+/// Reads the bytes supplied by the caller, so preserved mtimes cannot hide a draft.
+pub fn matches_recorded(store: &Store, rel: &Path, bytes: &[u8]) -> Result<bool> {
+    healing(store, || {
+        let index = get(store)?;
+        let recorded: Option<String> = index
+            .conn
+            .prepare_cached("SELECT recorded FROM runes WHERE path = ?1")?
+            .query_row([rel_string(rel)], |row| row.get(0))
+            .optional()?
+            .flatten();
+        Ok(recorded.is_some_and(|hash| hash == scan::hash(bytes)))
+    })
+}
+
 fn settle_path_on(index: &Index, rel: &Path) -> Result<Option<CacheRow>> {
     let rel = rel_string(rel);
     let rows = query(
