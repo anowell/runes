@@ -154,8 +154,17 @@ Tests: `core/tests/save.rs`; `cli/tests/merge_on_save.rs`
 `agent_commit_never_takes_human_draft`, `comment_keeps_unrecorded_draft`,
 `edit_against_a_rune_deleted_meanwhile`,
 `edit_against_a_rune_moved_meanwhile`,
-`draft_id_taken_meanwhile_is_reassigned`,
+`draft_id_taken_meanwhile_is_refused`,
 `concurrent_mixed_writers_lose_nothing`).
+
+A never-recorded draft can already have references. If another replica brings
+a recorded rune with its ID, both files remain and committing the draft refuses
+with their paths and indexed referrers. Looking up or adding a reference to the
+ambiguous ID refuses too. Assign the draft a fresh root ID and matching filename,
+then explicitly reconcile references that meant it; references to the incoming
+rune stay unchanged. `runes new --project <store>:<project> <title> --no-commit`
+can allocate a fresh ID. Keep both versions until their identities and references
+are reconciled. Runes does not automatically reassign either ID.
 
 Commands that remove or move a file (`archive`, `delete`, `restore`,
 `move`) follow the same draft rule: they record their own edit on the

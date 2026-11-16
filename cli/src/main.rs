@@ -1381,10 +1381,13 @@ fn resolve_full_id(store: &Store, full_id: &str) -> Result<PathBuf> {
         Ok(rel) => Ok(store.path.join(rel)),
         Err(err) => {
             // An old id the index saw renamed (rn-7up): follow it, and say so.
-            if let Ok(Some((new_id, rel))) = cache::renamed(store, full_id) {
-                if store.path.join(&rel).is_file() {
-                    eprintln!("note: {full_id} is now {new_id}");
-                    return Ok(store.path.join(rel));
+            // Current duplicate holders must remain ambiguous even if an old alias exists.
+            if layout::resolve(&store.path, full_id)?.is_empty() {
+                if let Ok(Some((new_id, rel))) = cache::renamed(store, full_id) {
+                    if store.path.join(&rel).is_file() {
+                        eprintln!("note: {full_id} is now {new_id}");
+                        return Ok(store.path.join(rel));
+                    }
                 }
             }
             Err(err)
@@ -1497,7 +1500,8 @@ fn new_short_id(store: &Store, project: &str, dir: &Path) -> Result<String> {
             if in_dir.contains(short) {
                 return Ok(true);
             }
-            Ok(cache::lookup_path(store, &format!("{project}-{short}"))?.is_some())
+            Ok(cache::paths_of(store, &format!("{project}-{short}"))?
+                .is_some_and(|paths| !paths.is_empty()))
         });
     }
     let all = layout::project_ids(&store.path, project)?;
@@ -1706,8 +1710,7 @@ fn commit_store_changes(
 /// What [`commit_scope`] did besides recording.
 #[derive(Default)]
 struct Committed {
-    /// Drafts given a new id because theirs was taken meanwhile, as (old
-    /// id, new id).
+    /// Retained JSON field; collisions now require explicit reconciliation.
     reassigned: Vec<(String, String)>,
     /// Paths not recorded (only when screened, see [`screen`]).
     skipped: Vec<screen::Skipped>,
@@ -1768,13 +1771,8 @@ fn commit_scope(
         }
         paths.retain(|p| p != &mv.from);
     }
-    let mut reassigned = Vec::new();
-    for path in paths.iter_mut() {
-        if let Some((old, new, rel)) = reassign_taken_draft(store, &engine, path)? {
-            eprintln!("note: {old} was taken meanwhile by another rune; this draft is now {new}");
-            reassigned.push((old, new));
-            *path = rel;
-        }
+    for path in &paths {
+        check_draft_id_available(store, &engine, path)?;
     }
     if screened {
         let (keep, skip) = screen::screen(&engine, std::mem::take(&mut paths), project_wide)?;
@@ -1851,7 +1849,7 @@ fn commit_scope(
         )));
     }
     Ok(Committed {
-        reassigned,
+        reassigned: Vec::new(),
         skipped,
         recorded: recorded.iter().filter(|r| r.is_some()).count(),
     })
@@ -1899,25 +1897,15 @@ fn removed_by_hand(
     ))))
 }
 
-/// A draft (a rune file never recorded) whose id a recorded rune took
-/// meanwhile, for example one that arrived from another replica, gets a
-/// fresh id before it is recorded (rn-ghj): nothing refers to an
-/// unrecorded draft, so this loses nothing, while recording it would make a
-/// duplicate id. Returns (old id, new id, new store-relative path).
-fn reassign_taken_draft(
-    store: &Store,
-    engine: &Engine,
-    rel: &Path,
-) -> Result<Option<(String, String, PathBuf)>> {
+/// Refuse a taken draft id: existing references may mean either rune,
+/// so changing only the draft's identity would silently retarget them.
+fn check_draft_id_available(store: &Store, engine: &Engine, rel: &Path) -> Result<()> {
     let full = store.path.join(rel);
-    if !full.is_file()
-        || rel.file_name().and_then(|n| n.to_str()) == Some(layout::MILESTONE_FILE)
-        || engine.is_tracked(rel)?
-    {
-        return Ok(None);
+    if !full.is_file() || engine.is_tracked(rel)? {
+        return Ok(());
     }
     let Some(id) = layout::path_id(rel) else {
-        return Ok(None);
+        return Ok(());
     };
     // Every file holding the id: the index, caught up with the channel
     // first, holds every recorded rune; without an index, the project's
@@ -1935,27 +1923,35 @@ fn reassign_taken_draft(
             candidates.push(parent.join(name));
         }
     }
-    let taken = candidates.iter().any(|other| {
-        other != rel
-            && layout::path_matches(other, &id)
-            && engine.is_tracked(other).unwrap_or(false)
-    });
-    if !taken {
-        return Ok(None);
+    candidates.sort();
+    candidates.dedup();
+    let mut taken = Vec::new();
+    for other in candidates {
+        if other != rel && layout::path_matches(&other, &id) && engine.is_tracked(&other)? {
+            taken.push(other.display().to_string());
+        }
     }
-    let mut doc = parse_doc(&full)?;
+    if taken.is_empty() {
+        return Ok(());
+    }
+    let mut referring: Vec<_> = cache::referrers(store, &id)?
+        .into_iter()
+        .map(|r| format!("{} ({})", r.id, r.kind))
+        .collect();
+    referring.sort();
+    referring.dedup();
+    let references = if referring.is_empty() {
+        String::new()
+    } else {
+        format!(" Indexed references: {}.", referring.join(", "))
+    };
     let parsed = parse_full_id(&id)?;
-    let dir = full
-        .parent()
-        .ok_or_else(|| Error::new("Invalid rune path"))?
-        .to_path_buf();
-    let short = new_short_id(store, &parsed.project, &dir)?;
-    let new_id = format!("{}-{short}", parsed.project);
-    doc.id = new_id.clone();
-    let new_full = dir.join(layout::rune_file_name(&short, &doc.title));
-    write_atomic(&new_full, render_doc(&doc))?;
-    fs::remove_file(&full)?;
-    Ok(Some((id, new_id, store_rel(store, &new_full))))
+    Err(Error::new(format!(
+        "Draft {id} at {} shares its ID with recorded rune(s): {}.{references} References may mean either rune. \
+         Give the draft a fresh root ID and matching filename (use `runes new --project {}:{} <title> --no-commit` \
+         to allocate an ID), then review references to {id} before committing. Keep both versions until reconciled.",
+        rel.display(), taken.join(", "), store.name, parsed.project
+    )))
 }
 
 /// Whether `.mailmap` has an edit to record with the next change. Its

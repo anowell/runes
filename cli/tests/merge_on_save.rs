@@ -428,10 +428,9 @@ fn edit_against_a_rune_moved_meanwhile() {
     s.assert_clean();
 }
 
-/// A draft (never recorded) whose id another rune took meanwhile, here one
-/// pulled from another replica, gets a fresh id when it is committed.
+/// A draft whose id another rune took remains intact for explicit reconciliation.
 #[test]
-fn draft_id_taken_meanwhile_is_reassigned() {
+fn draft_id_taken_meanwhile_is_refused() {
     let s = setup("mos-taken");
     s.new_rune("Seed");
     let draft = s.json(&["new", "--project", "test:proj", "My draft", "--no-commit"]);
@@ -468,22 +467,12 @@ fn draft_id_taken_meanwhile_is_reassigned() {
         runes_core::merge::testing::pull(&ours, &lock, &them, &mut |_| {}).unwrap();
     }
     assert!(draft_path.exists(), "the pull removed the draft");
-    let out = s.run(&["--json", "commit", &draft_id]);
-    // The id resolves to two files: commit by path is the way in.
-    let committed = if out.status.success() {
-        serde_json::from_str::<Value>(&String::from_utf8_lossy(&out.stdout)).unwrap()
-    } else {
-        s.json(&["commit", "--store", "test"])
-    };
-    let reassigned = committed["reassigned"].as_array().unwrap();
-    assert_eq!(reassigned.len(), 1, "{committed}");
-    assert_eq!(reassigned[0]["from"], draft_id.as_str());
-    let new_id = reassigned[0]["to"].as_str().unwrap();
-    assert_ne!(new_id, draft_id);
-    assert!(s.text(new_id).contains("# My draft"));
-    assert!(s.text(new_id).contains(&format!("task \"{new_id}\"")));
-    assert!(!draft_path.exists());
-    s.assert_clean();
+    let before = fs::read(&draft_path).unwrap();
+    let out = s.run(&["commit", "--store", "test"]);
+    assert!(!out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains(&draft_id));
+    assert_eq!(fs::read(&draft_path).unwrap(), before);
+    assert!(!s.engine().is_tracked(&rel).unwrap());
     let _ = fs::remove_dir_all(&other);
 }
 
@@ -491,7 +480,7 @@ fn draft_id_taken_meanwhile_is_reassigned() {
 /// before it arrived (decision 162's gap): the check catches the index up
 /// first, so the id is still seen as taken and no two runes share it.
 #[test]
-fn draft_id_taken_in_another_bucket_is_reassigned() {
+fn draft_id_taken_in_another_bucket_is_refused() {
     let s = setup("mos-taken-elsewhere");
     s.new_rune("Seed");
     let draft = s.json(&["new", "--project", "test:proj", "My draft", "--no-commit"]);
@@ -532,18 +521,154 @@ fn draft_id_taken_in_another_bucket_is_reassigned() {
         runes_core::merge::testing::pull(&ours, &lock, &them, &mut |_| {}).unwrap();
     }
     assert!(s.path.join(&theirs_rel).exists());
-    let committed = s.json(&["commit", "--store", "test"]);
-    let reassigned = committed["reassigned"].as_array().unwrap();
-    assert_eq!(reassigned.len(), 1, "{committed}");
-    assert_eq!(reassigned[0]["from"], draft_id.as_str());
+    let before = fs::read(&draft_path).unwrap();
+    let out = s.run(&["commit", "--store", "test"]);
+    assert!(!out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains(theirs_rel.to_str().unwrap()));
+    assert_eq!(fs::read(&draft_path).unwrap(), before);
     let tracked = s.engine().tracked_files().unwrap();
     let holders: Vec<_> = tracked
         .iter()
         .filter(|p| runes_core::layout::path_matches(p, &draft_id))
         .collect();
     assert_eq!(holders, vec![&theirs_rel], "two runes hold {draft_id}");
-    s.assert_clean();
     let _ = fs::remove_dir_all(&other);
+}
+
+#[test]
+fn a_taken_draft_id_never_silently_retargets_existing_references() {
+    for shape in ["clean", "conflicted", "unparsable"] {
+        let s = setup(&format!("mos-taken-references-{shape}"));
+        s.new_rune("Seed");
+        let other = s.env.home().join("remote");
+        copy_dir(&s.path, &other);
+        let draft = s.json(&["new", "--project", "test:proj", "My draft", "--no-commit"]);
+        let id = draft["id"].as_str().unwrap();
+        let path = PathBuf::from(draft["path"].as_str().unwrap());
+        let rel = path.strip_prefix(&s.path).unwrap().to_path_buf();
+        let local = s.new_rune("Points at my draft");
+        s.ok(&["edit", &local, "--dep", id]);
+        let local_path = s.file(&local);
+        let local_before = fs::read(&local_path).unwrap();
+        match shape {
+            "unparsable" => fs::write(&path, "Unparsed draft content\n").unwrap(),
+            "conflicted" => {
+                let text = fs::read_to_string(&path).unwrap();
+                fs::write(
+                    &path,
+                    format!("{text}\n>>>>>>> 1\nleft\n======= 1\nright\n<<<<<<< 1\n"),
+                )
+                .unwrap();
+            }
+            _ => {}
+        }
+        let draft_before = fs::read(&path).unwrap();
+
+        let theirs = rel.with_file_name(format!("{}--theirs.md", id.trim_start_matches("proj-")));
+        let remote_ref = rel.with_file_name("rf1--remote-reference.md");
+        fs::write(
+            other.join(&theirs),
+            format!("---\ntask \"{id}\" {{\n  status \"todo\"\n}}\n---\n\n# Theirs\n"),
+        )
+        .unwrap();
+        fs::write(other.join(&remote_ref), format!("---\ntask \"proj-rf1\" {{\n  status \"todo\"\n  dep \"{id}\"\n}}\n---\n\n# Points at theirs\n")).unwrap();
+        let them = Engine::open(&other).unwrap();
+        let lock = them.lock_write().unwrap();
+        them.record(
+            &lock,
+            &[theirs.clone(), remote_ref.clone()],
+            &ChangeMeta::new("theirs", Author::new("them", "them@x")),
+        )
+        .unwrap()
+        .unwrap();
+        drop(lock);
+        s.ok(&["store", "remote", "add", "origin", other.to_str().unwrap()]);
+        let pulled = s.run(&["pull", "--json"]);
+        assert!(
+            pulled.status.success() || pulled.status.code() == Some(3),
+            "{}",
+            stderr(&pulled)
+        );
+        let ours = s.engine();
+
+        let ambiguous = s.run(&["show", id]);
+        assert!(
+            !ambiguous.status.success(),
+            "ambiguous id resolved: {}",
+            String::from_utf8_lossy(&ambiguous.stdout)
+        );
+        let listed = s.json(&["list", "--all"]);
+        assert_eq!(
+            listed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["id"] == id)
+                .count(),
+            2,
+            "{listed}"
+        );
+        let local_shown = s.json(&["show", &local]);
+        assert!(local_shown["deps"][0]["status"].is_null(), "{local_shown}");
+        let edit = s.run(&["edit", id, "--label", "ambiguous"]);
+        assert!(!edit.status.success(), "ambiguous mutation succeeded");
+        let added = s.run(&["edit", "proj-rf1", "--milestone", id]);
+        assert!(!added.status.success(), "ambiguous reference was accepted");
+        // Rebuilding the cache must retain ambiguity, including unparsable rows.
+        for suffix in ["", "-wal", "-shm"] {
+            let db = s
+                .env
+                .runes_home()
+                .join(format!("cache/test.index.sqlite{suffix}"));
+            if db.exists() {
+                fs::remove_file(db).unwrap();
+            }
+        }
+        assert!(!s.run(&["show", id]).status.success());
+        s.json(&["list", "--all"]);
+        assert!(!s.run(&["show", id]).status.success());
+        let before = ours.channel_position().unwrap();
+        let remote_before = fs::read(s.path.join(&remote_ref)).unwrap();
+        let out = s.run(&["commit", "--store", "test"]);
+        assert!(
+            !out.status.success(),
+            "collision reassigned: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let error = stderr(&out);
+        for text in [
+            id,
+            rel.to_str().unwrap(),
+            theirs.to_str().unwrap(),
+            &local,
+            "proj-rf1",
+        ] {
+            assert!(error.contains(text), "{text}: {error}");
+        }
+        assert_eq!(ours.channel_position().unwrap(), before);
+        assert_eq!(fs::read(&path).unwrap(), draft_before);
+        assert_eq!(fs::read(local_path).unwrap(), local_before);
+        assert_eq!(fs::read(s.path.join(&remote_ref)).unwrap(), remote_before);
+        if shape == "clean" {
+            // Follow the guidance: allocate an ID, preserve the original,
+            // and explicitly retarget only the reference that meant this draft.
+            let fresh = s.json(&["new", "--project", "test:proj", "Reconciled", "--no-commit"]);
+            let new_id = fresh["id"].as_str().unwrap();
+            let new_path = Path::new(fresh["path"].as_str().unwrap());
+            let text = String::from_utf8(draft_before.clone())
+                .unwrap()
+                .replacen(id, new_id, 1);
+            fs::write(new_path, text).unwrap();
+            s.ok(&["edit", &local, "--remove-dep", id, "--dep", new_id]);
+            let backup = s.env.home().join("original-draft.md");
+            fs::rename(&path, &backup).unwrap();
+            s.ok(&["commit", new_id]);
+            assert_eq!(fs::read(backup).unwrap(), draft_before);
+            assert!(s.recorded(&local).contains(&format!("dep \"{new_id}\"")));
+            assert!(s.recorded(new_id).contains("# My draft"));
+            assert_eq!(fs::read(s.path.join(&remote_ref)).unwrap(), remote_before);
+        }
+    }
 }
 
 fn copy_dir(from: &Path, to: &Path) {

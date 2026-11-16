@@ -83,7 +83,16 @@ pub fn check_target(store: &Store, what: &str, target: &str) -> Result<()> {
         .filter(|rel| layout::path_matches(rel, target) && store.path.join(rel).is_file())
     {
         Some(rel) => Some(rel),
-        None => layout::resolve(&store.path, target)?.into_iter().next(),
+        None => {
+            let paths = layout::resolve(&store.path, target)?;
+            if paths.len() > 1 {
+                return Err(Error::new(format!(
+                    "{what} '{target}': ambiguous id held by {}; reconcile the IDs before adding a reference",
+                    paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                )));
+            }
+            paths.into_iter().next()
+        }
     };
     if let Some(rel) = found {
         // A deleted rune's tombstone keeps its id taken, but nothing new may
