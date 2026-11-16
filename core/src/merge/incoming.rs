@@ -37,6 +37,7 @@
 use super::graph::{e, View};
 use super::save::{draft_meta, fork_back, preview, record_from, Base};
 use super::{resolve_vertices, Conflict, Report};
+use crate::engine::drafts::BeforeHashes;
 use crate::engine::raw::{self, RawTxn};
 use crate::engine::{ChangeHash, Engine, WriteLock};
 use crate::{Error, Result};
@@ -190,13 +191,22 @@ fn amended_and_dependents(
 /// finished by the next command that takes the write lock (which never
 /// plans twice: a plan is saved before the first file is written).
 pub fn after_apply(engine: &Engine, lock: &WriteLock, applied: &[ChangeHash]) -> Result<Incoming> {
+    after_apply_with_hashes(engine, lock, applied, None)
+}
+
+pub(crate) fn after_apply_with_hashes(
+    engine: &Engine,
+    lock: &WriteLock,
+    applied: &[ChangeHash],
+    before: Option<&BeforeHashes>,
+) -> Result<Incoming> {
     let Some(from) = first_position(engine, applied)? else {
         return Ok(Incoming::default());
     };
     if read_marker(engine)?.is_none() {
         write_marker(engine, from)?;
     }
-    let mut out = output_from(engine, lock, from)?;
+    let mut out = output_from_with_hashes(engine, lock, from, before)?;
     out.applied = applied.to_vec();
     Ok(out)
 }
@@ -642,7 +652,16 @@ impl Plan {
 /// Bring the working copy up to the channel for the changes at log
 /// positions `from..` (see the module doc), then drop the marker.
 fn output_from(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Incoming> {
-    let plan = plan(engine, lock, from)?;
+    output_from_with_hashes(engine, lock, from, None)
+}
+
+fn output_from_with_hashes(
+    engine: &Engine,
+    lock: &WriteLock,
+    from: u64,
+    before: Option<&BeforeHashes>,
+) -> Result<Incoming> {
+    let plan = plan(engine, lock, from, before)?;
     fail_point("incoming-plan")?;
     crate::write_atomic(&engine.raw_dot_dir().join(PLAN), plan.render())?;
     raw::raw_crash_point("incoming-after-plan");
@@ -668,7 +687,17 @@ fn finish(engine: &Engine, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
+fn plan(
+    engine: &Engine,
+    lock: &WriteLock,
+    from: u64,
+    before: Option<&BeforeHashes>,
+) -> Result<Plan> {
+    // A proof from another batch or a rewritten prefix is never old-state evidence.
+    let old_proof = before.filter(|proof| {
+        proof.position.changes == from
+            && engine.state_after(from).ok().as_ref() == Some(&proof.position.state)
+    });
     // The touched files, where they are and where they go, and their text
     // after the changes (before Runes' resolutions).
     let mut targets = Vec::new();
@@ -737,7 +766,10 @@ fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
                     .get(&t.v)
                     .is_some_and(|n| super::same_rendering(n.as_bytes(), b))
         });
-        if !known && bytes.is_some() {
+        let known_before = bytes
+            .as_deref()
+            .is_some_and(|b| old_proof.is_some_and(|proof| proof.matches(t.v, at, b)));
+        if !known && !known_before && bytes.is_some() {
             need_old = true;
         }
         disk.insert(t.v, bytes);
@@ -749,7 +781,10 @@ fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
         let fork = fork_back(engine, &txn, &channel, &newer)?;
         let view = View::new(engine.raw_changes(), &txn, &fork);
         for t in targets.iter().filter(|t| !t.dir && t.old.is_some()) {
-            if raw::raw_is_alive(&txn, &fork, t.v)? {
+            let cached = disk.get(&t.v).and_then(|b| b.as_deref()).is_some_and(|b| {
+                old_proof.is_some_and(|proof| proof.matches(t.v, t.old.as_deref().unwrap(), b))
+            });
+            if !cached && raw::raw_is_alive(&txn, &fork, t.v)? {
                 old_text.insert(t.v, view.text(t.v)?);
             }
         }
@@ -783,7 +818,12 @@ fn plan(engine: &Engine, lock: &WriteLock, from: u64) -> Result<Plan> {
         // did before the batch: a file holding the same conflicted lines
         // is that state too (`same_conflicted_lines`).
         let is_known = |b: &[u8]| {
-            before.is_some_and(|o| {
+            old_proof.is_some_and(|proof| {
+                t.old
+                    .as_ref()
+                    .or(t.new.as_ref())
+                    .is_some_and(|at| proof.matches(t.v, at, b))
+            }) || before.is_some_and(|o| {
                 super::same_rendering(o.as_bytes(), b)
                     || super::same_conflicted_lines(o.as_bytes(), b)
             }) || mid

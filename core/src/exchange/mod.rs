@@ -36,6 +36,7 @@ fn their_state(state: String) -> Result<String> {
 use crate::{Error, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const PROTOCOL_MIN: u64 = 1;
 pub const PROTOCOL_MAX: u64 = 1;
@@ -116,6 +117,16 @@ pub fn receive_batch_with(
     ctx: &PushContext<'_>,
     policy: &dyn ReceivePolicy,
 ) -> Result<ApplyOutcome> {
+    receive_batch_with_hashes(engine, changes, ctx, policy, None)
+}
+
+fn receive_batch_with_hashes(
+    engine: &Engine,
+    changes: &[(ChangeHash, Vec<u8>)],
+    ctx: &PushContext<'_>,
+    policy: &dyn ReceivePolicy,
+    source: Option<&dyn crate::engine::RecordedHashSource>,
+) -> Result<ApplyOutcome> {
     let batch: Vec<(ChangeHash, &[u8])> = changes.iter().map(|(h, b)| (*h, b.as_slice())).collect();
     let checked = engine.check_received(&batch)?;
     let judged = engine.judge_received(&checked)?;
@@ -129,7 +140,7 @@ pub fn receive_batch_with(
             }
         }
         let hashes: Vec<ChangeHash> = changes.iter().map(|(h, _)| *h).collect();
-        apply_batch(engine, &hashes)
+        apply_batch_cached(engine, &hashes, source)
     })();
     if result.is_err() {
         let lock = engine.lock_write()?;
@@ -140,6 +151,14 @@ pub fn receive_batch_with(
 
 /// Check, save and apply received change files as one batch.
 pub fn receive_batch(engine: &Engine, changes: &[(ChangeHash, Vec<u8>)]) -> Result<ApplyOutcome> {
+    receive_batch_cached(engine, changes, None)
+}
+
+fn receive_batch_cached(
+    engine: &Engine,
+    changes: &[(ChangeHash, Vec<u8>)],
+    source: Option<&dyn crate::engine::RecordedHashSource>,
+) -> Result<ApplyOutcome> {
     let mut saved = Vec::new();
     let result = (|| {
         let batch: Vec<(ChangeHash, &[u8])> =
@@ -150,7 +169,7 @@ pub fn receive_batch(engine: &Engine, changes: &[(ChangeHash, Vec<u8>)]) -> Resu
             }
         }
         let hashes: Vec<ChangeHash> = changes.iter().map(|(h, _)| *h).collect();
-        apply_batch(engine, &hashes)
+        apply_batch_cached(engine, &hashes, source)
     })();
     if result.is_err() {
         // A refused batch leaves no change file behind.
@@ -163,8 +182,16 @@ pub fn receive_batch(engine: &Engine, changes: &[(ChangeHash, Vec<u8>)]) -> Resu
 /// Apply saved change files as one batch, under the store's write lock,
 /// (merge's post-apply step included), then check their signatures.
 pub fn apply_batch(engine: &Engine, hashes: &[ChangeHash]) -> Result<ApplyOutcome> {
+    apply_batch_cached(engine, hashes, None)
+}
+
+fn apply_batch_cached(
+    engine: &Engine,
+    hashes: &[ChangeHash],
+    source: Option<&dyn crate::engine::RecordedHashSource>,
+) -> Result<ApplyOutcome> {
     let lock = engine.lock_write()?;
-    let applied = engine.apply_received(&lock, hashes)?;
+    let applied = engine.apply_received_with_recorded_hashes(&lock, hashes, source)?;
     let mut clock = crate::profile::clock();
     let conflicts = applied.conflicts.clone();
     drop(lock);
@@ -245,6 +272,7 @@ pub struct Server {
     /// `hello`.
     authority: bool,
     domain: PutReport,
+    recorded_hashes: Option<Arc<dyn crate::engine::RecordedHashSource>>,
 }
 
 /// A store whose engine directory (`engine::DOT_DIR`) holds this file is its store's authority when
@@ -307,7 +335,18 @@ impl Server {
             created: false,
             authority: false,
             domain: PutReport::default(),
+            recorded_hashes: None,
         }
+    }
+
+    /// Receiver-owned optional index evidence. The peer cannot choose its source;
+    /// absent/stale evidence uses native rendering without changing acceptance.
+    pub fn with_recorded_hashes(
+        mut self,
+        source: Arc<dyn crate::engine::RecordedHashSource>,
+    ) -> Self {
+        self.recorded_hashes = Some(source);
+        self
     }
 
     /// Serve as the store's authority (also when the store holds
@@ -483,7 +522,7 @@ impl Server {
         let engine = self.engine()?;
         put_barrier();
         let out = match &self.options.policy {
-            None => receive_batch(engine, changes)?,
+            None => receive_batch_cached(engine, changes, self.recorded_hashes.as_deref())?,
             Some(policy) => {
                 let ctx = PushContext {
                     pusher: self.options.pusher.as_deref(),
@@ -493,7 +532,13 @@ impl Server {
                     protocol: self.version.unwrap_or(PROTOCOL_MIN),
                     created: self.created,
                 };
-                receive_batch_with(engine, changes, &ctx, policy.as_ref())?
+                receive_batch_with_hashes(
+                    engine,
+                    changes,
+                    &ctx,
+                    policy.as_ref(),
+                    self.recorded_hashes.as_deref(),
+                )?
             }
         };
         let mut paths = out.applied.paths;
@@ -660,7 +705,18 @@ pub struct PushReport {
 /// Fetch the changes the peer has and this store lacks, and apply them
 /// here as one batch (under this store's lock, with `hook`).
 pub fn pull(engine: &Engine, peer: &mut dyn Peer, remote: &str) -> Result<PullReport> {
-    pull_saving(engine, peer, remote, Saving::Atomic)
+    pull_with_recorded_hashes(engine, peer, remote, None)
+}
+
+/// Pull with optional receiver-configured recorded hashes. Every apply batch
+/// obtains a fresh snapshot for its exact native pre-batch state.
+pub fn pull_with_recorded_hashes(
+    engine: &Engine,
+    peer: &mut dyn Peer,
+    remote: &str,
+    source: Option<&dyn crate::engine::RecordedHashSource>,
+) -> Result<PullReport> {
+    pull_saving(engine, peer, remote, Saving::Atomic, source)
 }
 
 fn pull_saving(
@@ -668,6 +724,7 @@ fn pull_saving(
     peer: &mut dyn Peer,
     remote: &str,
     saving: Saving,
+    source: Option<&dyn crate::engine::RecordedHashSource>,
 ) -> Result<PullReport> {
     let root = engine.root().to_path_buf();
     let mut hints = Hints::load(&root, remote);
@@ -765,7 +822,7 @@ fn pull_saving(
     let outcome = if missing.is_empty() {
         ApplyOutcome::default()
     } else {
-        match apply_batch(engine, &missing) {
+        match apply_batch_cached(engine, &missing, source) {
             Ok(outcome) => outcome,
             Err(e) => {
                 // A refused batch leaves no change file behind.
@@ -965,7 +1022,7 @@ pub fn clone(root: &Path, peer: &mut dyn Peer, remote: &str) -> Result<PullRepor
         fs::remove_dir_all(&partial)?;
     }
     let built = Engine::init_with_id(&partial, &id).and_then(|engine| {
-        let report = pull_saving(&engine, peer, remote, Saving::Building)?;
+        let report = pull_saving(&engine, peer, remote, Saving::Building, None)?;
         drop(engine);
         if root.exists() {
             fs::remove_dir(root)?;

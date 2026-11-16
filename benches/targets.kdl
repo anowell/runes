@@ -110,7 +110,10 @@ target "comment.one" tier="standard" gate=#false owner="rn-ghj"
 // 13.2/13.2/40.6ms; apply.place-new 3.2/3.7/3.7ms.
 // Focused 30-run pass (2026-11-16): bulk.1000 p50/p95 1115/1296ms with
 // file fsync restored and cached-hash draft checks; catch-up 215/355ms.
-// Both retain their failing plan gates. fold.detect-1000 remains deferred.
+// The caps remain unchanged; fold.detect-1000 now measures the cached incoming detector.
+// Both cases read all 1000 files; detect-1000 includes ten equal-stat drafts.
+target "fold.detect-1000" tier="standard" p95-ms=50 gate=#true owner="rn-ghj"
+target "fold.detect-clean-1000" tier="standard" p95-ms=50 gate=#true owner="rn-ghj"
 target "fold.one" tier="standard" p95-ms=20 gate=#true owner="rn-ghj"
 target "apply.place-new" tier="standard" p95-ms=20 gate=#true owner="rn-ghj"
 target "bulk.1000" tier="standard" p95-ms=1000 gate=#true owner="rn-ghj"
@@ -134,7 +137,7 @@ target "merge.field-resolve" tier="small" p95-ms=31 gate=#true owner="rn-zzo"
 target "commit.merge-clean" tier="small" p95-ms=80 gate=#true owner="rn-ghj"
 target "commit.merge-conflict" tier="small" p95-ms=500 gate=#true owner="rn-ghj"
 target "fold.one" tier="small" p95-ms=31 gate=#true owner="rn-ghj"
-target "sync.noop" tier="standard" p95-ms=50 gate=#false owner="rn-esd"
+target "sync.noop" tier="standard" p95-ms=50 gate=#true owner="rn-esd"
 target "sync.authority-noop" tier="standard" p95-ms=50 gate=#true owner="rn-25l"
 target "pull.100" tier="standard" gate=#false owner="rn-esd"
 target "push.100" tier="standard" gate=#false owner="rn-esd"

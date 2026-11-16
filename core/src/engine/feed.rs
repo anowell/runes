@@ -241,7 +241,11 @@ impl Engine {
         Ok(if is_dir { Touched::Dir } else { Touched::File })
     }
 
-    fn key_of_position<T: GraphTxnT>(&self, t: &T, pos: &Position<ChangeId>) -> Result<String> {
+    pub(crate) fn key_of_position<T: GraphTxnT>(
+        &self,
+        t: &T,
+        pos: &Position<ChangeId>,
+    ) -> Result<String> {
         let hash: Hash = t
             .get_external(&pos.change)
             .map_err(|e| Error::new(format!("external: {e}")))?
