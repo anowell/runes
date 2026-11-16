@@ -240,7 +240,7 @@ fn after_swap(swap: &runes_core::migrate::cutover::Swap) {
         swap.backup_store().display()
     ));
     tell("Next, before any agent runs again:");
-    tell("  1. keep every agent stopped: the previous (jj-era) runes binary is NOT locked out. It still lists the store, writes edits it cannot record, and creates new runes outside the buckets. This build never records those new runes (`runes store doctor` lists them) and keeps its own index file, but an edit the old binary wrote stays in the file as an unrecorded edit;");
+    tell("  1. keep every agent stopped: converted stores are removed from jj-era configuration and default discovery, but explicitly choosing the old backend and path can still write incompatible files;");
     tell("  2. relink the installed runes (e.g. ~/bin/runes) to this build;");
     tell("  3. then resume agents. To undo: `runes store doctor <store> --rollback` (refused once the store holds new changes).");
 }
