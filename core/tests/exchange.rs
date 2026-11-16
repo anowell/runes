@@ -1802,3 +1802,95 @@ fn authority_domain_reports_survive_noop_sessions_and_target_creation() {
         assert!(fixed.report.dangling.is_empty(), "{:?}", fixed.report);
     }
 }
+
+#[test]
+fn authority_prose_details_survive_wire_and_noop_sessions() {
+    let (a, b) = pair("authority-prose-details");
+    let hub = TempStore::new("authority-prose-details-hub", &store_id(7));
+    let path = a.new_rune("prose", "Original body.");
+    pull(&b, &a);
+    pull(&hub, &a);
+    for (replica, who, body) in [
+        (&a, "alice\u{1b}[31m@example.com", "Alice's body."),
+        (&b, "bob@example.com", "Bob's body."),
+    ] {
+        fs::write(replica.root.join(&path), rune("prose", body)).unwrap();
+        let lock = replica.engine.lock_write().unwrap();
+        replica
+            .engine
+            .record(
+                &lock,
+                std::slice::from_ref(&path),
+                &ChangeMeta::new("edit", Author::new(who, who)),
+            )
+            .unwrap();
+    }
+    let send = |replica: &TempStore| {
+        exchange::push(
+            &replica.engine,
+            &mut hub.server().with_authority(true),
+            "hub",
+            None,
+        )
+        .unwrap()
+    };
+    assert!(send(&a).report.conflicts.is_empty());
+    let later = send(&b);
+    assert_eq!(later.report.conflicts, vec![path.clone()]);
+    let details = later.report.conflict_details.unwrap();
+    let prompt = &details[0].prompt;
+    assert!(
+        prompt.contains("alice\\u{1b}[31m@example.com") && prompt.contains("bob@example.com"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains('\u{1b}'));
+    let mut output = Vec::new();
+    let mut input = hello(&store_id(7));
+    input.extend(frame(serde_json::json!({"op": "put", "hashes": []})));
+    wire::serve(
+        &mut hub.server().with_authority(true),
+        &mut Cursor::new(input),
+        &mut output,
+    )
+    .unwrap();
+    let mut client = Wire::new(Cursor::new(output), Vec::new());
+    client.hello(Some(&store_id(7))).unwrap();
+    assert_eq!(
+        client.domain_report().conflict_details,
+        Some(details.clone())
+    );
+    assert_eq!(
+        client.put(&[]).unwrap().conflict_details,
+        Some(details.clone())
+    );
+    let noop = send(&b);
+    assert!(noop.sent.is_empty());
+    assert_eq!(noop.report.conflict_details, Some(details));
+    assert!(hub.read(&path).contains("Alice's body.") && hub.read(&path).contains("Bob's body."));
+}
+
+#[test]
+fn authority_conflict_details_are_optional_and_bounded() {
+    let base =
+        serde_json::json!({"paths": [], "conflicts": [], "drafts_kept": [], "state": "state"});
+    let read = |reply: serde_json::Value| Wire::new(Cursor::new(frame(reply)), Vec::new()).put(&[]);
+    assert!(read(base.clone()).unwrap().conflict_details.is_none());
+    let mut reply = base;
+    reply["conflict_details"] = serde_json::json!([]);
+    assert_eq!(
+        read(reply.clone()).unwrap().conflict_details,
+        Some(Vec::new())
+    );
+    let detail = serde_json::json!({"path": "rn/x.md", "id": "rn-x", "area": "prose", "reason": "prose conflict", "prompt": "resolve"});
+    reply["conflict_details"] = serde_json::json!([detail.clone()]);
+    assert_eq!(
+        read(reply.clone()).unwrap().conflict_details.unwrap()[0]
+            .id
+            .as_deref(),
+        Some("rn-x")
+    );
+    reply["conflict_details"][0]["area"] = serde_json::json!("unknown");
+    assert!(read(reply.clone()).is_err());
+    reply["conflict_details"] = serde_json::json!(vec![detail; wire::PAGE + 1]);
+    assert!(read(reply).is_err());
+}

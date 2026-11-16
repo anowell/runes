@@ -31,31 +31,131 @@ pub(crate) const HEADING: &str = "## Comments\n";
 /// level, or another case) outside a fenced code block. `runes comment` and
 /// the resolver both find the section with this (e2e retest N2).
 pub fn comments_heading<'a>(lines: impl IntoIterator<Item = &'a str>) -> Option<usize> {
-    let mut fence: Option<&str> = None;
-    for (i, line) in lines.into_iter().enumerate() {
-        let trimmed = line.trim_start();
-        let marker = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m));
-        match (fence, marker) {
-            (None, Some(m)) => fence = Some(m),
-            (Some(open), Some(m)) if open == m => fence = None,
-            (None, None) if line.trim_end() == HEADING.trim_end() => return Some(i),
-            _ => {}
-        }
-    }
-    None
+    let mut section = Section::default();
+    lines.into_iter().position(|line| section.push(line))
 }
 
-/// Where the comment section starts: the heading line, at depth 0.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Section {
+    fence: Option<&'static str>,
+    pub started: bool,
+}
+
+impl Section {
+    pub fn push(&mut self, line: &str) -> bool {
+        if self.started {
+            return false;
+        }
+        let trimmed = line.trim_start();
+        let marker = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m));
+        match (self.fence, marker) {
+            (None, Some(m)) => self.fence = Some(m),
+            (Some(open), Some(m)) if open == m => self.fence = None,
+            (None, None) if line.trim_end() == HEADING.trim_end() => {
+                self.started = true;
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+type LineKey = (Vertex<ChangeId>, pc::pristine::ChangePosition);
+
+#[derive(Default)]
+pub(crate) struct Regions {
+    pub comments: std::collections::HashSet<LineKey>,
+    pub headings: std::collections::HashSet<LineKey>,
+}
+
+impl Regions {
+    pub fn read(items: &[Item]) -> Self {
+        let mut states = vec![Section::default()];
+        let mut stack: Vec<(Vec<Section>, Vec<Section>)> = Vec::new();
+        let mut lines = std::collections::HashMap::<LineKey, (bool, bool)>::new();
+        for item in items {
+            match item {
+                Item::Begin(kind) => {
+                    // A deletion conflict may omit its fence or heading entirely.
+                    let absent = if *kind == ZOMBIE {
+                        states.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    stack.push((states.clone(), absent));
+                }
+                Item::Next => {
+                    if let Some((before, ends)) = stack.last_mut() {
+                        ends.extend(states.iter().copied());
+                        states = before.clone();
+                    }
+                }
+                Item::End => {
+                    if let Some((_, mut ends)) = stack.pop() {
+                        ends.extend(states);
+                        states = Vec::new();
+                        for end in ends {
+                            if !states.contains(&end) {
+                                states.push(end);
+                            }
+                        }
+                    }
+                }
+                Item::Line(line) => {
+                    let mut heading = true;
+                    for state in &mut states {
+                        heading &= state.push(&line.text);
+                    }
+                    let comment = states.iter().all(|s| s.started);
+                    let entry = lines.entry((line.v, line.start)).or_insert((true, true));
+                    entry.0 &= comment;
+                    entry.1 &= heading;
+                }
+            }
+        }
+        let mut regions = Self::default();
+        for (key, (comment, heading)) in lines {
+            if comment {
+                regions.comments.insert(key);
+            }
+            if heading {
+                regions.headings.insert(key);
+            }
+        }
+        // Only blanks contiguous with a real heading in its original vertex are separators.
+        for (at, item) in items.iter().enumerate() {
+            let Item::Line(heading) = item else {
+                continue;
+            };
+            if !regions.headings.contains(&(heading.v, heading.start)) {
+                continue;
+            }
+            let mut start = heading.start;
+            for item in items[..at].iter().rev() {
+                let Item::Line(line) = item else {
+                    break;
+                };
+                if line.v != heading.v || line.end != start || !line.text.trim().is_empty() {
+                    break;
+                }
+                regions.comments.insert((line.v, line.start));
+                start = line.start;
+            }
+        }
+        regions
+    }
+}
+
+/// A shared heading must be outside code fences in every possible preceding side.
 pub(crate) fn heading(items: &[Item]) -> Option<usize> {
-    let top: Vec<(usize, &str)> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, it)| match it {
-            Item::Line(l) if l.depth == 0 => Some((i, l.text.as_str())),
-            _ => None,
-        })
-        .collect();
-    comments_heading(top.iter().map(|(_, t)| *t)).map(|k| top[k].0)
+    let regions = Regions::read(items);
+    items.iter().enumerate().find_map(|(i, item)| match item {
+        Item::Line(line) if line.depth == 0 && regions.headings.contains(&(line.v, line.start)) => {
+            Some(i)
+        }
+        _ => None,
+    })
 }
 
 type V = Vertex<ChangeId>;

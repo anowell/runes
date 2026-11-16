@@ -21,6 +21,8 @@ use std::process::Output;
 #[path = "../../core/tests/fuzz_classify/mod.rs"]
 mod fuzz_classify;
 mod support;
+#[path = "../../core/tests/support_merge/mod.rs"]
+mod support_merge;
 
 use fuzz_classify::{classify, Failure, FailureKind, Symptom};
 use runes_core::engine::Engine;
@@ -1851,51 +1853,92 @@ fn make_authority(hub: &Machine) {
 }
 
 #[test]
-fn authority_hub_settles_a_prose_conflict_within_one_sync() {
+fn authority_later_push_preserves_prose_and_reports_recorded_authors() {
     let (hub, ms, id) = network("sm-auth-prose", 2);
     make_authority(&hub);
     ms[0].write(&id, "The plan is unchanged.", "The plan is A.", false);
     ms[1].write(&id, "The plan is unchanged.", "The plan is B.", false);
-    let (code, v) = ms[0].sync();
-    assert_eq!(code, 0, "{v}");
-    assert_eq!(v["authority"], true, "{v}");
-    // r1 pulls A (its own resolver leaves the prose conflict), pushes B,
-    // the hub settles (B is later), and the same sync brings that back.
-    let (code, v) = ms[1].sync();
-    assert_eq!(code, 0, "{v}");
-    assert_eq!(v["pending"], serde_json::json!([]), "{v}");
-    assert_eq!(v["conflicts"], serde_json::json!([]), "{v}");
-    assert_eq!(v["merge"]["conflicts"], serde_json::json!([]), "{v}");
-    let reports = sync_until_quiet(&ms, &[0, 1]);
-    assert!(reports.iter().all(|(_, code, _)| *code == 0), "{reports:?}");
-    let text = ms[0].read(&id);
-    assert!(!has_markers(&text), "{text}");
+    let first = ms[0].run(&["push", "--store", "s", "--json"]);
     assert!(
-        text.contains("The plan is B.") && !text.contains("The plan is A."),
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+    let later = ms[1].run(&["push", "--store", "s", "--json"]);
+    assert_eq!(later.status.code(), Some(3));
+    let report: Value = serde_json::from_slice(&later.stdout).unwrap();
+    assert_eq!(report["pending"], serde_json::json!([]), "{report}");
+    assert!(report["conflicts"].to_string().contains(&id), "{report}");
+    let details = report["merge"]["conflicts"].to_string();
+    for expected in [
+        ms[0].user.as_str(),
+        ms[1].user.as_str(),
+        "The plan is A.",
+        "The plan is B.",
+    ] {
+        assert!(details.contains(expected), "{expected:?}: {report}");
+    }
+    let text = hub.read(&id);
+    assert!(
+        has_markers(&text) && text.contains("The plan is A.") && text.contains("The plan is B."),
         "{text}"
     );
+    assert_eq!(
+        hub.json(&["show", &format!("s:{id}")])["superseded"],
+        serde_json::json!([])
+    );
+    let human = ms[1].run(&["push", "--store", "s"]);
+    assert_eq!(human.status.code(), Some(3));
+    let prompt = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        prompt.contains(&ms[0].user) && prompt.contains(&ms[1].user),
+        "{prompt}"
+    );
+    let reports = sync_until_quiet(&ms, &[1, 0]);
+    assert!(reports.iter().all(|(_, code, _)| *code == 3), "{reports:?}");
+    for machine in &ms {
+        assert_eq!(
+            support_merge::canonical(&machine.read(&id)),
+            support_merge::canonical(&hub.read(&id))
+        );
+        let before = machine.changes();
+        let (code, report) = machine.sync();
+        assert_eq!(code, 3, "{report}");
+        assert!(!moved(&report), "{report}");
+        assert_eq!(machine.changes(), before);
+        let prompts = report["merge"]["conflicts"].to_string();
+        assert!(
+            prompts.contains(&ms[0].user) && prompts.contains(&ms[1].user),
+            "{report}"
+        );
+    }
+    let resolved: String = ms[0]
+        .read(&id)
+        .lines()
+        .filter(|line| {
+            !line.starts_with(">>>>>>>")
+                && !line.starts_with("=======")
+                && !line.starts_with("<<<<<<<")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(ms[0].file(&id), resolved).unwrap();
+    ms[0].ok(&["commit", &format!("s:{id}"), "-m", "resolve both plans"]);
+    sync_until_quiet(&ms, &[0, 1]);
     assert_converged(&hub, &ms);
     assert_second_sync_is_noop(&ms);
-    // The losing side is findable: in `show --json` and in `log --json`.
-    let show = ms[0].json(&["show", &format!("s:{id}")]);
-    let superseded = show["superseded"].as_array().unwrap();
-    assert_eq!(superseded.len(), 1, "{show}");
-    assert_eq!(superseded[0]["text"], "The plan is A.\n", "{show}");
-    let resolution = superseded[0]["resolution"].as_str().unwrap();
-    let log = ms[1].json(&["log", &format!("s:{id}")]);
-    let entry = log["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["revision"] == resolution)
-        .unwrap_or_else(|| panic!("{resolution} not in {log}"));
-    assert_eq!(entry["superseded"], show["superseded"], "{log}");
-    assert!(log["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["revision"] != resolution)
-        .all(|e| e["superseded"] == serde_json::json!([])));
+    let fresh = Machine::new("sm-auth-prose", "fresh");
+    fresh.ok(&[
+        "store",
+        "clone",
+        hub.store().to_str().unwrap(),
+        "--name",
+        "s",
+        "--path",
+        fresh.store().to_str().unwrap(),
+        "--default",
+    ]);
+    assert_eq!(fresh.read(&id), hub.read(&id));
 }
 
 #[test]
@@ -1936,24 +1979,22 @@ fn awaiting_hub_a_pulled_conflict_is_pending_and_the_rune_stays_editable() {
         "retitle",
     ]);
     ms[1].ok(&["comment", &format!("s:{id}"), "-m", "meanwhile"]);
-    // The next sync pushes them; the hub settles, and all converge.
     let (code, v) = ms[1].sync();
-    assert_eq!(code, 0, "{v}");
+    assert_eq!(code, 3, "{v}");
     assert_eq!(v["pending"], serde_json::json!([]), "{v}");
     let reports = sync_until_quiet(&ms, &[1, 0]);
-    assert!(reports.iter().all(|(_, code, _)| *code == 0), "{reports:?}");
-    assert_converged(&hub, &ms);
+    assert!(reports.iter().all(|(_, code, _)| *code == 3), "{reports:?}");
+    for machine in &ms {
+        assert_eq!(
+            support_merge::canonical(&machine.read(&id)),
+            support_merge::canonical(&hub.read(&id))
+        );
+    }
     let text = ms[0].read(&id);
-    assert!(!has_markers(&text), "{text}");
-    assert!(
-        text.contains("# Renamed") && text.contains("meanwhile"),
-        "{text}"
-    );
-    assert!(
-        text.contains("The plan is B.") && !text.contains("The plan is A."),
-        "{text}"
-    );
-    assert_second_sync_is_noop(&ms);
+    assert!(has_markers(&text), "{text}");
+    for expected in ["# Renamed", "meanwhile", "The plan is A.", "The plan is B."] {
+        assert!(text.contains(expected), "{text}");
+    }
 }
 
 /// What an authority does not settle (here a conflict in a file that is

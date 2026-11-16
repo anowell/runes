@@ -582,8 +582,7 @@ struct Trial {
     /// on the authority): the trial ends with this failure.
     hub_drawn: Option<Failure>,
     escalated: Option<String>,
-    prose_escalated: bool,
-    draining_prose: bool,
+    reported_prose: bool,
     /// The fresh replica's random order (for `RUNES_FUZZ_DUMP`).
     fresh_order: Vec<runes_core::engine::ChangeHash>,
     rng: Rng,
@@ -629,8 +628,7 @@ impl Trial {
             symptoms: BTreeMap::new(),
             hub_drawn: None,
             escalated: None,
-            prose_escalated: false,
-            draining_prose: false,
+            reported_prose: false,
             fresh_order: Vec::new(),
             reordered: BTreeSet::new(),
             log: Vec::new(),
@@ -905,10 +903,6 @@ impl Trial {
                 }
                 if !left.conflicts.is_empty() {
                     let prose_only = left.conflicts.iter().all(|c| c.area == merge::Area::Prose);
-                    if self.draining_prose && prose_only {
-                        continue;
-                    }
-                    self.prose_escalated = prose_only;
                     // Escalated to a person, alike everywhere (the report is
                     // built on the canonical replay).
                     let areas: Vec<String> = left
@@ -920,6 +914,10 @@ impl Trial {
                         eprintln!("the hub's {path}:\n{text}");
                     }
                     self.escalated = Some(areas.join(","));
+                    if prose_only {
+                        self.reported_prose = true;
+                        continue;
+                    }
                     return Err("escalated to a person".to_string());
                 }
                 return Err(format!(
@@ -1598,8 +1596,10 @@ impl Trial {
             .then(|| self.failure(FailureKind::Divergence, differ.clone(), detail));
         let out = checkout(&self.rs[0])?;
         if self.hub.is_some() && diverged.is_none() {
-            let paths: Vec<PathBuf> = out.keys().map(PathBuf::from).collect();
-            let domain = self.resolve(self.hub.expect("authority topology"), &paths)?;
+            let hub = self.hub.expect("authority topology");
+            // Checkout can draw another concurrent rename; resolve requires tracked names.
+            let paths = self.engine(hub).tracked_files().map_err(err("tracked"))?;
+            let domain = self.resolve(hub, &paths)?;
             let expected = dep_cycle(&out);
             let reported = match &expected {
                 Some(cycle) => cycle.iter().enumerate().all(|(i, id)| {
@@ -1624,7 +1624,7 @@ impl Trial {
             let allowed: BTreeSet<_> = domain
                 .conflicts
                 .iter()
-                .filter(|c| self.draining_prose && c.area == merge::Area::Prose)
+                .filter(|c| self.reported_prose && c.area == merge::Area::Prose)
                 .map(|c| file_key(&c.path.to_string_lossy()))
                 .collect();
             for r in &self.rs {
@@ -1843,12 +1843,22 @@ impl Trial {
                 by_id(&clone, &self.renamed)?,
             );
             let forbidden =
-                |t: &str| has_markers(t) && (!self.draining_prose || markers_outside_prose(t));
-            if a != b || b.values().any(|t| forbidden(t)) {
+                |t: &str| has_markers(t) && (!self.reported_prose || markers_outside_prose(t));
+            let same = |left: &str, right: &str| {
+                left == right || (self.reported_prose && canonical(left) == canonical(right))
+            };
+            if a.len() != b.len()
+                || a.iter()
+                    .any(|(p, t)| b.get(p).is_none_or(|other| !same(t, other)))
+                || b.values().any(|t| forbidden(t))
+            {
                 let files: BTreeSet<String> = a
                     .keys()
                     .chain(b.keys())
-                    .filter(|k| a.get(*k) != b.get(*k) || b.get(*k).is_some_and(|t| forbidden(t)))
+                    .filter(|k| match (a.get(*k), b.get(*k)) {
+                        (Some(left), Some(right)) => !same(left, right) || forbidden(right),
+                        _ => true,
+                    })
                     .map(|k| file_key(k))
                     .collect();
                 let detail = files
@@ -2046,12 +2056,7 @@ fn trial(
     stats: &mut BTreeMap<&'static str, u64>,
 ) -> Result<Option<(Failure, Ops)>, (String, Ops)> {
     let mut t = Trial::new(seed, k, file_deletes, authority).map_err(|e| (e, Vec::new()))?;
-    let mut res = t.run(steps).and_then(|_| t.check());
-    if res.is_err() && t.prose_escalated {
-        // Stop edits, drain held changes, then prove reports, clone bytes and comment credit.
-        t.draining_prose = true;
-        res = t.check();
-    }
+    let res = t.run(steps).and_then(|_| t.check());
     if let Some(areas) = &t.escalated {
         if std::env::var("RUNES_FUZZ_ESCALATED").is_ok() {
             eprintln!("escalated: trial seed=0x{:x} ({areas})", t.seed);
@@ -2179,11 +2184,23 @@ fn authority_comment_and_stale_marker_regressions_converge() {
         let outcome = trial(seed, 3 + (seed % 2) as usize, 40, false, true, &mut stats);
         assert!(matches!(outcome, Ok(None)), "0x{seed:x}: {outcome:?}");
         assert_eq!(
-            stats.get("escalated_to_person").copied().unwrap_or(0),
+            stats.get("escalated_comments").copied().unwrap_or(0),
             0,
             "0x{seed:x}"
         );
     }
+}
+
+#[test]
+fn authority_reports_cycles_after_concurrent_renames() {
+    let mut stats = BTreeMap::new();
+    let outcome = trial(0xa0f0_008f, 4, 40, false, true, &mut stats);
+    assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+    assert_eq!(
+        stats.get("trials_with_reported_dependency_cycles"),
+        Some(&1)
+    );
+    assert_eq!(stats.get("escalated_comments").copied().unwrap_or(0), 0);
 }
 
 #[test]

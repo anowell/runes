@@ -4,7 +4,7 @@
 mod support_merge;
 
 use runes_core::engine::ChangeHash;
-use runes_core::merge::{self, testing, ResolutionKind};
+use runes_core::merge::{self, testing};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use support_merge::*;
@@ -93,8 +93,41 @@ fn authority_changes(r: &Replica) -> Vec<ChangeHash> {
         .collect()
 }
 
+fn prose_conflict(hub: &Replica, clients: &[&Replica], expected: &[&str]) -> merge::Report {
+    let report = authority(hub);
+    assert!(
+        report.resolutions.is_empty() && report.superseded.is_empty(),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .conflicts
+            .iter()
+            .any(|c| c.area == merge::Area::Prose),
+        "{report:?}"
+    );
+    let fresh = Replica::new("au-conflict-clone", "fresh");
+    let mut order = hub.log();
+    order.reverse();
+    fresh.apply(hub, &order);
+    for replica in clients.iter().copied().chain([hub, &fresh]) {
+        let text = replica.read(PATH);
+        assert!(has_markers(&text), "{text}");
+        for expected in expected {
+            assert!(
+                text.contains(expected),
+                "{} missing {expected:?}: {text}",
+                replica.name
+            );
+        }
+        assert_eq!(replica.state(), hub.state());
+        assert_eq!(replica.resolve().conflicts, report.conflicts);
+    }
+    report
+}
+
 #[test]
-fn same_paragraph_later_edit_wins_and_loser_is_superseded() {
+fn concurrent_prose_preserves_both_sides_and_attributes_edits_in_both_push_orders() {
     for later_first in [false, true] {
         let (hub, a, b) = network("au-para", BASE);
         a.edit(
@@ -107,68 +140,124 @@ fn same_paragraph_later_edit_wins_and_loser_is_superseded() {
             "bob",
             T0 + 20,
         );
-        let order: Vec<&Replica> = if later_first {
-            vec![&b, &a]
-        } else {
-            vec![&a, &b]
-        };
-        let reports = sync(&hub, &order);
-        let text = settled(&hub, &[&a, &b]);
+        let order = if later_first { [&b, &a] } else { [&a, &b] };
+        sync(&hub, &order);
+        let report = prose_conflict(&hub, &[&a, &b], &["Alice's two.", "Bob's two."]);
+        let prompt = &report.conflicts[0].prompt;
         assert!(
-            text.contains("Bob's two.") && !text.contains("Alice's two."),
-            "{text}"
+            prompt.contains("alice") && prompt.contains("bob"),
+            "{prompt}"
         );
-        // Every change it knew is a dependency (none merely known): it is
-        // never applied before one of them (0xa0c00079).
-        for h in authority_changes(&hub) {
-            let t = testing::change_text(&hub.engine, h).unwrap();
-            assert!(!t.lines().any(|l| l.starts_with("[*]")), "{t}");
-        }
-        let sup: Vec<_> = reports.iter().flat_map(|r| r.superseded.clone()).collect();
-        assert_eq!(sup.len(), 1, "{sup:?}");
-        assert_eq!(sup[0].2.text, "Alice's two.\n");
-        let alice = a.log().into_iter().find(|h| {
-            testing::change_text(&a.engine, *h)
-                .unwrap()
-                .contains("alice edit")
-        });
-        assert_eq!(Some(sup[0].2.change), alice);
-        // Findable later, from the change alone, on any replica.
-        let res = authority_changes(&a);
-        assert_eq!(res.len(), 1);
-        assert_eq!(
-            merge::superseded(&a.engine, res[0]).unwrap(),
-            vec![sup[0].2.clone()]
-        );
+        assert!(authority_changes(&hub).is_empty());
     }
 }
 
 #[test]
-fn same_resolution_in_both_push_orders() {
-    let mut hashes = Vec::new();
-    for later_first in [false, true] {
-        let (hub, a, b) = network("au-hash", BASE);
+fn causal_and_disjoint_prose_edits_remain_clean() {
+    for causal in [false, true] {
+        let (hub, a, b) = network("au-clean-prose", BASE);
         a.edit(
             |t| t.replace("Paragraph two.", "Alice's two."),
+            "alice",
+            T0 + 20,
+        );
+        if causal {
+            b.pull(&a, false);
+            b.edit(
+                |t| t.replace("Alice's two.", "Bob includes Alice's change."),
+                "bob",
+                T0 + 10,
+            );
+        } else {
+            b.edit(
+                |t| t.replace("Paragraph one.", "Bob's one."),
+                "bob",
+                T0 + 10,
+            );
+        }
+        sync(&hub, &[&b, &a]);
+        let text = settled(&hub, &[&a, &b]);
+        assert!(
+            text.contains(if causal {
+                "Bob includes Alice's change."
+            } else {
+                "Alice's two."
+            }),
+            "{text}"
+        );
+        if !causal {
+            assert!(text.contains("Bob's one."), "{text}");
+        }
+        assert!(authority_changes(&hub).is_empty());
+    }
+}
+
+#[test]
+fn mixed_title_and_body_conflict_cannot_discard_prose() {
+    let base = "---\ntask \"rn-x\" {\n  status \"todo\"\n}\n---\n\n# Original\nOriginal body.\n";
+    let (hub, a, b) = network("au-title-body", base);
+    a.edit(
+        |t| t.replace("# Original\nOriginal body.", "# Alice\nAlice's body."),
+        "alice",
+        T0 + 10,
+    );
+    b.edit(
+        |t| t.replace("# Original\nOriginal body.", "# Bob\nBob's body."),
+        "bob",
+        T0 + 20,
+    );
+    sync(&hub, &[&a, &b]);
+    prose_conflict(&hub, &[&a, &b], &["Alice's body.", "Bob's body."]);
+    assert!(authority_changes(&hub).is_empty());
+}
+
+#[test]
+fn a_fenced_comment_heading_does_not_turn_body_conflicts_into_comments() {
+    for marker in ["```", "~~~"] {
+        let base = BASE.replace(
+            "Paragraph one.",
+            &format!("{marker}md\n## Comments\n{marker}\n\nParagraph one."),
+        );
+        let (hub, a, b) = network("au-fenced-heading", &base);
+        a.edit(
+            |t| t.replace("Paragraph two.", "Alice's body."),
             "alice",
             T0 + 10,
         );
         b.edit(
-            |t| t.replace("Paragraph two.", "Bob's two."),
+            |t| t.replace("Paragraph two.", "Bob's body."),
             "bob",
             T0 + 20,
         );
-        let order: Vec<&Replica> = if later_first {
-            vec![&b, &a]
-        } else {
-            vec![&a, &b]
-        };
-        sync(&hub, &order);
-        settled(&hub, &[&a, &b]);
-        hashes.push(authority_changes(&hub));
+        sync(&hub, &[&a, &b]);
+        prose_conflict(&hub, &[&a, &b], &["Alice's body.", "Bob's body."]);
+        assert!(authority_changes(&hub).is_empty());
     }
-    assert_eq!(hashes[0].len(), 1);
-    assert_eq!(hashes[0], hashes[1]);
+}
+
+#[test]
+fn a_conflicted_opening_fence_cannot_hide_a_prose_conflict() {
+    let base = "---\ntask \"rn-x\" {\n  status \"todo\"\n}\n---\n\n# Rune x\n\n## Description\n\nOpening placeholder.\n\n## Comments\n\nExample body.\n";
+    let (hub, a, b) = network("au-conflicted-fence", base);
+    a.edit(
+        |t| {
+            t.replace("Opening placeholder.", "```md")
+                .replace("Example body.", "Alice's example.")
+        },
+        "alice",
+        T0 + 10,
+    );
+    b.edit(
+        |t| {
+            t.replace("Opening placeholder.", "~~~md")
+                .replace("Example body.", "Bob's example.")
+        },
+        "bob",
+        T0 + 20,
+    );
+    sync(&hub, &[&a, &b]);
+    prose_conflict(&hub, &[&a, &b], &["Alice's example.", "Bob's example."]);
+    assert!(authority_changes(&hub).is_empty());
 }
 
 #[test]
@@ -190,6 +279,12 @@ fn concurrent_titles_later_wins() {
         text.contains("# Alice's title\n") && !text.contains("Bob's title"),
         "{text}"
     );
+    let changes = authority_changes(&hub);
+    assert_eq!(changes.len(), 1);
+    assert!(merge::superseded(&hub.engine, changes[0])
+        .unwrap()
+        .iter()
+        .any(|s| s.text.contains("Bob's title")));
 }
 
 const NO_COMMENTS: &str =
@@ -275,7 +370,120 @@ fn first_comment_below_a_concurrently_edited_last_line_settles() {
 }
 
 #[test]
-fn edit_against_delete_later_wins() {
+fn an_earlier_prose_deletion_followed_by_a_comment_still_competes_with_an_edit() {
+    let (hub, a, b) = network("au-prefix-delete", NO_COMMENTS);
+    let edited = NO_COMMENTS.replace("Paragraph one.", "Alice's edited paragraph.");
+    a.write(
+        PATH,
+        &first_comment(&edited, "Alice comment"),
+        "alice",
+        T0 + 30,
+    )
+    .unwrap();
+    let deleted = NO_COMMENTS.replace("Paragraph one.\n", "");
+    b.write(PATH, &deleted, "bob", T0 + 10).unwrap();
+    b.write(
+        PATH,
+        &first_comment(&deleted, "Bob comment"),
+        "bob",
+        T0 + 20,
+    )
+    .unwrap();
+    sync(&hub, &[&a, &b]);
+    prose_conflict(
+        &hub,
+        &[&a, &b],
+        &["Alice's edited paragraph.", "Alice comment", "Bob comment"],
+    );
+    assert!(authority_changes(&hub).is_empty());
+}
+
+#[test]
+fn a_comment_after_seeing_both_sides_does_not_resolve_their_prose_conflict() {
+    let (hub, a, b) = network("au-prefix-seen-delete", NO_COMMENTS);
+    let edited = NO_COMMENTS.replace("Paragraph one.", "Alice's edited paragraph.");
+    a.write(PATH, &edited, "alice", T0 + 10).unwrap();
+    let deleted = NO_COMMENTS.replace("Paragraph one.\n", "");
+    b.write(
+        PATH,
+        &first_comment(&deleted, "Bob comment"),
+        "bob",
+        T0 + 20,
+    )
+    .unwrap();
+    a.pull(&b, false);
+    a.edit(|text| comment(text, "Alice comment"), "alice", T0 + 30);
+    sync(&hub, &[&a, &b]);
+    prose_conflict(
+        &hub,
+        &[&a, &b],
+        &["Alice's edited paragraph.", "Alice comment", "Bob comment"],
+    );
+    assert_eq!(credited(&hub, "Alice comment"), "alice");
+    assert_eq!(credited(&hub, "Bob comment"), "bob");
+}
+
+#[test]
+fn a_prose_blank_line_deletion_is_not_proved_to_be_a_comment_append() {
+    let (hub, a, b) = network("au-prefix-blank-delete", NO_COMMENTS);
+    let edited = NO_COMMENTS.replace("Paragraph one.", "Alice's edited paragraph.");
+    a.write(
+        PATH,
+        &first_comment(&edited, "Alice comment"),
+        "alice",
+        T0 + 30,
+    )
+    .unwrap();
+    let deleted = NO_COMMENTS.replace("\n\nParagraph one.", "\nParagraph one.");
+    b.write(PATH, &deleted, "bob", T0 + 10).unwrap();
+    b.write(
+        PATH,
+        &first_comment(&deleted, "Bob comment"),
+        "bob",
+        T0 + 20,
+    )
+    .unwrap();
+    sync(&hub, &[&a, &b]);
+    prose_conflict(
+        &hub,
+        &[&a, &b],
+        &["Alice's edited paragraph.", "Alice comment", "Bob comment"],
+    );
+    for change in authority_changes(&hub) {
+        assert!(merge::superseded(&hub.engine, change).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_prose_blank_line_insertion_is_not_proved_to_be_a_comment_append() {
+    let (hub, a, b) = network("au-prefix-blank-insert", NO_COMMENTS);
+    let edited = NO_COMMENTS.replace("Paragraph one.", "Alice's edited paragraph.");
+    a.write(
+        PATH,
+        &first_comment(&edited, "Alice comment"),
+        "alice",
+        T0 + 30,
+    )
+    .unwrap();
+    let inserted = NO_COMMENTS.replace("## Description\n", "## Description\n\n");
+    b.write(PATH, &inserted, "bob", T0 + 10).unwrap();
+    b.write(
+        PATH,
+        &first_comment(&inserted, "Bob comment"),
+        "bob",
+        T0 + 20,
+    )
+    .unwrap();
+    sync(&hub, &[&a, &b]);
+    prose_conflict(
+        &hub,
+        &[&a, &b],
+        &["Alice's edited paragraph.", "Alice comment", "Bob comment"],
+    );
+}
+
+#[test]
+fn concurrent_delete_and_edit_preserve_the_edited_side_for_resolution() {
     let two = BASE.replace("Paragraph two.\n", "Paragraph two\nline b.\n");
     for (edit_at, del_at) in [(T0 + 20, T0 + 10), (T0 + 10, T0 + 20)] {
         let (hub, a, b) = network("au-zombie", &two);
@@ -290,15 +498,14 @@ fn edit_against_delete_later_wins() {
             del_at,
         );
         sync(&hub, &[&a, &b]);
-        sync(&hub, &[&a, &b]);
-        let text = settled(&hub, &[&a, &b]);
-        assert!(!text.contains("Paragraph two"), "{text}");
-        assert_eq!(text.contains("line b edited."), edit_at > del_at, "{text}");
-        if edit_at > del_at {
-            // Kept by making the deleted edges alive again: the line is
-            // still Alice's.
-            assert_eq!(credited(&hub, "line b edited."), "alice");
-        }
+        let report = prose_conflict(&hub, &[&a, &b], &["line b edited."]);
+        assert!(authority_changes(&hub).is_empty());
+        assert_eq!(credited(&hub, "line b edited."), "alice");
+        let prompt = &report.conflicts[0].prompt;
+        assert!(
+            prompt.contains("alice") && prompt.contains("bob"),
+            "{prompt}"
+        );
     }
 }
 
@@ -339,7 +546,7 @@ fn comment_deletion_conflict_keeps_comments_and_their_authors() {
 /// The hub's resolution races client edits made before they synced: the
 /// next round settles them, and a round with no new edit moves nothing.
 #[test]
-fn hub_resolution_racing_client_edits_settles_next_round() {
+fn edits_on_conflicting_prose_remain_preserved_after_the_next_round() {
     let (hub, a, b) = network("au-race", BASE);
     a.edit(
         |t| t.replace("Paragraph two.", "Alice's two."),
@@ -375,11 +582,10 @@ fn hub_resolution_racing_client_edits_settles_next_round() {
             break;
         }
     }
-    let text = settled(&hub, &[&a, &b]);
-    // Alice's second edit is the latest edit of the paragraph.
-    assert!(
-        text.contains("Alice's two, again.") && !text.contains("Bob's"),
-        "{text}"
+    prose_conflict(
+        &hub,
+        &[&a, &b],
+        &["Alice's two, again.", "Bob's two, again."],
     );
     assert!(rounds <= 2, "{rounds} rounds");
 }
@@ -402,21 +608,15 @@ fn clients_never_build_authority_resolutions() {
     assert!(rep.resolutions.is_empty());
     assert!(rep.conflicts.iter().any(|c| c.area == merge::Area::Prose));
     let rep = authority(&a);
-    assert_eq!(rep.resolutions.len(), 1);
-    assert_eq!(rep.resolutions[0].kind, ResolutionKind::Authority);
-    assert!(!has_markers(&a.read(PATH)));
-    assert!(testing::conflict_kinds(&a.engine, Path::new(PATH))
-        .unwrap()
-        .is_empty());
+    assert!(rep.resolutions.is_empty());
+    assert!(rep.conflicts.iter().any(|c| c.area == merge::Area::Prose));
+    assert!(has_markers(&a.read(PATH)));
 }
 
 // --- rn-c3w shapes through the authority ------------------------------------
 //
-// The setups of `replica_fuzz.rs`'s `known_c3w_*` tests, in a rune, with
-// the hub resolving instead of a person recording an edited file. Each
-// runs both push orders; afterwards every client, the hub, and a fresh
-// replica applying the hub's changes in reverse order hold the same bytes,
-// with no conflict.
+// Historical engine shapes must retain their human changes and report prose
+// conflicts, rather than invoking the withdrawn automatic prose-winner policy.
 
 const C3W: &str = "rn/0bc/c--c3w.md";
 
@@ -427,8 +627,16 @@ fn rune(ps: &[&str]) -> String {
 
 /// `edits`: (client, paragraphs, seconds after T0), recorded in this order
 /// on clients 0..n (a client's edits stack). Returns the settled text.
-fn through_hub(tag: &str, base: &[&str], n: usize, edits: &[(usize, &[&str], i64)]) -> String {
+fn through_hub(
+    tag: &str,
+    base: &[&str],
+    n: usize,
+    edits: &[(usize, &[&str], i64)],
+    native_topology_differs: bool,
+) {
     let mut out = BTreeSet::new();
+    let mut reports = Vec::new();
+    let mut drawing_differences = 0;
     for reversed in [false, true] {
         let hub = Replica::new(tag, "hub");
         hub.write(C3W, &rune(base), "origin", T0).unwrap();
@@ -462,9 +670,20 @@ fn through_hub(tag: &str, base: &[&str], n: usize, edits: &[(usize, &[&str], i64
             }
         }
         let text = hub.read(C3W);
+        let report = {
+            let lock = hub.engine.lock_write().unwrap();
+            merge::resolve_as_authority(&hub.engine, &lock, &[PathBuf::from(C3W)]).unwrap()
+        };
         assert!(
-            !has_markers(&text),
-            "{tag}: the hub is left in a conflict:\n{text}"
+            report.resolutions.is_empty() && report.superseded.is_empty(),
+            "{report:?}"
+        );
+        assert!(
+            report
+                .conflicts
+                .iter()
+                .all(|c| c.area == merge::Area::Prose),
+            "{report:?}"
         );
         let fresh = Replica::new(tag, "fresh");
         let mut log = hub.log();
@@ -473,30 +692,66 @@ fn through_hub(tag: &str, base: &[&str], n: usize, edits: &[(usize, &[&str], i64
         for r in cs.iter().chain([&hub, &fresh]) {
             assert_eq!(r.state(), hub.state(), "{tag}: {}", r.name);
             let disk = r.read(C3W);
-            assert_eq!(disk, text, "{tag}: {} differs", r.name);
+            if canonical(&disk) != canonical(&text) {
+                drawing_differences += 1;
+                assert!(
+                    native_topology_differs,
+                    "{tag}: {} differs: {disk} vs {text}",
+                    r.name
+                );
+                let payload = |text: &str| {
+                    let mut lines: Vec<_> = text
+                        .lines()
+                        .filter(|l| {
+                            !l.starts_with(">>>>>>>")
+                                && !l.starts_with("=======")
+                                && !l.starts_with("<<<<<<<")
+                        })
+                        .map(str::to_owned)
+                        .collect();
+                    lines.sort();
+                    lines
+                };
+                assert_eq!(
+                    payload(&disk),
+                    payload(&text),
+                    "the pinned topology difference must not lose any payload"
+                );
+            }
             let pristine = r.checkout().remove(C3W).unwrap();
             assert_eq!(
                 String::from_utf8(pristine).unwrap(),
-                text,
+                disk,
                 "{tag}: {} re-output",
                 r.name
             );
-            assert!(testing::conflict_kinds(&r.engine, Path::new(C3W))
-                .unwrap()
-                .is_empty());
+            let lock = r.engine.lock_write().unwrap();
+            let theirs = merge::resolve(&r.engine, &lock, &[PathBuf::from(C3W)]).unwrap();
+            assert_eq!(
+                theirs.conflicts, report.conflicts,
+                "{tag}: {} report",
+                r.name
+            );
         }
-        out.insert(text);
+        out.insert(canonical(&text));
+        reports.push(report.conflicts);
     }
-    assert_eq!(
-        out.len(),
-        1,
-        "{tag}: the push orders settle differently: {out:#?}"
+    assert!(
+        reports.windows(2).all(|pair| pair[0] == pair[1]),
+        "{reports:?}"
     );
-    out.into_iter().next().unwrap()
+    if native_topology_differs {
+        assert!(
+            drawing_differences > 0,
+            "the pinned native topology difference no longer reproduces"
+        );
+    } else {
+        assert_eq!(out.len(), 1, "{tag}: push orders differ: {out:#?}");
+    }
 }
 
 #[test]
-fn c3w_bug1_shape_settles_through_the_hub() {
+fn c3w_bug1_shape_keeps_prose_for_resolution() {
     through_hub(
         "au-c3w1",
         &["Paragraph 1.", "Paragraph 2.", "Paragraph 4."],
@@ -514,11 +769,12 @@ fn c3w_bug1_shape_settles_through_the_hub() {
                 2,
             ),
         ],
+        false,
     );
 }
 
 #[test]
-fn c3w_bug2_shape_settles_through_the_hub() {
+fn c3w_bug2_shape_keeps_prose_for_resolution() {
     through_hub(
         "au-c3w2",
         &["Paragraph 1.", "Paragraph 2.", "Paragraph 3."],
@@ -528,11 +784,12 @@ fn c3w_bug2_shape_settles_through_the_hub() {
             (0, &["B1 edits p1.", "B0 inserted at 2.", "Paragraph 3."], 2),
             (1, &["Paragraph 1.", "Paragraph 2."], 3),
         ],
+        false,
     );
 }
 
 #[test]
-fn c3w_bug3_shape_settles_through_the_hub() {
+fn known_native_topology_differs_for_c3w_bug3_shape() {
     through_hub(
         "au-c3w3",
         &["Paragraph 2.", "Paragraph 3.", "Paragraph 4."],
@@ -551,18 +808,17 @@ fn c3w_bug3_shape_settles_through_the_hub() {
                 3,
             ),
         ],
+        true,
     );
 }
 
 /// Expected failure (rn-c3w case 4, pijul-core): the four changes of
 /// `known_c3w_case4_prose_deletes_drawn_by_apply_order` (two concurrent
 /// deletes sharing a blank line, a rewrite and a comment) through the hub.
-/// The hub's canonical replay draws the file without a conflict, so the
-/// authority builds nothing there; a client that applied the same changes
-/// in another order still draws a deletion conflict around the untouched
-/// comment. The single-authority topology does not avoid case 4: it is a
-/// drawing by apply order, not a resolution. When pijul-core fixes it,
-/// this test fails and the marker is removed.
+/// The canonical report retains the overlapping prose edit/delete conflict.
+/// Some apply orders additionally draw a deletion conflict around the untouched
+/// comment. That extra drawing remains an engine limitation, not a prose policy.
+/// When the engine no longer reproduces it, this expected-difference pin fails.
 #[test]
 fn known_c3w_case4_still_draws_by_apply_order_through_the_hub() {
     let base = "---\ntask \"rn-x\" {\n  status \"todo\"\n  assignee \"a\"\n  labels \"l1\" \"l2\"\n  dep \"rn-d1\"\n}\n---\n\n# Rune rn-x\n\n## Description\n\nParagraph one of rn-x.\n\nParagraph two\nhas two lines.\n\nParagraph three.\n\n## Comments\n\nfirst comment\n";
@@ -611,14 +867,28 @@ fn known_c3w_case4_still_draws_by_apply_order_through_the_hub() {
             }
         }
         let text = hub.read(PATH);
-        assert!(!has_markers(&text), "the hub is clean:\n{text}");
+        let report = authority(&hub);
+        assert!(
+            report
+                .conflicts
+                .iter()
+                .any(|c| c.area == merge::Area::Prose),
+            "{report:?}"
+        );
+        assert!(
+            !has_markers(&text[text.find("## Comments").unwrap()..]),
+            "the hub's comments are clean:\n{text}"
+        );
         assert_eq!(text.matches("u1 comment").count(), 1, "{text}");
         for u in &us {
             assert_eq!(u.state(), hub.state(), "same changes");
             let mine = u.read(PATH);
-            if mine != text {
-                // Only a deletion conflict drawn around the comment.
-                assert!(has_markers(&mine), "{mine}");
+            assert_eq!(u.resolve().conflicts, report.conflicts);
+            if canonical(&mine) != canonical(&text) {
+                assert!(
+                    has_markers(&mine[mine.find("## Comments").unwrap()..]),
+                    "{mine}"
+                );
                 assert!(testing::conflict_kinds(&u.engine, Path::new(PATH))
                     .unwrap()
                     .iter()

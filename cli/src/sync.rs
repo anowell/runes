@@ -106,6 +106,8 @@ struct Report {
     merge_conflicts: Vec<Conflict>,
     /// The remote said it is its store's authority.
     authority: bool,
+    remote_conflicts: Vec<Conflict>,
+    remote_paths: Vec<PathBuf>,
     /// What stands in conflict here waits for the authority (reported as
     /// `pending`): the remote is the authority and this exchange did not
     /// complete both ways. After a whole sync the authority holds every
@@ -145,17 +147,16 @@ impl Report {
         out
     }
 
-    /// What merge did with the pulled changes, in the shape write commands
-    /// give `merge` (`docs/merge-protocol.md`): null when nothing was pulled.
+    /// Local merge results or the authority's standing conflict details.
     fn merge_json(&self) -> serde_json::Value {
-        if !self.merged {
+        if !self.merged && self.remote_conflicts.is_empty() {
             return serde_json::Value::Null;
         }
         serde_json::json!({
-            "merged": true,
+            "merged": self.merged,
             "draftKept": !self.drafts.is_empty(),
             "resolutions": self.resolutions,
-            "conflicts": saving::conflicts_json(&self.merge_conflicts),
+            "conflicts": saving::conflicts_json(&self.merge_conflicts.iter().chain(&self.remote_conflicts).cloned().collect::<Vec<_>>()),
         })
     }
 
@@ -188,8 +189,11 @@ impl Report {
                  it stays uncommitted (`runes commit {id}` records it)"
             );
         }
-        for conflict in &self.merge_conflicts {
-            eprintln!("conflict: {}", conflict.prompt.trim_end());
+        for conflict in self.merge_conflicts.iter().chain(&self.remote_conflicts) {
+            eprintln!(
+                "conflict: {}",
+                runes_core::authorship::escape_lines(conflict.prompt.trim_end())
+            );
         }
         for problem in &self.signatures {
             println!("signature: {problem}");
@@ -347,7 +351,9 @@ fn do_push(store: &Store, url: &str, remote: &str, init: bool, report: &mut Repo
     report.authority |= peer.authority();
     report.pushed += sent.len();
     report.signed += signed.len();
-    report.conflicts.extend(labels(&put.conflicts));
+    report.remote_paths = put.conflicts;
+    report.conflicts.extend(labels(&report.remote_paths));
+    report.remote_conflicts = put.conflict_details.unwrap_or_default();
     report.dangling.extend(put.dangling);
     report.dangling.sort();
     report.dangling.dedup();
@@ -423,14 +429,20 @@ fn exchange_with(
         report.conflicts.extend(labels(&standing));
         // Under an authority, a prompt to resolve by hand is shown only for
         // what still stands (it settled the rest).
-        report.awaiting =
-            report.authority && !(direction == Direction::Both && report.errors.is_empty());
+        report.awaiting = report.authority
+            && report.remote_paths.is_empty()
+            && !(direction == Direction::Both && report.errors.is_empty());
         if report.authority {
             report
                 .merge_conflicts
                 .retain(|c| standing.contains(&c.path));
         }
     }
+    // A local rename or apply-order drawing can omit a conflict the authority confirmed.
+    report.conflicts.extend(labels(&report.remote_paths));
+    report
+        .remote_conflicts
+        .retain(|c| !report.merge_conflicts.contains(c));
     report.conflicts.sort();
     report.conflicts.dedup();
     Ok(())
