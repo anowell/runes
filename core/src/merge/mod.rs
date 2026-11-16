@@ -377,14 +377,9 @@ pub fn resolve(engine: &Engine, lock: &WriteLock, paths: &[PathBuf]) -> Result<R
     resolve_with(engine, lock, paths, false)
 }
 
-/// [`resolve`] as the store's authority (the hub, after it applied a
-/// push): the deterministic resolvers first, then the authority rules for
-/// what they leave (docs/merge-protocol.md, "Authority resolutions"): two
-/// edits to one prose block or title (the later side stays), two first
-/// comments (both stay), deletion conflicts (per line, the later of the
-/// deletion and the edit keeping it). The text a resolution removes is
-/// listed in [`Report::superseded`]. Only one replica of a store may call
-/// this: two authorities resolving concurrently would conflict again.
+/// Resolve fields, pure titles and comments as the designated authority.
+/// Concurrent prose remains a reported conflict; superseded titles remain in history.
+/// Only one replica of a store may build authority resolutions.
 pub fn resolve_as_authority(
     engine: &Engine,
     lock: &WriteLock,
@@ -742,6 +737,29 @@ fn report_conflicts(
     conflicts_of(&view, path, id, &hist, &items, &reasons)
 }
 
+pub(crate) fn conflict_reports(engine: &Engine, paths: &[PathBuf]) -> Result<Vec<Conflict>> {
+    let mut files = Vec::new();
+    {
+        let (txn, _) = engine.raw_txn()?;
+        for path in paths {
+            if let Some(vertex) = Engine::raw_file_vertex(&txn, &raw::raw_internal(path)?)? {
+                files.push((path, vertex));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (path, vertex) in files {
+        out.extend(report_conflicts(
+            engine,
+            path,
+            crate::layout::path_id(path).as_deref(),
+            vertex,
+            &BTreeMap::new(),
+        )?);
+    }
+    Ok(out)
+}
+
 /// After a field resolution: the region renders as the block, unconflicted.
 fn check_fields(view: &View, v0: Position<pc::ChangeId>, want: &str, path: &Path) -> Result<()> {
     let items = view.items(v0)?;
@@ -921,7 +939,11 @@ fn describe(view: &View, hist: &History, span: &[Item]) -> Result<String> {
             .map(|n| {
                 format!(
                     "{} at {} (change {})",
-                    n.authors.join(" + "),
+                    n.authors
+                        .iter()
+                        .map(|a| crate::authorship::escape(a))
+                        .collect::<Vec<_>>()
+                        .join(" + "),
                     n.ts,
                     &n.b32[..12]
                 )
@@ -930,7 +952,10 @@ fn describe(view: &View, hist: &History, span: &[Item]) -> Result<String> {
         let mut text = String::new();
         for l in side {
             if !l.text.is_empty() {
-                text.push_str(&format!("    | {}\n", l.text.trim_end_matches('\n')));
+                text.push_str(&format!(
+                    "    | {}\n",
+                    crate::authorship::escape(l.text.trim_end_matches('\n'))
+                ));
             }
         }
         for n in &nodes {
@@ -957,11 +982,44 @@ fn describe(view: &View, hist: &History, span: &[Item]) -> Result<String> {
             }
         ));
     }
+    if span
+        .iter()
+        .any(|it| matches!(it, Item::Begin(graph::ZOMBIE)))
+    {
+        let mut deleted_by = BTreeSet::new();
+        for line in span.iter().filter_map(Item::line) {
+            for hash in authority::deleters_and_keepers(view, line.v)?.0 {
+                if let Some(node) = hist.index.get(&hash).map(|i| &hist.nodes[*i]) {
+                    if !node.runes {
+                        deleted_by.insert(format!(
+                            "{} at {} (change {})",
+                            node.authors
+                                .iter()
+                                .map(|a| crate::authorship::escape(a))
+                                .collect::<Vec<_>>()
+                                .join(" + "),
+                            node.ts,
+                            &node.b32[..12]
+                        ));
+                    }
+                }
+            }
+        }
+        if !deleted_by.is_empty() {
+            out.push_str(&format!(
+                "  Deleted by: {}\n",
+                deleted_by.into_iter().collect::<Vec<_>>().join("; ")
+            ));
+        }
+    }
     base.sort();
     if !base.is_empty() {
         out.push_str("  Base (the text these sides replaced):\n");
         for (_, _, text) in base {
-            out.push_str(&format!("    | {}\n", text.trim_end_matches('\n')));
+            out.push_str(&format!(
+                "    | {}\n",
+                crate::authorship::escape(text.trim_end_matches('\n'))
+            ));
         }
     }
     Ok(out)

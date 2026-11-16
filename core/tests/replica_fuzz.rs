@@ -582,8 +582,7 @@ struct Trial {
     /// on the authority): the trial ends with this failure.
     hub_drawn: Option<Failure>,
     escalated: Option<String>,
-    prose_escalated: bool,
-    draining_prose: bool,
+    reported_prose: bool,
     /// The fresh replica's random order (for `RUNES_FUZZ_DUMP`).
     fresh_order: Vec<runes_core::engine::ChangeHash>,
     rng: Rng,
@@ -629,8 +628,7 @@ impl Trial {
             symptoms: BTreeMap::new(),
             hub_drawn: None,
             escalated: None,
-            prose_escalated: false,
-            draining_prose: false,
+            reported_prose: false,
             fresh_order: Vec::new(),
             reordered: BTreeSet::new(),
             log: Vec::new(),
@@ -905,10 +903,6 @@ impl Trial {
                 }
                 if !left.conflicts.is_empty() {
                     let prose_only = left.conflicts.iter().all(|c| c.area == merge::Area::Prose);
-                    if self.draining_prose && prose_only {
-                        continue;
-                    }
-                    self.prose_escalated = prose_only;
                     // Escalated to a person, alike everywhere (the report is
                     // built on the canonical replay).
                     let areas: Vec<String> = left
@@ -920,6 +914,10 @@ impl Trial {
                         eprintln!("the hub's {path}:\n{text}");
                     }
                     self.escalated = Some(areas.join(","));
+                    if prose_only {
+                        self.reported_prose = true;
+                        continue;
+                    }
                     return Err("escalated to a person".to_string());
                 }
                 return Err(format!(
@@ -1624,7 +1622,7 @@ impl Trial {
             let allowed: BTreeSet<_> = domain
                 .conflicts
                 .iter()
-                .filter(|c| self.draining_prose && c.area == merge::Area::Prose)
+                .filter(|c| self.reported_prose && c.area == merge::Area::Prose)
                 .map(|c| file_key(&c.path.to_string_lossy()))
                 .collect();
             for r in &self.rs {
@@ -1843,7 +1841,7 @@ impl Trial {
                 by_id(&clone, &self.renamed)?,
             );
             let forbidden =
-                |t: &str| has_markers(t) && (!self.draining_prose || markers_outside_prose(t));
+                |t: &str| has_markers(t) && (!self.reported_prose || markers_outside_prose(t));
             if a != b || b.values().any(|t| forbidden(t)) {
                 let files: BTreeSet<String> = a
                     .keys()
@@ -2046,12 +2044,7 @@ fn trial(
     stats: &mut BTreeMap<&'static str, u64>,
 ) -> Result<Option<(Failure, Ops)>, (String, Ops)> {
     let mut t = Trial::new(seed, k, file_deletes, authority).map_err(|e| (e, Vec::new()))?;
-    let mut res = t.run(steps).and_then(|_| t.check());
-    if res.is_err() && t.prose_escalated {
-        // Stop edits, drain held changes, then prove reports, clone bytes and comment credit.
-        t.draining_prose = true;
-        res = t.check();
-    }
+    let res = t.run(steps).and_then(|_| t.check());
     if let Some(areas) = &t.escalated {
         if std::env::var("RUNES_FUZZ_ESCALATED").is_ok() {
             eprintln!("escalated: trial seed=0x{:x} ({areas})", t.seed);

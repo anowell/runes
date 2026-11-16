@@ -129,7 +129,7 @@ Every request is `{"op": "<name>", ...}`; the first must be `hello`.
 | `log` | `from`, `limit` (≤ 10 000) | `hashes` (log order), `next`, `state` after the last listed, `done` | |
 | `lacks` | `hashes` (≤ 10 000) | `hashes` the server does not hold | |
 | `get` | `hashes` | `count` | `count` raw frames, the change files in order |
-| `put` | `hashes` | `applied`, `paths`, `conflicts`, `drafts_kept`, `signatures: [[hash, why]]`, optional `dangling: [[rune, target]]` and `cycles: [[rune, target]]`, `state` | (client sends one raw frame per hash before the reply) |
+| `put` | `hashes` | `applied`, `paths`, `conflicts`, `drafts_kept`, `signatures: [[hash, why]]`, optional `dangling: [[rune, target]]`, `cycles: [[rune, target]]`, `conflict_details: [{path, id, area, reason, prompt}]`, `state` | (client sends one raw frame per hash before the reply) |
 | `bye` | | `ok` | the server closes |
 
 An authority's `dangling` and `cycles` lists are current snapshots of observed
@@ -139,6 +139,16 @@ repaired cycle removes its earlier warning. `hello` also returns the snapshot in
 optional `domain`; no-op pushes still report standing domain conflicts. Missing
 optional fields mean no reported domain conflicts, for compatibility with older
 peers.
+
+An authority also includes a complete standing conflict snapshot in optional
+`conflict_details`, both after `put` and in the `hello` report. Prompts identify
+recorded conflicting authors, times and changes. Missing or null means an older
+peer did not supply details; an empty list means no reported textual conflict.
+The client replaces earlier batch snapshots so resolved conflicts do not leave
+stale prompts. Strings and lists are bounded by the wire frame limits, and peer
+text is escaped for terminal display. A push leaving an acknowledged prose
+conflict returns exit 3 with details even without a pull; changes remain accepted
+on the hub. No-op sessions repeat standing conflicts until resolved.
 
 The authority persists unresolved source IDs and a validated channel checkpoint
 in `.pijul-runes/runes-domain.json`. Under the engine write lock, it reads only
@@ -381,7 +391,7 @@ on every report, and dropped from that file at the next apply once resolved
 (`the_conflict_list_forgets_resolved_files`). Exit
 codes, with the error `code`: 0 done and clean; 3 done with conflicts left
 (no error), unless the remote is its store's authority and the exchange
-did not complete both ways (a pull alone, a failed push): then the
+has not acknowledged the conflict (a pull alone, a failed push): then the
 conflicts are listed as `pending` (awaiting hub), `conflicts` is empty and
 the exit is 0; 1 `error`, any other failure; 4 `unreachable`, the remote cannot
 be reached (ssh failed, exit 255, or connection refused; no answer within the

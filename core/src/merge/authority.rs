@@ -1,35 +1,5 @@
-//! Authority resolutions (merge protocol v1, `docs/merge-protocol.md`,
-//! "Authority resolutions").
-//!
-//! The deterministic resolvers (fields, comments, mailmap) run on every
-//! replica. What they leave (two edits to one prose block, a retitle on
-//! two replicas, two first comments, an edit against a deletion) is
-//! settled here, by one designated replica, the authority (the hub). Its
-//! resolutions are ordinary Runes changes, built by hand like the others
-//! from the canonical replay, so any replica can rebuild and verify them;
-//! only the authority builds them.
-//!
-//! Rules, per conflict outside the frontmatter (the field resolver's):
-//! - **Order conflict in the text** (two edits to one block, two titles):
-//!   the side whose latest change is later by the ladder stays; every line
-//!   of the other sides is deleted. The deleted text stays in its change
-//!   and is listed as superseded.
-//! - **Two first comments** (two sides each holding a `## Comments`
-//!   heading): every side's comments stay, in history order. The first
-//!   side stays whole; each next side loses the lines up to and including
-//!   its heading and is joined to the previous side by a `---` rule.
-//!   Sides without the heading are deleted.
-//! - **Deletion conflict** (a line deleted by one change and kept alive by
-//!   another): per line, the later of its deleters (people only) and its
-//!   keepers wins. A line whose deleter wins is deleted; a kept line has
-//!   its deleted edges made alive again (`ResurrectZombies`, what Pijul
-//!   records when a person keeps it), so it keeps its vertex and author.
-//!   A comment line is never deleted.
-//! - **Any conflict in the comment section** (the comment resolver
-//!   escalated it): the same rules, so nothing there is dropped or written
-//!   again; every comment line keeps its author (rn-52k).
-//!
-//! Nested conflicts follow the same rules inside the side that stays.
+//! Authority resolutions preserve original comment vertices and settle pure title
+//! conflicts by the history ladder. Concurrent prose stays for a person to resolve.
 
 use super::build::{self, Built, Outcome};
 use super::comments::HEADING;
@@ -44,10 +14,6 @@ use pijul_core as pc;
 use std::cmp::Ordering;
 
 pub(crate) const KIND: &str = "authority";
-
-/// Why the authority escalates a file to a person.
-pub(crate) const ESCALATED: &str =
-    "the authority's resolution did not settle this conflict, and it does not write lines again";
 
 /// Text removed by an authority resolution: the change that wrote it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +34,7 @@ type Insert = (
 /// What to do to the drawn file.
 #[derive(Default)]
 struct Plan<'a> {
+    regions: Regions,
     separators: std::collections::HashMap<(Vertex<ChangeId>, pc::pristine::ChangePosition), String>,
     delete: Vec<&'a Line>,
     /// Lines deleted by some change and kept: their deleted edges are
@@ -175,7 +142,10 @@ fn owners(view: &View, items: &[Item], s: usize, e: usize) -> Result<Vec<Hash>> 
 
 /// For a line drawn in a deletion conflict: the changes that deleted an
 /// edge into its vertex, and those whose edges into it are alive.
-fn deleters_and_keepers(view: &View, v: Vertex<ChangeId>) -> Result<(Vec<Hash>, Vec<Hash>)> {
+pub(super) fn deleters_and_keepers(
+    view: &View,
+    v: Vertex<ChangeId>,
+) -> Result<(Vec<Hash>, Vec<Hash>)> {
     let (mut del, mut keep) = (Vec::new(), Vec::new());
     let t = view.txn.read();
     let ch = view.channel.read();
@@ -203,29 +173,6 @@ fn deleters_and_keepers(view: &View, v: Vertex<ChangeId>) -> Result<(Vec<Hash>, 
     Ok((del, keep))
 }
 
-/// Retrying prose resolution without new human changes cannot choose a new winner.
-fn in_place_failed(view: &View, hist: &History) -> Result<bool> {
-    for (i, n) in hist.nodes.iter().enumerate() {
-        if !n.runes || !n.message.starts_with("runes: resolve authority ") {
-            continue;
-        }
-        let c = view.change(&n.hash)?;
-        let known: Vec<Hash> = c
-            .extra_known
-            .iter()
-            .chain(&c.dependencies)
-            .copied()
-            .collect();
-        let all = hist.nodes.iter().enumerate().all(|(j, m)| {
-            m.runes || super::history::bit(&hist.closure[i], j) || known.contains(&m.hash)
-        });
-        if all {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Every line of `items[s..e]` (nested conflicts included) to `plan.delete`.
 fn delete_all<'a>(items: &'a [Item], s: usize, e: usize, plan: &mut Plan<'a>) {
     plan.delete.extend(
@@ -236,82 +183,70 @@ fn delete_all<'a>(items: &'a [Item], s: usize, e: usize, plan: &mut Plan<'a>) {
     );
 }
 
-/// Whether change `h` is one of Runes' own (a resolution).
-fn is_runes(view: &View, hist: &History, h: &Hash) -> Result<bool> {
-    Ok(match hist.index.get(h) {
-        Some(&i) => hist.nodes[i].runes,
-        None => super::history::is_runes_author(&*view.change(h)?),
-    })
+type LineKey = (Vertex<ChangeId>, pc::pristine::ChangePosition);
+
+#[derive(Default)]
+struct Regions {
+    comments: std::collections::HashSet<LineKey>,
+    headings: std::collections::HashSet<LineKey>,
 }
 
-/// Whether `bytes` hold the comment heading as a line.
-fn has_heading(bytes: &[u8]) -> bool {
-    let h = HEADING.as_bytes();
-    bytes.starts_with(h)
-        || bytes
-            .windows(h.len() + 1)
-            .any(|w| w[0] == b'\n' && &w[1..] == h)
-}
-
-/// Whether line `l` is (or was) in the comment section: its vertex holds
-/// the heading before it, or a vertex it descends from (through deleted
-/// edges too) holds the heading. Pijul can draw a comment inside a
-/// conflict that starts in the prose; a comment is never dropped.
-fn in_comments(view: &View, l: &Line) -> Result<bool> {
-    let contents = |v: Vertex<ChangeId>| -> Result<Vec<u8>> {
-        let Some(h) = view.ext(v.change)? else {
-            return Ok(Vec::new());
-        };
-        let c = view.change(&h)?;
-        let (s, e) = (
-            v.start.0.as_u64() as usize,
-            (v.end.0.as_u64() as usize).min(c.contents.len()),
-        );
-        Ok(c.contents[s.min(e)..e].to_vec())
-    };
-    let own = Vertex {
-        change: l.v.change,
-        start: l.v.start,
-        end: l.start,
-    };
-    if l.text == HEADING || has_heading(&contents(own)?) {
-        return Ok(true);
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut stack = vec![l.v];
-    while let Some(v) = stack.pop() {
-        let parents: Vec<Vertex<ChangeId>> = {
-            let t = view.txn.read();
-            let ch = view.channel.read();
-            let graph = t.graph(&*ch);
-            let mut out = Vec::new();
-            for edge in e!(
-                "graph",
-                pc::pristine::iter_adjacent(&*t, graph, v, EdgeFlags::PARENT, EdgeFlags::all())
-            )? {
-                let edge = e!("graph", edge)?;
-                if !edge.flag().contains(EdgeFlags::PARENT)
-                    || edge.flag().contains(EdgeFlags::FOLDER)
-                {
-                    continue;
+impl Regions {
+    fn read(items: &[Item]) -> Self {
+        use super::comments::Section;
+        let mut states = vec![Section::default()];
+        let mut stack: Vec<(Vec<Section>, Vec<Section>)> = Vec::new();
+        let mut lines = std::collections::HashMap::<LineKey, (bool, bool)>::new();
+        for item in items {
+            match item {
+                Item::Begin(kind) => {
+                    // A deletion conflict may omit its fence or heading entirely.
+                    let absent = if *kind == ZOMBIE {
+                        states.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    stack.push((states.clone(), absent));
                 }
-                let p = *e!("graph", t.find_block_end(graph, edge.dest()))?;
-                if !p.change.is_root() {
-                    out.push(p);
+                Item::Next => {
+                    if let Some((before, ends)) = stack.last_mut() {
+                        ends.extend(states.iter().copied());
+                        states = before.clone();
+                    }
                 }
-            }
-            out
-        };
-        for p in parents {
-            if seen.insert(p) {
-                if has_heading(&contents(p)?) {
-                    return Ok(true);
+                Item::End => {
+                    if let Some((_, mut ends)) = stack.pop() {
+                        ends.extend(states);
+                        states = Vec::new();
+                        for end in ends {
+                            if !states.contains(&end) {
+                                states.push(end);
+                            }
+                        }
+                    }
                 }
-                stack.push(p);
+                Item::Line(line) => {
+                    let heading = states
+                        .iter_mut()
+                        .fold(true, |all, state| state.push(&line.text) && all);
+                    let comment = states.iter().all(|s| s.started);
+                    let entry = lines.entry((line.v, line.start)).or_insert((true, true));
+                    entry.0 &= comment;
+                    entry.1 &= heading;
+                }
             }
         }
+        let mut regions = Self::default();
+        for (key, (comment, heading)) in lines {
+            if comment {
+                regions.comments.insert(key);
+            }
+            if heading {
+                regions.headings.insert(key);
+            }
+        }
+        regions
     }
-    Ok(false)
 }
 
 /// What stays of a conflict.
@@ -368,37 +303,8 @@ fn walk<'a>(
                 continue;
             }
             Item::Line(l) if zombie => {
-                let (del, keep) = deleters_and_keepers(view, l.v)?;
-                if del.is_empty() {
-                    out.lines.push(l);
-                } else {
-                    // Only a person's deletion counts: a Runes resolution
-                    // deleting a line it wrote again elsewhere (or a side it
-                    // superseded) did not see the edit keeping it.
-                    let mut people = Vec::new();
-                    for h in del {
-                        if !is_runes(view, hist, &h)? {
-                            people.push(h);
-                        }
-                    }
-                    let mut keepers = keep;
-                    if let Some(o) = view.ext(l.v.change)? {
-                        keepers.push(o);
-                    }
-                    let d = latest(view, hist, &people)?;
-                    let k = latest(view, hist, &keepers)?;
-                    let deleted = match (d, k) {
-                        (Some(d), Some(k)) => later(view, hist, &d, &k)? == Ordering::Greater,
-                        (Some(_), None) => true,
-                        (None, _) => false,
-                    };
-                    if deleted && !in_comments(view, l)? {
-                        plan.delete.push(l);
-                    } else {
-                        plan.resurrect.push(l);
-                        out.lines.push(l);
-                    }
-                }
+                plan.resurrect.push(l);
+                out.lines.push(l);
             }
             Item::Line(l) => {
                 out.lines.push(l);
@@ -452,7 +358,7 @@ enum Role {
     Comment,
 }
 
-/// Keep the winning prose side and every comment, preserving original vertices.
+/// Keep the winning title or every comment, preserving original vertices.
 fn order_conflict<'a>(
     view: &View,
     hist: &History,
@@ -461,7 +367,7 @@ fn order_conflict<'a>(
     plan: &mut Plan<'a>,
 ) -> Result<Settled<'a>> {
     let heading_at = |s: usize, t: usize| {
-        (s..t).find(|&i| matches!(&items[i], Item::Line(l) if l.text == HEADING))
+        (s..t).find(|&i| matches!(&items[i], Item::Line(l) if plan.regions.headings.contains(&(l.v, l.start))))
     };
     let first_text = |s: usize, t: usize| {
         items[s..t]
@@ -484,7 +390,7 @@ fn order_conflict<'a>(
             continue;
         }
         if let Some(l) = first_text(s, t) {
-            if in_comments(view, l)? {
+            if plan.regions.comments.contains(&(l.v, l.start)) {
                 kept.push((Role::Comment, pos, n, None));
                 continue;
             }
@@ -683,6 +589,38 @@ fn causal_lines<'a>(
     Ok(Some((out, children)))
 }
 
+fn pure_title(items: &[Item], fence: usize, b: usize, end: usize) -> bool {
+    if !matches!(items[b], Item::Begin(super::graph::ORDER))
+        || items[fence + 1..b]
+            .iter()
+            .any(|it| matches!(it, Item::Line(l) if !l.text.trim().is_empty()))
+    {
+        return false;
+    }
+    let sides = sides(items, b, end);
+    sides.len() >= 2
+        && sides.iter().all(|&(s, t)| {
+            let mut lines = items[s..t]
+                .iter()
+                .filter_map(Item::line)
+                .filter(|l| !l.text.trim().is_empty());
+            let title = lines.next().is_some_and(|l| l.text.starts_with("# "));
+            title
+                && lines.next().is_none()
+                && !items[s..t].iter().any(|it| matches!(it, Item::Begin(_)))
+        })
+}
+
+fn only_comments(regions: &Regions, items: &[Item]) -> bool {
+    let lines: Vec<_> = items.iter().filter_map(Item::line).collect();
+    lines
+        .iter()
+        .any(|line| regions.comments.contains(&(line.v, line.start)))
+        && lines.iter().all(|line| {
+            line.text.trim().is_empty() || regions.comments.contains(&(line.v, line.start))
+        })
+}
+
 /// Build the authority resolution of the file, if it has a conflict
 /// outside the frontmatter. The deterministic resolvers have run first
 /// (they found nothing to build); a frontmatter they escalate is left
@@ -701,24 +639,30 @@ pub(crate) fn build(
         Ok(f) => f.fence,
         Err(why) => return Ok(Outcome::Escalate(why)),
     };
-    let again = in_place_failed(view, hist)?;
-    let heading = super::comments::heading(items);
-    let mut plan = Plan::default();
-    let mut kept = Vec::new();
+    let mut plan = Plan {
+        regions: Regions::read(&items[fence + 1..]),
+        ..Plan::default()
+    };
+    let mut kept = vec![Vec::new()];
     for (b, e) in spans {
         if b < fence {
             continue;
         }
-        // Removing a duplicate comment heading can expose a deletion conflict
-        // below it; a second pass must resurrect those comments in place.
-        if again && !heading.is_some_and(|h| b > h) {
-            return Ok(Outcome::Escalate(ESCALATED.to_string()));
+        // Mixed title/body or comment-heading/prose spans must retain every prose side.
+        if pure_title(items, fence, b, e) || only_comments(&plan.regions, &items[b..=e]) {
+            kept.last_mut()
+                .expect("a region")
+                .extend(settle(view, hist, items, b, e, &mut plan)?.lines);
+        } else if !kept.last().expect("a region").is_empty() {
+            // Never join across an unresolved prose span.
+            kept.push(Vec::new());
         }
-        kept.extend(settle(view, hist, items, b, e, &mut plan)?.lines);
     }
-    // Nested choices must share one order; independently planned joins can cycle.
-    if !join_lines(view, kept, &mut plan)? {
-        return Ok(Outcome::Escalate("the kept comment vertices already form a cycle; their content and authorship were preserved".into()));
+    // Nested choices share one order within each region, without crossing prose conflicts.
+    for region in kept {
+        if !join_lines(view, region, &mut plan)? {
+            return Ok(Outcome::Escalate("the kept comment vertices already form a cycle; their content and authorship were preserved".into()));
+        }
     }
     if plan.delete.is_empty() && plan.insert.is_empty() && plan.resurrect.is_empty() {
         return Ok(Outcome::Nothing);

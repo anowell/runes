@@ -31,18 +31,34 @@ pub(crate) const HEADING: &str = "## Comments\n";
 /// level, or another case) outside a fenced code block. `runes comment` and
 /// the resolver both find the section with this (e2e retest N2).
 pub fn comments_heading<'a>(lines: impl IntoIterator<Item = &'a str>) -> Option<usize> {
-    let mut fence: Option<&str> = None;
-    for (i, line) in lines.into_iter().enumerate() {
+    let mut section = Section::default();
+    lines.into_iter().position(|line| section.push(line))
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Section {
+    fence: Option<&'static str>,
+    pub started: bool,
+}
+
+impl Section {
+    pub fn push(&mut self, line: &str) -> bool {
+        if self.started {
+            return false;
+        }
         let trimmed = line.trim_start();
         let marker = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m));
-        match (fence, marker) {
-            (None, Some(m)) => fence = Some(m),
-            (Some(open), Some(m)) if open == m => fence = None,
-            (None, None) if line.trim_end() == HEADING.trim_end() => return Some(i),
+        match (self.fence, marker) {
+            (None, Some(m)) => self.fence = Some(m),
+            (Some(open), Some(m)) if open == m => self.fence = None,
+            (None, None) if line.trim_end() == HEADING.trim_end() => {
+                self.started = true;
+                return true;
+            }
             _ => {}
         }
+        false
     }
-    None
 }
 
 /// Where the comment section starts: the heading line, at depth 0.

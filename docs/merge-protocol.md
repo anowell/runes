@@ -401,9 +401,9 @@ holds the block alone, under the root line). Tests:
 `kind_change_making_the_substate_invalid_escalates`,
 `root_lines_with_different_ids_escalate` (`core/tests/merge.rs`),
 `move_with_a_field_draft_merges_in_the_draft`
-(`cli/tests/merge_on_save.rs`). `title` is the body's `# ` heading, prose:
-concurrent retitles are a prose conflict, not last writer wins as rn-52k
-says (not implemented; left for the user, review M4). As the CLI renames
+(`cli/tests/merge_on_save.rs`). On ordinary peers, `title` is the body's
+`# ` heading and concurrent retitles remain a prose conflict; the opt-in
+authority's pure-title rule is described below. As the CLI renames
 the file to the title's slug, concurrent retitles also leave two alive
 names, each replica keeping one, not always the same
 (`cli/tests/divergence.rs::concurrent_title_changes_are_a_prose_conflict_not_last_writer_wins`).
@@ -552,19 +552,19 @@ field and comment resolvers built nothing, on the canonical replay.
 Rules, per conflict, by the ladder (dependency, then time, then the lower
 hash) unless said otherwise:
 
-- **Prose block, title.** The later side stays; the others are deleted.
-  Two insertions at one spot count as one block. This inherited draft policy
-  awaits confirmation; the baseline peer resolver still escalates prose.
-- **First comments.** Every side holding the `## Comments` heading stays,
-  in history order: the first whole, the others from after their heading,
-  joined by `---`. A side whose first line is already in the comments
-  stays. A text side without the heading loses to a later text side.
-- **Deletion conflicts.** Per line: deleted when the latest deletion by a
-  person is later than every side keeping it, kept otherwise. A
-  deletion by `runes` never counts; a comment line is never deleted. A
-  kept line has its deleted edges made alive again (a `ResurrectZombies`
-  hunk, as Pijul records a person keeping it): it keeps its vertex, so
-  its author.
+- **Prose.** Overlapping divergent edits from a common source remain a conflict,
+  including delete-versus-edit. Both alternatives remain available, attributed
+  to their recorded authors. Sequential edits incorporating prior changes and
+  disjoint edits merge normally. This is the user-confirmed policy (2026-11-16),
+  replacing the unreleased automatic prose-winner draft.
+- **Title.** A pure title conflict uses the ladder. Every side must contain only
+  one title at the beginning of the body; mixed title/body spans remain prose.
+- **Comments.** Every comment side stays, in history order subject to causal
+  constraints below. Duplicate section headings become separators. A comment
+  deletion conflict is resurrected in place, preserving its vertex and author.
+  Heading recognition uses the same exact level-2, outside-code-fence rules as
+  `runes comment`, separately in every conflict branch. A mixed prose/comment
+  span remains unresolved; no join crosses it and no prose prefix is discarded.
 - **Causal order across comment sides** takes precedence over grouping a side:
   a comment appended while a first-comment conflict awaits the hub may depend on
   both sides, although the renderer puts it inside only one. Kept vertices are
@@ -574,25 +574,9 @@ hash) unless said otherwise:
   Joins connect consecutive vertices not already ordered by a retained graph path. This avoids joining a later append back to a
   comment it saw, while retaining content and original credit
   (`comments_appended_while_first_comments_await_the_hub`).
-- **Nested conflicts and the comment section** follow the same rules in
-  place. No line is ever written again: when an authority resolution
-  already built from every person's change the file holds leaves a
-  conflict standing outside the comments, the file is escalated to a
-  person (a prose conflict, exit 3 on every replica after a whole sync),
-  never rewritten. In the comments a second pass settles in place what
-  the first left: a first comment whose heading the first pass removed
-  keeps its text next to the line it was written below; when a person
-  replaced that line, the text is a deletion conflict, and its deleted
-  edges are made alive again
-  (`first_comment_below_a_concurrently_edited_last_line_settles`). An
-  authority change never writes or deletes a comment line
-  (the fuzz asserts it), so every line, comments included,
-  stays credited to the change that wrote it (rn-52k;
-  `comment_deletion_conflict_keeps_comments_and_their_authors`, and the
-  fuzz's credit check). Before (protocol draft of 705a388f) such spans
-  were rewritten as one new vertex; that moved comment credit to `runes`
-  and, in soak trial 0xa07504eb, made a resolution that other apply
-  orders draw as a deletion conflict around the comments (below).
+- **Nested comment conflicts** are flattened before ordering. The authority
+  never rewrites comment content or attributes it to the resolver. Existing
+  graph cycles are reported while retaining the original data.
 - **Dependency cycles** (after the text is settled, across the runes the
   batch touched): every edge in a cycle is kept and listed in `Report::cycles`.
   This follows rn-52k's accepted escalation policy. The earlier unconfirmed
@@ -620,45 +604,34 @@ rune's records as `superseded: [{resolution, revision, text}]` (oldest
 resolution first), and `log --json` gives each item the same key (empty
 unless the item is an authority resolution).
 
-Clients. `sync` with an authority remote pulls, pushes, and when it pushed
-pulls again, so the authority's resolutions arrive in the same sync. When
-the exchange did not complete both ways (a `pull` alone, a failed push),
-what stands in conflict is reported as `pending` (awaiting hub), not as
-`conflicts`, with exit 0. After a whole sync the authority holds every
-change of this replica and settled what it could, so what still stands
-(a conflict it escalated, or rn-c3w case 4: one only this replica's apply
-order draws) is a conflict, exit 3, resolved by a person as without an
-authority (`after_a_whole_sync_what_the_authority_left_is_a_conflict`);
- `merge.conflicts` keeps only prompts for files
-still in conflict. Meanwhile the conflicted rune stays readable (`show`
-draws it with markers, `conflict: "markers"`) and editable: `edit` and
-`comment` record on top of it, and the authority settles the result.
+Clients. `sync` with an authority remote pulls, pushes, and after a push pulls
+again to receive resolutions. An accepted push that leaves prose conflicts
+returns exit 3 with the remote's conflict prompts, including recorded authors,
+when invoked as `push` alone too. Work is retained on the hub; a conflict is not
+a rejected exchange. A pull alone may still show local conflicts as `pending`
+until the hub has received them. No-op pushes retain standing conflict details.
+Conflicted runes remain readable and editable. To resolve now, edit the file,
+remove the conflict markers and record it; the convenient mine/theirs/edit
+workflow is deferred to rn-tk5.
 
-Shown:
-`core/tests/authority.rs` (later prose side wins and is superseded; same
-result in both push orders; concurrent titles; two first comments, also
-with a later comment; edit against delete; a resolution racing client
-edits settles the next round; the rn-c3w bug 1–3 shapes settle through
-the hub; dependency cycle drops the later edge; dangling reference kept),
-`cli/tests/sync_merge.rs` (`authority_hub_settles_a_prose_conflict_within_one_sync`,
-`awaiting_hub_a_pulled_conflict_is_pending_and_the_rune_stays_editable`,
-`without_an_authority_a_prose_conflict_still_exits_3`),
-`core/tests/exchange.rs::hello_advertises_an_authority`, and the replica
-fuzz's authority topology (`RUNES_FUZZ_TOPOLOGY=authority`,
-`replica_fuzz_authority`: replica 0 is the hub, clients sync only with it,
-keep editing runes that await the hub (fields, title, prose, comments,
-markers kept) and never resolve by hand; the hub must be clean after
-every push; at the end a new clone of the hub, every change in the hub's
-order, equals it byte for byte with no conflict, and every comment line
-is credited to the change that wrote it).
+Coverage is in `core/tests/authority.rs` (concurrent versus causal/disjoint prose,
+edit/delete, mixed title/body, fenced heading examples, pure titles, comment
+ordering and original credit), `cli/tests/sync_merge.rs`
+(`authority_later_push_preserves_prose_and_reports_recorded_authors`), and
+`core/tests/exchange.rs::authority_prose_details_survive_wire_and_noop_sessions`.
+The authority fuzz keeps editing while prose remains conflicted, then drains all
+held deliveries and compares states, bytes, conflict reports and comment credit
+on replicas and fresh clones. Comment escalation is a failure; prose conflicts
+must be reported consistently and never excuse missing comments or credit.
+Domain cycles and dangling targets are reported with reference edges preserved;
+there is no domain resolution change to rebuild.
 
-Decided: the authority signs nothing (its changes are rebuildable); the
-protocol stays v1 with new kinds; one authority per store, never checked.
-
-Not shown: a dependency-cycle rebuild when other files in the replay form
-other cycles; the cost of the dangling scan on a large store; two
-authorities (they would conflict again); a client choosing its own side
-to show while awaiting the hub (it shows the conflict as drawn).
+The authority signs nothing (its changes are rebuildable), uses draft protocol v1
+and remains opt-in. Only one authority per store is supported. Large-store cold
+rebuild cost of the derived domain cache and rn-25l's incoming-reference scope
+remain separate from the prose policy. Previously recorded engine exceptions
+remain limitations; earlier draft-policy soak results apply only to their exact
+revisions, not automatically to this policy change.
 
 ## Versions
 

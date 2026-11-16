@@ -56,6 +56,8 @@ pub struct PutReport {
     pub paths: Vec<PathBuf>,
     /// Files left in conflict after the receiver's resolvers ran.
     pub conflicts: Vec<PathBuf>,
+    /// Complete standing conflict details when supplied by an authority.
+    pub conflict_details: Option<Vec<crate::merge::Conflict>>,
     /// Files whose unrecorded edit on the receiving side was left alone.
     pub drafts_kept: Vec<PathBuf>,
     /// Changes whose signature did not verify, and why.
@@ -402,7 +404,11 @@ impl Server {
         if self.authority {
             let _lock = engine.lock_write()?;
             let found = crate::merge::standing_domain(&engine)?;
+            let conflicts = engine.standing_conflicts()?;
+            let conflict_details = Some(crate::merge::conflict_reports(&engine, &conflicts)?);
             self.domain = PutReport {
+                conflicts,
+                conflict_details,
                 dangling: found.dangling,
                 cycles: found.cycles,
                 state: engine.channel_position()?.state,
@@ -492,7 +498,7 @@ impl Server {
         let mut drafts_kept = out.applied.drafts_kept;
         let mut dangling = Vec::new();
         let mut cycles = Vec::new();
-        let conflicts = if self.authority && !paths.is_empty() {
+        if self.authority && !paths.is_empty() {
             let lock = engine.lock_write()?;
             let (report, incoming) = crate::merge::settle_as_authority(engine, &lock, &paths)?;
             let found = crate::merge::standing_domain(engine)?;
@@ -504,20 +510,20 @@ impl Server {
             paths.dedup();
             drafts_kept.sort();
             drafts_kept.dedup();
-            drop(lock);
-            let standing = engine.standing_conflicts()?;
-            paths
-                .iter()
-                .filter(|p| standing.contains(p))
-                .cloned()
-                .collect()
+        }
+        let (conflicts, conflict_details) = if self.authority {
+            let _lock = engine.lock_write()?;
+            let conflicts = engine.standing_conflicts()?;
+            let details = crate::merge::conflict_reports(engine, &conflicts)?;
+            (conflicts, Some(details))
         } else {
-            out.conflicts
+            (out.conflicts, None)
         };
         Ok(PutReport {
             applied: out.applied.applied,
             paths,
             conflicts,
+            conflict_details,
             drafts_kept,
             dangling,
             cycles,
@@ -879,7 +885,12 @@ pub fn push(
         let r = peer.put(batch)?;
         report.applied.extend(r.applied);
         report.paths.extend(r.paths);
-        report.conflicts.extend(r.conflicts);
+        if r.conflict_details.is_some() {
+            report.conflicts = r.conflicts;
+            report.conflict_details = r.conflict_details;
+        } else {
+            report.conflicts.extend(r.conflicts);
+        }
         report.drafts_kept.extend(r.drafts_kept);
         report.signatures.extend(r.signatures);
         // Each reply rechecks the authority's unresolved sources, including earlier batches.

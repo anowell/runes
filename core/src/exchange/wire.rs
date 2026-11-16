@@ -501,6 +501,12 @@ fn put_json(r: &PutReport) -> Value {
         "applied": hashes_json(&r.applied),
         "paths": paths_json(&r.paths),
         "conflicts": paths_json(&r.conflicts),
+        "conflict_details": r.conflict_details.as_ref().map(|details| details.iter().map(|c| json!({
+            "path": c.path, "id": c.id, "area": match c.area {
+                crate::merge::Area::Frontmatter => "frontmatter", crate::merge::Area::Comments => "comments",
+                crate::merge::Area::Prose => "prose", crate::merge::Area::NewerProtocol => "newer-protocol",
+            }, "reason": c.reason, "prompt": c.prompt,
+        })).collect::<Vec<_>>()),
         "drafts_kept": paths_json(&r.drafts_kept),
         "signatures": r.signatures.iter().map(|(h, why)| json!([h.to_string(), why])).collect::<Vec<_>>(),
         "dangling": r.dangling,
@@ -547,7 +553,45 @@ fn parse_put(v: &Value) -> Result<PutReport> {
                 .ok_or_else(|| Error::new(format!("exchange: bad `{key}` from the peer")))?,
         })
     };
+    let conflict_details = match v.get("conflict_details").filter(|v| !v.is_null()) {
+        None => None,
+        Some(value) => {
+            let list = value
+                .as_array()
+                .filter(|l| l.len() <= PAGE)
+                .ok_or_else(|| Error::new("exchange: bad conflict details from peer"))?;
+            let mut details = Vec::with_capacity(list.len());
+            for item in list {
+                let text = |key: &str, limit: usize| {
+                    item.get(key)
+                        .and_then(Value::as_str)
+                        .filter(|s| s.len() <= limit)
+                        .map(str::to_owned)
+                        .ok_or_else(|| Error::new("exchange: bad conflict details from peer"))
+                };
+                let area = match text("area", MAX_TEXT)?.as_str() {
+                    "frontmatter" => crate::merge::Area::Frontmatter,
+                    "comments" => crate::merge::Area::Comments,
+                    "prose" => crate::merge::Area::Prose,
+                    "newer-protocol" => crate::merge::Area::NewerProtocol,
+                    _ => return Err(Error::new("exchange: bad conflict area from peer")),
+                };
+                details.push(crate::merge::Conflict {
+                    path: text("path", MAX_TEXT)?.into(),
+                    id: match item.get("id").filter(|v| !v.is_null()) {
+                        None => None,
+                        Some(_) => Some(text("id", MAX_TEXT)?),
+                    },
+                    area,
+                    reason: text("reason", MAX_TEXT)?,
+                    prompt: text("prompt", MAX_CONTROL_FRAME)?,
+                });
+            }
+            Some(details)
+        }
+    };
     Ok(PutReport {
+        conflict_details,
         dangling: dependency_pairs("dangling")?,
         cycles: dependency_pairs("cycles")?,
         applied: match v.get("applied") {
