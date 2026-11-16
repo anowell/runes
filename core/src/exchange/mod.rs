@@ -64,6 +64,7 @@ pub struct PutReport {
     pub signatures: Vec<(ChangeHash, String)>,
     /// Same-store dependency targets missing or tombstoned on the authority.
     pub dangling: Vec<(String, String)>,
+    pub missing_references: Vec<crate::merge::MissingReference>,
     /// Dependency edges forming cycles on the authority.
     pub cycles: Vec<(String, String)>,
     /// The receiver's state afterwards.
@@ -410,6 +411,7 @@ impl Server {
                 conflicts,
                 conflict_details,
                 dangling: found.dangling,
+                missing_references: found.missing_references,
                 cycles: found.cycles,
                 state: engine.channel_position()?.state,
                 ..PutReport::default()
@@ -497,12 +499,14 @@ impl Server {
         let mut paths = out.applied.paths;
         let mut drafts_kept = out.applied.drafts_kept;
         let mut dangling = Vec::new();
+        let mut missing_references = Vec::new();
         let mut cycles = Vec::new();
-        if self.authority && !paths.is_empty() {
+        if self.authority {
             let lock = engine.lock_write()?;
             let (report, incoming) = crate::merge::settle_as_authority(engine, &lock, &paths)?;
             let found = crate::merge::standing_domain(engine)?;
             dangling = found.dangling;
+            missing_references = found.missing_references;
             cycles = found.cycles;
             paths.extend(incoming.written);
             drafts_kept.extend(report.drafts_kept);
@@ -526,6 +530,7 @@ impl Server {
             conflict_details,
             drafts_kept,
             dangling,
+            missing_references,
             cycles,
             signatures: out.signatures,
             state: engine.channel_position()?.state,
@@ -895,6 +900,7 @@ pub fn push(
         report.signatures.extend(r.signatures);
         // Each reply rechecks the authority's unresolved sources, including earlier batches.
         report.dangling = r.dangling;
+        report.missing_references = r.missing_references;
         report.cycles = r.cycles;
         report.state = their_state(r.state)?;
         batch.clear();

@@ -40,6 +40,8 @@ target "list.fresh.after-touch" tier="small" p95-ms=270 gate=#true owner="rn-xzr
 // rn-esd, local-path remote, at the worse of two runs + 50% (2026-11-13:
 // sync.noop p95 9.1/9.4ms, pull.100 458/426ms, push.100 569/565ms).
 target "sync.noop" tier="small" p95-ms=14 gate=#true owner="rn-esd"
+// Authority no-op uses the same budget, after warming its recorded-reference cache.
+target "sync.authority-noop" tier="small" p95-ms=14 gate=#true owner="rn-25l"
 target "pull.100" tier="small" p95-ms=690 gate=#true owner="rn-esd"
 target "push.100" tier="small" p95-ms=855 gate=#true owner="rn-esd"
 // rn-esd review finding 12, fixed 2026-11-13 (docs/exchange-protocol.md,
@@ -133,5 +135,6 @@ target "commit.merge-clean" tier="small" p95-ms=80 gate=#true owner="rn-ghj"
 target "commit.merge-conflict" tier="small" p95-ms=500 gate=#true owner="rn-ghj"
 target "fold.one" tier="small" p95-ms=31 gate=#true owner="rn-ghj"
 target "sync.noop" tier="standard" p95-ms=50 gate=#false owner="rn-esd"
+target "sync.authority-noop" tier="standard" p95-ms=50 gate=#true owner="rn-25l"
 target "pull.100" tier="standard" gate=#false owner="rn-esd"
 target "push.100" tier="standard" gate=#false owner="rn-esd"

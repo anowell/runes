@@ -1705,6 +1705,13 @@ fn dependency_warnings_are_optional_and_bounded_on_the_wire() {
         serde_json::json!({"paths": [], "conflicts": [], "drafts_kept": [], "state": "state"});
     let read = |reply: serde_json::Value| Wire::new(Cursor::new(frame(reply)), Vec::new()).put(&[]);
     assert!(read(base.clone()).unwrap().dangling.is_empty());
+    assert!(read(base.clone()).unwrap().missing_references.is_empty());
+    let mut typed = base.clone();
+    typed["missing_references"] =
+        serde_json::json!([{"id":"rn-a", "kind":"parent", "target":"rn-missing"}]);
+    assert_eq!(read(typed.clone()).unwrap().missing_references.len(), 1);
+    typed["missing_references"][0]["kind"] = serde_json::json!("unknown");
+    assert!(read(typed).is_err());
     let mut reply = base;
     reply["dangling"] = serde_json::json!([["rn-a", "rn-missing"]]);
     assert_eq!(
@@ -1790,11 +1797,26 @@ fn authority_domain_reports_survive_noop_sessions_and_target_creation() {
     fs::write(
         hub.root
             .join(runes_core::engine::DOT_DIR)
-            .join("runes-domain.json"),
+            .join("runes-domain.sqlite"),
         b"torn cache",
     )
     .unwrap();
     assert_eq!(push().report.dangling, expected);
+    let db = hub
+        .root
+        .join(runes_core::engine::DOT_DIR)
+        .join("runes-domain.sqlite");
+    for damage in [
+        "PRAGMA user_version = 0",
+        "UPDATE meta SET state = 'old branch'",
+        "DELETE FROM meta",
+    ] {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(damage)
+            .unwrap();
+        assert_eq!(push().report.dangling, expected);
+    }
     hub.new_rune("late", "target created after the report");
     for _ in 0..2 {
         let fixed = push();
@@ -1893,4 +1915,335 @@ fn authority_conflict_details_are_optional_and_bounded() {
     assert!(read(reply.clone()).is_err());
     reply["conflict_details"] = serde_json::json!(vec![detail; wire::PAGE + 1]);
     assert!(read(reply).is_err());
+}
+
+fn record_text(store: &TempStore, path: &Path, text: &str) {
+    let lock = store.engine.lock_write().unwrap();
+    layout::prepare(&store.engine, &lock, path).unwrap();
+    fs::create_dir_all(store.root.join(path).parent().unwrap()).unwrap();
+    fs::write(store.root.join(path), text).unwrap();
+    store
+        .engine
+        .record(&lock, &[path.to_path_buf()], &meta("references"))
+        .unwrap();
+}
+
+fn authority_snapshot(store: &TempStore) -> PutReport {
+    let mut server = store.server().with_authority(true);
+    Peer::hello(&mut server, Some(&store.engine.store_id().unwrap())).unwrap();
+    server.domain_report()
+}
+
+#[test]
+fn authority_domain_finds_untouched_referrers_despite_local_drafts() {
+    use runes_core::merge::testing::domain_reads;
+    for unrelated in [0, 40] {
+        let (source, hub) = pair(&format!("reverse-refs-{unrelated}"));
+        let target = source.new_rune("target", "live");
+        let referring = source.new_rune("source", "depends");
+        let recorded = source
+            .read(&referring)
+            .replace("}\n---", "  dep \"rn-target\"\n}\n---");
+        record_text(&source, &referring, &recorded);
+        for n in 0..unrelated {
+            source.new_rune(&format!("unrelated{n}"), "untouched");
+        }
+        let first = exchange::push(
+            &source.engine,
+            &mut hub.server().with_authority(true),
+            "hub",
+            None,
+        )
+        .unwrap();
+        assert!(first.report.dangling.is_empty());
+        fs::write(
+            hub.root.join(&referring),
+            rune("source", "draft removed the reference"),
+        )
+        .unwrap();
+        let tombstone = source
+            .read(&target)
+            .replace("}\n---", "  deleted #true\n}\n---");
+        record_text(&source, &target, &tombstone);
+        let before = domain_reads();
+        let pushed = exchange::push(
+            &source.engine,
+            &mut hub.server().with_authority(true),
+            "hub",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            pushed.report.dangling,
+            vec![("rn-source".into(), "rn-target".into())]
+        );
+        assert_eq!(
+            domain_reads() - before,
+            1,
+            "only changed recorded target is read"
+        );
+        let before = domain_reads();
+        assert_eq!(authority_snapshot(&hub).dangling, pushed.report.dangling);
+        assert_eq!(
+            domain_reads(),
+            before,
+            "standing lookup reads no rune contents"
+        );
+        assert!(hub.read(&referring).contains("draft removed"));
+        source.edit(&target, "restored");
+        let restored = exchange::push(
+            &source.engine,
+            &mut hub.server().with_authority(true),
+            "hub",
+            None,
+        )
+        .unwrap();
+        assert!(restored.report.dangling.is_empty());
+    }
+}
+
+#[test]
+fn authority_domain_keeps_target_identity_through_rename_removal_and_reuse() {
+    let (source, hub) = pair("reference-identity");
+    let target = source.new_rune("target", "live");
+    let referring = source.new_rune("source", "depends");
+    let text = source
+        .read(&referring)
+        .replace("}\n---", "  dep \"rn-target\"\n}\n---");
+    record_text(&source, &referring, &text);
+    exchange::push(
+        &source.engine,
+        &mut hub.server().with_authority(true),
+        "hub",
+        None,
+    )
+    .unwrap();
+    let renamed = target.with_file_name("target--renamed.md");
+    {
+        let lock = source.engine.lock_write().unwrap();
+        source.engine.move_path(&lock, &target, &renamed).unwrap();
+        source
+            .engine
+            .record(&lock, std::slice::from_ref(&renamed), &meta("rename"))
+            .unwrap();
+    }
+    let report = exchange::push(
+        &source.engine,
+        &mut hub.server().with_authority(true),
+        "hub",
+        None,
+    )
+    .unwrap();
+    assert!(report.report.dangling.is_empty());
+    {
+        let lock = source.engine.lock_write().unwrap();
+        fs::remove_file(source.root.join(&renamed)).unwrap();
+        source
+            .engine
+            .record(&lock, std::slice::from_ref(&renamed), &meta("remove"))
+            .unwrap();
+    }
+    let report = exchange::push(
+        &source.engine,
+        &mut hub.server().with_authority(true),
+        "hub",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        report.report.dangling,
+        vec![("rn-source".into(), "rn-target".into())]
+    );
+    assert_eq!(authority_snapshot(&hub).dangling, report.report.dangling);
+    source.new_rune("target", "new recorded identity reuses id");
+    let report = exchange::push(
+        &source.engine,
+        &mut hub.server().with_authority(true),
+        "hub",
+        None,
+    )
+    .unwrap();
+    assert!(report.report.dangling.is_empty());
+}
+
+#[test]
+fn authority_domain_reports_container_and_milestone_targets_over_wire() {
+    let (source, hub) = pair("structural-refs");
+    let ordinary = source.new_rune("ordinary", "linked");
+    let container = ordinary.parent().unwrap().join("parent--container");
+    let milestone = container.join(layout::MILESTONE_FILE);
+    record_text(
+        &source,
+        &milestone,
+        &rune("parent", "container").replacen("task ", "milestone ", 1),
+    );
+    let child = container.join("child--inside.md");
+    record_text(&source, &child, &rune("child", "child"));
+    let text = source.read(&ordinary).replace(
+        "}\n---",
+        "  milestone \"rn-parent\"\n  dep \"elsewhere:rn-absent\"\n}\n---",
+    );
+    record_text(&source, &ordinary, &text);
+    exchange::push(
+        &source.engine,
+        &mut hub.server().with_authority(true),
+        "hub",
+        None,
+    )
+    .unwrap();
+    let text = source
+        .read(&milestone)
+        .replace("}\n---", "  deleted #true\n}\n---");
+    record_text(&source, &milestone, &text);
+    let pushed = exchange::push(
+        &source.engine,
+        &mut hub.server().with_authority(true),
+        "hub",
+        None,
+    )
+    .unwrap();
+    let expected = vec![
+        runes_core::merge::MissingReference {
+            id: "rn-child".into(),
+            kind: "parent".into(),
+            target: "rn-parent".into(),
+        },
+        runes_core::merge::MissingReference {
+            id: "rn-ordinary".into(),
+            kind: "milestone".into(),
+            target: "rn-parent".into(),
+        },
+    ];
+    assert_eq!(pushed.report.missing_references, expected);
+    assert!(pushed.report.dangling.is_empty());
+    let mut output = Vec::new();
+    wire::serve(
+        &mut hub.server().with_authority(true),
+        &mut Cursor::new(hello(&store_id(7))),
+        &mut output,
+    )
+    .unwrap();
+    let mut client = Wire::new(Cursor::new(output), Vec::new());
+    client.hello(Some(&store_id(7))).unwrap();
+    assert_eq!(client.domain_report().missing_references, expected);
+    assert!(hub.read(&ordinary).contains("milestone \"rn-parent\""));
+    let text = source.read(&ordinary).replace(
+        "milestone \"rn-parent\"",
+        "milestone \"elsewhere:rn-parent\"",
+    );
+    record_text(&source, &ordinary, &text);
+    let report = exchange::push(
+        &source.engine,
+        &mut hub.server().with_authority(true),
+        "hub",
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.report.missing_references, expected[..1]);
+}
+
+#[test]
+fn authority_domain_lookup_work_follows_affected_reference_count() {
+    use runes_core::merge::testing::{domain_reads, domain_reference_checks};
+    for count in [1, 16] {
+        let store = TempStore::new(&format!("reference-work-{count}"), &store_id(7));
+        let target = store.new_rune("target", "live");
+        for n in 0..count {
+            let path = store.new_rune(&format!("source{n}"), "depends");
+            let text = store
+                .read(&path)
+                .replace("}\n---", "  dep \"rn-target\"\n}\n---");
+            record_text(&store, &path, &text);
+        }
+        assert!(authority_snapshot(&store).dangling.is_empty());
+        let text = store
+            .read(&target)
+            .replace("}\n---", "  deleted #true\n}\n---");
+        record_text(&store, &target, &text);
+        let (reads, checks) = (domain_reads(), domain_reference_checks());
+        let report = authority_snapshot(&store);
+        assert_eq!(report.dangling.len(), count);
+        assert_eq!(domain_reads() - reads, 1);
+        assert_eq!(domain_reference_checks() - checks, count);
+    }
+}
+
+#[test]
+fn authority_domain_tracks_directory_moves_and_deletions() {
+    let (source, hub) = pair("container-move");
+    let ordinary = source.new_rune("ordinary", "unrelated");
+    let text = source
+        .read(&ordinary)
+        .replace("}\n---", "  dep \"rn-child\"\n}\n---");
+    record_text(&source, &ordinary, &text);
+    let original_dir = ordinary.parent().unwrap().join("a--container");
+    record_text(
+        &source,
+        &original_dir.join(layout::MILESTONE_FILE),
+        &rune("a", "container").replacen("task ", "milestone ", 1),
+    );
+    let child_text =
+        rune("child", "unchanged child").replace("}\n---", "  milestone \"rn-absent\"\n}\n---");
+    record_text(&source, &original_dir.join("child--inside.md"), &child_text);
+    let push = || {
+        exchange::push(
+            &source.engine,
+            &mut hub.server().with_authority(true),
+            "hub",
+            None,
+        )
+        .unwrap()
+    };
+    let original = push().report.missing_references;
+    assert_eq!(original.len(), 1);
+    let mut old = original_dir;
+    for (name, new_id) in [("a--renamed", None), ("b--renamed", Some("rn-b"))] {
+        let moved = old.with_file_name(name);
+        {
+            let lock = source.engine.lock_write().unwrap();
+            source.engine.move_path(&lock, &old, &moved).unwrap();
+            if let Some(id) = new_id {
+                let control = moved.join(layout::MILESTONE_FILE);
+                let text = source.read(&control).replace("rn-a", id);
+                fs::write(source.root.join(control), text).unwrap();
+            }
+            source
+                .engine
+                .record(&lock, std::slice::from_ref(&moved), &meta("move container"))
+                .unwrap();
+        }
+        let report = push().report;
+        assert_eq!(report.missing_references, original);
+        assert!(report.dangling.is_empty());
+        assert_eq!(hub.read(&moved.join("child--inside.md")), child_text);
+        old = moved;
+    }
+    let control = old.join(layout::MILESTONE_FILE);
+    let text = source
+        .read(&control)
+        .replace("}\n---", "  deleted #true\n}\n---");
+    record_text(&source, &control, &text);
+    let mut expected = original;
+    expected.push(runes_core::merge::MissingReference {
+        id: "rn-child".into(),
+        kind: "parent".into(),
+        target: "rn-b".into(),
+    });
+    assert_eq!(push().report.missing_references, expected);
+    assert_eq!(authority_snapshot(&hub).missing_references, expected);
+    {
+        let lock = source.engine.lock_write().unwrap();
+        fs::remove_dir_all(source.root.join(&old)).unwrap();
+        source
+            .engine
+            .record(&lock, &[old], &meta("delete container"))
+            .unwrap();
+    }
+    let report = push().report;
+    assert!(report.missing_references.is_empty());
+    assert_eq!(
+        report.dangling,
+        vec![("rn-ordinary".into(), "rn-child".into())]
+    );
+    assert_eq!(authority_snapshot(&hub).dangling, report.dangling);
 }

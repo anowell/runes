@@ -92,6 +92,7 @@ struct Report {
     /// Signature problems in what was received.
     signatures: Vec<String>,
     dangling: Vec<(String, String)>,
+    missing_references: Vec<runes_core::merge::MissingReference>,
     cycles: Vec<(String, String)>,
     /// Pulled changes not applied, with why (an amended change, and what
     /// depends on one).
@@ -133,6 +134,7 @@ impl Report {
             "draftsKept": self.drafts,
             "signatureProblems": self.signatures,
             "dependencyCycles": self.cycles.iter().map(|(id, target)| serde_json::json!({"id": id, "target": target})).collect::<Vec<_>>(),
+            "missingReferences": self.missing_references.iter().map(|r| serde_json::json!({"id":r.id,"kind":r.kind,"target":r.target})).collect::<Vec<_>>(),
             "dangling": self.dangling.iter().map(|(id, target)| serde_json::json!({"id": id, "target": target})).collect::<Vec<_>>(),
             "refused": self.refused,
             "repaired": self.repaired,
@@ -201,6 +203,14 @@ impl Report {
         for (id, target) in &self.cycles {
             println!("dependency cycle: {} -> {}", escape(id), escape(target));
         }
+        for missing in &self.missing_references {
+            eprintln!(
+                "{}: {} target {} is missing or deleted",
+                escape(&missing.id),
+                escape(&missing.kind),
+                escape(&missing.target)
+            );
+        }
         for (id, target) in &self.dangling {
             println!(
                 "dependency: {} refers to missing or deleted {} on the authority",
@@ -224,6 +234,7 @@ impl Report {
             error_kind(e).1
         } else if !self.cycles.is_empty()
             || !self.dangling.is_empty()
+            || !self.missing_references.is_empty()
             || (!self.conflicts.is_empty() && !self.awaiting)
         {
             EXIT_CONFLICTS
@@ -354,6 +365,9 @@ fn do_push(store: &Store, url: &str, remote: &str, init: bool, report: &mut Repo
     report.remote_paths = put.conflicts;
     report.conflicts.extend(labels(&report.remote_paths));
     report.remote_conflicts = put.conflict_details.unwrap_or_default();
+    report.missing_references.extend(put.missing_references);
+    report.missing_references.sort();
+    report.missing_references.dedup();
     report.dangling.extend(put.dangling);
     report.dangling.sort();
     report.dangling.dedup();
