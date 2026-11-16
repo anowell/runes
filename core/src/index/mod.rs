@@ -1873,8 +1873,8 @@ pub fn search_cache(store: &Store, term: &str, filter: &CacheFilter) -> Result<V
     .rows)
 }
 
-/// Where the index last saw rune `id`, store-relative. Never rebuilds: no
-/// usable index is `None`, and the caller checks the file still holds `id`.
+/// The unique indexed path of rune `id`, after catching up an existing index.
+/// No usable index or an ambiguous id is `None`; callers can resolve all paths.
 pub fn lookup_path(store: &Store, id: &str) -> Result<Option<PathBuf>> {
     healing(store, || lookup_path_in(store, id))
 }
@@ -1883,12 +1883,21 @@ fn lookup_path_in(store: &Store, id: &str) -> Result<Option<PathBuf>> {
     let Some(index) = peek(store) else {
         return Ok(None);
     };
-    let path: Option<String> = index
-        .conn
-        .prepare_cached("SELECT path FROM runes WHERE id = ?1 ORDER BY conflict, path LIMIT 1")?
-        .query_row([id], |r| r.get(0))
-        .optional()?;
+    index.catch_up()?;
+    let path = unique_value(
+        &index.conn,
+        "SELECT path FROM runes WHERE id = ?1 LIMIT 2",
+        id,
+    )?;
     Ok(path.map(PathBuf::from))
+}
+
+/// A duplicate id has no single path or status, even when its rows agree.
+fn unique_value(conn: &Connection, sql: &str, id: &str) -> Result<Option<String>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query([id])?;
+    let first = rows.next()?.map(|row| row.get(0)).transpose()?;
+    Ok(if rows.next()?.is_none() { first } else { None })
 }
 
 /// Every path the index holds for rune `id`, after catching it up with the
@@ -1958,12 +1967,11 @@ pub fn lookup_status(store: &Store, id: &str) -> Result<Option<String>> {
 }
 
 fn lookup_status_on(index: &Index, id: &str) -> Result<Option<String>> {
-    let status = index
-        .conn
-        .prepare_cached("SELECT status FROM runes WHERE id = ?1 ORDER BY conflict LIMIT 1")?
-        .query_row([id], |r| r.get(0))
-        .optional()?;
-    Ok(status)
+    unique_value(
+        &index.conn,
+        "SELECT status FROM runes WHERE id = ?1 LIMIT 2",
+        id,
+    )
 }
 
 /// What an old id is now called, and where: from the identity table
@@ -2136,12 +2144,12 @@ impl Index {
     /// Where rune `id` is, store-relative.
     pub fn lookup_path(&self, id: &str) -> Result<Option<PathBuf>> {
         self.catch_up()?;
-        Ok(self
-            .conn
-            .prepare_cached("SELECT path FROM runes WHERE id = ?1 ORDER BY conflict, path LIMIT 1")?
-            .query_row([id], |r| r.get::<_, String>(0))
-            .optional()?
-            .map(PathBuf::from))
+        Ok(unique_value(
+            &self.conn,
+            "SELECT path FROM runes WHERE id = ?1 LIMIT 2",
+            id,
+        )?
+        .map(PathBuf::from))
     }
 
     pub fn lookup_status(&self, id: &str) -> Result<Option<String>> {

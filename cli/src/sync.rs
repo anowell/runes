@@ -32,6 +32,7 @@ use runes_core::layout;
 use runes_core::merge::Conflict;
 use runes_core::paths::runes_home;
 use runes_core::{Error, Result};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const EXIT_CONFLICTS: i32 = 3;
@@ -87,6 +88,7 @@ struct Report {
     signed: usize,
     /// Rune ids (else paths) left in conflict, here or on the remote.
     conflicts: Vec<String>,
+    duplicate_ids: BTreeMap<String, BTreeSet<PathBuf>>,
     /// Runes whose uncommitted edit a pull kept unmerged.
     drafts: Vec<String>,
     /// Signature problems in what was received.
@@ -132,6 +134,7 @@ impl Report {
             "pending": if self.awaiting { &self.conflicts[..] } else { &[][..] },
             "authority": self.authority,
             "draftsKept": self.drafts,
+            "duplicateIds": self.duplicate_ids.iter().map(|(id, paths)| serde_json::json!({"id":id,"paths":paths})).collect::<Vec<_>>(),
             "signatureProblems": self.signatures,
             "dependencyCycles": self.cycles.iter().map(|(id, target)| serde_json::json!({"id": id, "target": target})).collect::<Vec<_>>(),
             "missingReferences": self.missing_references.iter().map(|r| serde_json::json!({"id":r.id,"kind":r.kind,"target":r.target})).collect::<Vec<_>>(),
@@ -185,6 +188,15 @@ impl Report {
                 println!("conflict: {id}");
             }
         }
+        for (id, paths) in &self.duplicate_ids {
+            eprintln!(
+                "ambiguous rune {}: more than one file has this ID",
+                escape(id)
+            );
+            for path in paths {
+                eprintln!("  {}", escape(&path.display().to_string()));
+            }
+        }
         for id in &self.drafts {
             println!(
                 "kept your uncommitted edit of {id}, now on top of the pulled changes; \
@@ -232,7 +244,8 @@ impl Report {
     fn exit_code(&self) -> i32 {
         if let Some(e) = self.errors.first() {
             error_kind(e).1
-        } else if !self.cycles.is_empty()
+        } else if !self.duplicate_ids.is_empty()
+            || !self.cycles.is_empty()
             || !self.dangling.is_empty()
             || !self.missing_references.is_empty()
             || (!self.conflicts.is_empty() && !self.awaiting)
@@ -328,6 +341,13 @@ fn do_pull(store: &Store, url: &str, remote: &str, report: &mut Report) -> Resul
     report.conflicts.extend(labels(&outcome.conflicts));
     report.drafts.extend(labels(&outcome.applied.drafts_kept));
     let merge = &outcome.applied.merge;
+    for (id, paths) in &merge.report.duplicate_ids {
+        report
+            .duplicate_ids
+            .entry(id.clone())
+            .or_default()
+            .extend(paths.iter().map(|path| store.path.join(path)));
+    }
     if !outcome.applied.applied.is_empty() {
         report.merged = true;
     }

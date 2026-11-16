@@ -423,20 +423,23 @@ fn resolve_with(
             _ => report.drafts_kept.push(path),
         }
     }
-    let mut seen = BTreeSet::new();
-    for path in &paths {
-        let Some(id) = crate::layout::path_id(path) else {
-            continue;
-        };
-        if !seen.insert(id.clone()) {
-            continue;
-        }
+    report.duplicate_ids = duplicate_ids(engine, paths.iter().map(PathBuf::as_path))?;
+    Ok(report)
+}
+
+pub(crate) fn duplicate_ids<'a>(
+    engine: &Engine,
+    paths: impl Iterator<Item = &'a Path>,
+) -> Result<Vec<(String, Vec<PathBuf>)>> {
+    let ids: BTreeSet<_> = paths.filter_map(crate::layout::path_id).collect();
+    let mut duplicates = Vec::new();
+    for id in ids {
         let found = crate::layout::resolve(engine.root(), &id)?;
         if found.len() > 1 {
-            report.duplicate_ids.push((id, found));
+            duplicates.push((id, found));
         }
     }
-    Ok(report)
+    Ok(duplicates)
 }
 
 /// [`resolve`] for files named by their inode vertex (`path` names each in

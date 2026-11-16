@@ -392,7 +392,7 @@ and for hand-edited fields under pulled field edits
 global `--json` they print one object (docs/schema.md, JSON output):
 `{"schema": 1, "store", "remote", "pulled", "pushed", "signed",
 "conflicts": [ids], "pending": [ids], "authority", "draftsKept": [ids],
-"signatureProblems", "dangling": [{"id", "target"}], "dependencyCycles": [{"id", "target"}], "missingReferences": [{"id", "kind", "target"}], "refused", "repaired", "merge"}`, where `merge` is null when nothing was pulled, else
+"signatureProblems", "duplicateIds": [{"id", "paths"}], "dangling": [{"id", "target"}], "dependencyCycles": [{"id", "target"}], "missingReferences": [{"id", "kind", "target"}], "refused", "repaired", "merge"}`, where `merge` is null when nothing was pulled, else
 `{"merged", "draftKept", "resolutions", "conflicts": [{"area", "reason",
 "prompt"}]}` for the pull side;
 a failure adds `"error": {"code", "message"}` beside what did succeed, early
@@ -649,3 +649,11 @@ changes the protocol: the bytes on the wire and the merge rules are v1's.
   (`core/tests/view.rs`). A reference's `deleted` is read from the recorded
   text of the target, never its working file
   (`core/tests/view.rs::deleted_reads_the_recorded_text`).
+
+
+A pull that receives another recorded rune with a local draft's ID reports both
+absolute paths in CLI `duplicateIds` and returns exit 3, including an authority
+pull otherwise awaiting hub resolution. Paths are combined by ID across the
+pulls of one sync; later conflict-list refreshes do not clear that ambiguity.
+This reports collisions observed during the exchange, not a full-store scan or
+an additional persistent remote conflict protocol. Both files remain intact.
