@@ -98,6 +98,8 @@ macro_rules! e {
     };
 }
 
+mod parallel_record;
+
 type Txn = ArcTxn<MutTxn0>;
 type Channel = ChannelRef<MutTxn0>;
 /// Reads a file at a point: the transaction, a channel in that state, the
@@ -1042,10 +1044,16 @@ impl Engine {
     ) -> Result<Vec<Option<ChangeHash>>> {
         let (txn, channel) = self.txn()?;
         let wc = WorkingCopy::from_root(&self.root);
-        let mut out = Vec::new();
-        for (paths, meta) in groups {
-            out.push(self.record_group(&txn, &channel, &wc, paths, meta)?);
-        }
+        let out = match self.record_independent(&txn, &channel, groups)? {
+            Some(out) => out,
+            None => {
+                let mut out = Vec::new();
+                for (paths, meta) in groups {
+                    out.push(self.record_group(&txn, &channel, &wc, paths, meta)?);
+                }
+                out
+            }
+        };
         // Before the commit: a hash noted for a change that never lands is
         // harmless, a change that lands unnoted would never be signed.
         self.note_recorded_here(out.iter().flatten())?;
