@@ -885,6 +885,36 @@ fn bulk_edit_one_transaction() {
     assert_eq!(s.engine().changed_paths().unwrap(), vec![s.rel(&ids[3])]);
 }
 
+#[test]
+fn bulk_edit_keeps_a_draft_with_unchanged_size_and_mtime() {
+    let s = setup("mos-bulk-preserved-stat");
+    let drafted = s.new_rune("Base A");
+    let other = s.new_rune("Other");
+    let path = s.file(&drafted);
+    let before = fs::metadata(&path).unwrap();
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("Base A", "Base B");
+    fs::write(&path, text).unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
+        .unwrap();
+
+    s.ok(&["edit", &drafted, &other, "--label", "bulk"]);
+
+    let recorded = s.recorded(&drafted);
+    assert!(
+        recorded.contains("# Base A") && recorded.contains("\"bulk\""),
+        "{recorded}"
+    );
+    let draft = s.text(&drafted);
+    assert!(
+        draft.contains("# Base B") && draft.contains("\"bulk\""),
+        "{draft}"
+    );
+}
+
 /// Make a field merge in the rune's history: an editor session closes it
 /// while another process reassigns it, so a field resolution is recorded.
 fn field_merge(s: &S, id: &str) {

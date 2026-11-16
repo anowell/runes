@@ -346,6 +346,80 @@ fn restore_roundtrip_and_diff_between_changes() {
     assert_eq!(e.resolve_change(prefix).unwrap(), c2);
 }
 
+#[test]
+fn files_at_reads_before_and_after_without_changing_recorded_state() {
+    let s = TempStore::new("files-at");
+    let e = Engine::init(&s.root).unwrap();
+    let lock = e.lock_write().unwrap();
+    let mut hashes = Vec::new();
+    for n in 0..20 {
+        s.write("rn/a.md", &rune("rn-a", &format!("v{n}")));
+        hashes.push(
+            e.record(&lock, &[p("rn/a.md")], &meta("a"))
+                .unwrap()
+                .unwrap(),
+        );
+        s.write("rn/b.md", &rune("rn-b", &format!("b{n}")));
+        e.record(&lock, &[p("rn/b.md")], &meta("b")).unwrap();
+    }
+    for n in [0, 1, 5, 17, 19] {
+        let both = e
+            .files_at(&p("rn/a.md"), &[(hashes[n], false), (hashes[n], true)])
+            .unwrap();
+        let before = n
+            .checked_sub(1)
+            .map(|previous| rune("rn-a", &format!("v{previous}")));
+        assert_eq!(
+            both,
+            vec![before, Some(rune("rn-a", &format!("v{n}")))],
+            "change {n}"
+        );
+    }
+    assert_eq!(
+        e.recorded_text(&p("rn/a.md")).unwrap().unwrap(),
+        rune("rn-a", "v19")
+    );
+}
+
+#[test]
+fn changed_paths_keeps_clean_stats_and_still_finds_edits() {
+    let s = TempStore::new("stat-cache");
+    let e = Engine::init(&s.root).unwrap();
+    let lock = e.lock_write().unwrap();
+    for name in ["a", "b"] {
+        s.write(
+            &format!("rn/{name}.md"),
+            &rune(&format!("rn-{name}"), "body"),
+        );
+    }
+    e.record(&lock, &[p("rn/a.md"), p("rn/b.md")], &meta("ab"))
+        .unwrap()
+        .unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let set_mtime = |rel: &str| {
+        fs::File::options()
+            .write(true)
+            .open(s.root.join(rel))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+    set_mtime("rn/a.md");
+    set_mtime("rn/b.md");
+    assert!(e.changed_paths().unwrap().is_empty());
+    assert!(e.changed_paths().unwrap().is_empty());
+    s.write("rn/a.md", &rune("rn-a", "BODY"));
+    set_mtime("rn/a.md");
+    assert_eq!(e.changed_paths().unwrap(), vec![p("rn/a.md")]);
+    assert_eq!(e.changed_paths().unwrap(), vec![p("rn/a.md")]);
+    s.write("rn/b.md", &rune("rn-b", "edited body"));
+    assert_eq!(e.changed_paths().unwrap(), vec![p("rn/a.md"), p("rn/b.md")]);
+    e.record(&lock, &[p("rn/a.md"), p("rn/b.md")], &meta("ab2"))
+        .unwrap()
+        .unwrap();
+    assert!(e.changed_paths().unwrap().is_empty());
+}
+
 /// Far back (more later changes than a rewind takes), reads replay forward
 /// on a scratch channel and agree with the rewind.
 #[test]

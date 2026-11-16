@@ -420,10 +420,12 @@ drifts from it.
 | `apply.place-new` | place one pulled new rune (in process) | 20 ms |
 | `bulk.1000` | `runes edit` of 1000 runes in one transaction | 1000 ms |
 
-Known misses at this tier, gates left failing: `cache.catch-up-1000`
-measured about 350 ms p95 after the index performance pass, and `bulk.1000`
-about 3 s. The standard tier was not rerun on the final code, so other gates
-are Shown only as of their last run. Not shown: targets with `gate=#false`
+Known misses at this tier, gates left failing: `bulk.1000` (p95 1296 ms)
+and `cache.catch-up-1000` (p95 355 ms), measured in a focused 30-run pass
+on 2026-11-16. Bulk writes now use the same file fsync as other writes;
+clean-file draft checks use cached recorded hashes. The full standard tier
+has not been rerun on this revision, so other gates are Shown only as of
+their last run. `fold.detect-1000` is not implemented. Not shown: targets with `gate=#false`
 in `benches/targets.kdl` and the 1M-rune tier (never run). The exchange (`sync.noop`,
 `pull.100`, `push.100`) is gated at the small tier only; `pull.500` and
 `clone` are measured, not gated ([docs/exchange-protocol.md](docs/exchange-protocol.md)). Some gates above have missed

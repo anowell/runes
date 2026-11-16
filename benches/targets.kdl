@@ -95,18 +95,20 @@ target "new.one" tier="standard" p95-ms=80 gate=#true owner="rn-6at"
 target "resolve.nocache" tier="standard" p95-ms=60 gate=#true owner="rn-6at"
 target "commit.one" tier="standard" p95-ms=50 gate=#true owner="rn-cjn"
 target "commit.100" tier="standard" p95-ms=760 gate=#true owner="rn-6at"
+// Store-wide commit finds the same 100 edits by a scan. Keeping clean-file
+// stats reduced p50 from 5.6-10.0s to 2.2-3.7s in three interleaved runs
+// (2026-11-13, load 9-17). Still ungated pending three quiet measurements.
+target "commit.store-100" tier="standard" gate=#false owner="rn-ghj"
 target "diff.one" tier="standard" p95-ms=20 gate=#true owner="rn-6at"
 target "commit.one" tier="smoke-1m" p95-ms=80 gate=#false owner="rn-6at"
 // rn-eg2: measured p95 22.9-38.5ms under load; gated at its 50ms cap.
 target "move.rewrite-refs" tier="standard" p95-ms=50 gate=#true owner="rn-eg2"
 target "comment.one" tier="standard" gate=#false owner="rn-ghj"
-// rn-ghj, plan targets at standard (three runs, load 11-19; p95):
-// fold.one 13.2/13.2/40.6ms (the 40.6 at load ~19); apply.place-new
-// 3.2/3.7/3.7ms. bulk.1000 MISSES the plan's 1s: p95 2753/3031/3873ms, p50
-// 1427-1760ms (one transaction, one commit; the record and index catch-up
-// take ~650ms, writing and reading 1000 files the rest). Left gated at the
-// plan value, so the standard tier fails until the in-memory bulk channel
-// (rn-idn) lands. fold.detect-1000 is not built.
+// Standard, three runs (2026-11-13, load 11-19): fold.one p95
+// 13.2/13.2/40.6ms; apply.place-new 3.2/3.7/3.7ms.
+// Focused 30-run pass (2026-11-16): bulk.1000 p50/p95 1115/1296ms with
+// file fsync restored and cached-hash draft checks; catch-up 215/355ms.
+// Both retain their failing plan gates. fold.detect-1000 remains deferred.
 target "fold.one" tier="standard" p95-ms=20 gate=#true owner="rn-ghj"
 target "apply.place-new" tier="standard" p95-ms=20 gate=#true owner="rn-ghj"
 target "bulk.1000" tier="standard" p95-ms=1000 gate=#true owner="rn-ghj"

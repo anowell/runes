@@ -701,6 +701,7 @@ fn main() {
         eprintln!("history-walks={}", engine::history_walks());
         eprintln!("index-ingests={}", cache::ingests());
         eprintln!("index-recorded-reads={}", cache::recorded_reads());
+        eprintln!("index-file-ingests={}", cache::file_ingests());
     }
     if let Err(err) = result {
         let message = with_hint(err.to_string());
@@ -980,12 +981,21 @@ fn file_at_revision(store: &Store, rel_path: &Path, revision: &str) -> Result<St
         .unwrap_or_default())
 }
 
-/// The file's text just before `revision`, empty if it did not exist.
-fn file_before_revision(store: &Store, rel_path: &Path, revision: &str) -> Result<String> {
+/// The file's text just before and just after `revision`, each empty if
+/// the file did not exist then.
+fn file_around_revision(
+    store: &Store,
+    rel_path: &Path,
+    revision: &str,
+) -> Result<(String, String)> {
     let hash = rune_revision(store, rel_path, revision)?;
-    Ok(engine_for(store)?
-        .file_at(rel_path, hash, false)?
-        .unwrap_or_default())
+    let mut texts = engine_for(store)?
+        .files_at(rel_path, &[(hash, false), (hash, true)])?
+        .into_iter()
+        .map(Option::unwrap_or_default);
+    let before = texts.next().unwrap_or_default();
+    let after = texts.next().unwrap_or_default();
+    Ok((before, after))
 }
 
 /// Move a rune file or container on disk and in the engine, so the next
@@ -5054,8 +5064,7 @@ fn run_bulk_edit(
                 }
                 None => {
                     if rendered != text {
-                        // Recorded below, in this command: no fsync each.
-                        runes_core::write_replace(&path, &rendered)?;
+                        runes_core::write_atomic(&path, &rendered)?;
                     }
                     plain.push(path);
                 }
@@ -6181,10 +6190,7 @@ fn run_diff(args: DiffArgs) -> Result<()> {
     // In process: no `pijul` or `jj` binary is spawned.
     let (before, after) = if let Some(rev) = &revision {
         // One change: the rune just before it against just after it.
-        (
-            file_before_revision(&store, rel_path, rev)?,
-            file_at_revision(&store, rel_path, rev)?,
-        )
+        file_around_revision(&store, rel_path, rev)?
     } else if let Some(from_rev) = &from {
         let before = file_at_revision(&store, rel_path, from_rev)?;
         let after = if let Some(to_rev) = &to {
