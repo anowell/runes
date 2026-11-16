@@ -1083,6 +1083,53 @@ fn bulk_edit_one_transaction() {
 }
 
 #[test]
+fn bulk_edit_checks_later_stores_before_writing_any_store() {
+    let s = setup("mos-bulk-stores");
+    let first = s.new_rune("First store");
+    let other_root = s.env.home().join("zz-other");
+    s.ok(&[
+        "store",
+        "init",
+        "other",
+        "--path",
+        other_root.to_str().unwrap(),
+    ]);
+    let other = s.json(&["new", "--project", "other:proj", "Other store", "--commit"]);
+    let other_id = other["id"].as_str().unwrap();
+    let other_path = PathBuf::from(other["path"].as_str().unwrap());
+    let duplicate = other_path.with_file_name(format!(
+        "{}--duplicate.md",
+        other_id.trim_start_matches("proj-")
+    ));
+    fs::copy(&other_path, &duplicate).unwrap();
+    let engine = Engine::open(&other_root).unwrap();
+    {
+        let lock = engine.lock_write().unwrap();
+        engine
+            .record(
+                &lock,
+                &[duplicate.strip_prefix(&other_root).unwrap().to_path_buf()],
+                &ChangeMeta::new("duplicate", Author::new("Other", "other@x")),
+            )
+            .unwrap();
+    }
+    let paths = [s.file(&first), other_path, duplicate];
+    let bytes: Vec<_> = paths.iter().map(|p| fs::read(p).unwrap()).collect();
+    let position = s.engine().channel_position().unwrap();
+    let other_position = engine.channel_position().unwrap();
+    let ambiguous = format!("other:{other_id}");
+    for rejected in ["other:", "other:proj-missing", ambiguous.as_str()] {
+        let out = s.run(&["edit", &first, rejected, "--label", "must-not-land"]);
+        assert!(!out.status.success(), "{rejected} was accepted");
+        for (path, before) in paths.iter().zip(&bytes) {
+            assert_eq!(fs::read(path).unwrap(), *before, "{rejected}: {path:?}");
+        }
+        assert_eq!(s.engine().channel_position().unwrap(), position);
+        assert_eq!(engine.channel_position().unwrap(), other_position);
+    }
+}
+
+#[test]
 fn bulk_edit_keeps_a_draft_with_unchanged_size_and_mtime() {
     let s = setup("mos-bulk-preserved-stat");
     let drafted = s.new_rune("Base A");

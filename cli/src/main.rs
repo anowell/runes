@@ -5006,7 +5006,7 @@ fn run_bulk_edit(
     let states = user_cfg.state_config()?;
     let mut by_store: Vec<(Store, Vec<String>)> = Vec::new();
     for id in ids {
-        let (store, _) = resolve_rune_id(&cfg, &user_cfg, &cwd, id)?;
+        let (store, _) = resolve_store_and_id(&cfg, &user_cfg, &cwd, None, id)?;
         match by_store.iter_mut().find(|(s, _)| s.path == store.path) {
             Some((_, list)) => list.push(id.clone()),
             None => by_store.push((store, vec![id.clone()])),
