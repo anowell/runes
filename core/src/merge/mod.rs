@@ -988,7 +988,7 @@ fn describe(view: &View, hist: &History, span: &[Item]) -> Result<String> {
     {
         let mut deleted_by = BTreeSet::new();
         for line in span.iter().filter_map(Item::line) {
-            for hash in authority::deleters_and_keepers(view, line.v)?.0 {
+            for hash in authority::deleting_changes(view, line.v)? {
                 if let Some(node) = hist.index.get(&hash).map(|i| &hist.nodes[*i]) {
                     if !node.runes {
                         deleted_by.insert(format!(

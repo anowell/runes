@@ -140,13 +140,8 @@ fn owners(view: &View, items: &[Item], s: usize, e: usize) -> Result<Vec<Hash>> 
     Ok(out)
 }
 
-/// For a line drawn in a deletion conflict: the changes that deleted an
-/// edge into its vertex, and those whose edges into it are alive.
-pub(super) fn deleters_and_keepers(
-    view: &View,
-    v: Vertex<ChangeId>,
-) -> Result<(Vec<Hash>, Vec<Hash>)> {
-    let (mut del, mut keep) = (Vec::new(), Vec::new());
+pub(super) fn deleting_changes(view: &View, v: Vertex<ChangeId>) -> Result<Vec<Hash>> {
+    let mut deleted = Vec::new();
     let t = view.txn.read();
     let ch = view.channel.read();
     let graph = t.graph(&*ch);
@@ -155,22 +150,19 @@ pub(super) fn deleters_and_keepers(
         pc::pristine::iter_adjacent(&*t, graph, v, EdgeFlags::PARENT, EdgeFlags::all())
     )? {
         let edge = e!("graph", edge)?;
-        if !edge.flag().contains(EdgeFlags::PARENT) || edge.flag().contains(EdgeFlags::PSEUDO) {
+        if !edge.flag().contains(EdgeFlags::PARENT | EdgeFlags::DELETED)
+            || edge.flag().contains(EdgeFlags::PSEUDO)
+        {
             continue;
         }
         let Some(h) = view.ext(edge.introduced_by())? else {
             continue;
         };
-        let to = if edge.flag().contains(EdgeFlags::DELETED) {
-            &mut del
-        } else {
-            &mut keep
-        };
-        if !to.contains(&h) {
-            to.push(h);
+        if !deleted.contains(&h) {
+            deleted.push(h);
         }
     }
-    Ok((del, keep))
+    Ok(deleted)
 }
 
 /// Every line of `items[s..e]` (nested conflicts included) to `plan.delete`.

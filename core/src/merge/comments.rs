@@ -103,9 +103,10 @@ impl Regions {
                     }
                 }
                 Item::Line(line) => {
-                    let heading = states
-                        .iter_mut()
-                        .fold(true, |all, state| state.push(&line.text) && all);
+                    let mut heading = true;
+                    for state in &mut states {
+                        heading &= state.push(&line.text);
+                    }
                     let comment = states.iter().all(|s| s.started);
                     let entry = lines.entry((line.v, line.start)).or_insert((true, true));
                     entry.0 &= comment;
