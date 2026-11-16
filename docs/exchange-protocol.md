@@ -132,6 +132,11 @@ Every request is `{"op": "<name>", ...}`; the first must be `hello`.
 | `put` | `hashes` | `applied`, `paths`, `conflicts`, `drafts_kept`, `signatures: [[hash, why]]`, optional `dangling: [[rune, target]]` and `cycles: [[rune, target]]`, `state` | (client sends one raw frame per hash before the reply) |
 | `bye` | | `ok` | the server closes |
 
+An authority's `dangling` and `cycles` lists are current session snapshots: each
+batch rechecks unresolved sources from earlier batches, so a target created later
+or a repaired cycle removes its earlier warning. Missing optional fields mean no
+reported domain conflicts. No full-store scan is required.
+
 A store id is `<64 hex digits>.<epoch year>`. Replicas of one store share it
 (their root change is a fixed function of it); a `hello` naming another id
 is refused: different stores never sync (Shown:

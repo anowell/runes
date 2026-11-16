@@ -238,6 +238,7 @@ pub struct Server {
     /// in conflict ([`crate::merge::settle_as_authority`]) and says so at
     /// `hello`.
     authority: bool,
+    domain_pending: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 /// A store whose engine directory (`engine::DOT_DIR`) holds this file is its store's authority when
@@ -299,6 +300,7 @@ impl Server {
             version: None,
             created: false,
             authority: false,
+            domain_pending: Default::default(),
         }
     }
 
@@ -478,10 +480,25 @@ impl Server {
         let mut dangling = Vec::new();
         let mut cycles = Vec::new();
         let conflicts = if self.authority && !paths.is_empty() {
+            let mut pending = self
+                .domain_pending
+                .lock()
+                .map_err(|_| Error::new("exchange: domain report lock poisoned"))?;
             let lock = engine.lock_write()?;
-            let (report, incoming) = crate::merge::settle_as_authority(engine, &lock, &paths)?;
+            let mut checked = paths.clone();
+            for id in pending.iter() {
+                checked.extend(crate::layout::resolve(engine.root(), id)?);
+            }
+            checked.sort();
+            checked.dedup();
+            let (report, incoming) = crate::merge::settle_as_authority(engine, &lock, &checked)?;
             dangling = report.dangling;
             cycles = report.cycles;
+            *pending = dangling
+                .iter()
+                .chain(&cycles)
+                .map(|(id, _)| id.clone())
+                .collect();
             paths.extend(incoming.written);
             drafts_kept.extend(report.drafts_kept);
             paths.sort();
@@ -859,8 +876,9 @@ pub fn push(
         report.conflicts.extend(r.conflicts);
         report.drafts_kept.extend(r.drafts_kept);
         report.signatures.extend(r.signatures);
-        report.dangling.extend(r.dangling);
-        report.cycles.extend(r.cycles);
+        // Each reply rechecks unresolved sources from earlier batches in this session.
+        report.dangling = r.dangling;
+        report.cycles = r.cycles;
         report.state = their_state(r.state)?;
         batch.clear();
         Ok(())

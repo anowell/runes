@@ -1716,3 +1716,33 @@ fn dependency_warnings_are_optional_and_bounded_on_the_wire() {
     reply["dangling"] = serde_json::json!(vec![["rn-a", "rn-missing"]; 10_001]);
     assert!(read(reply).is_err());
 }
+
+#[test]
+fn multi_batch_push_rechecks_earlier_dependency_warnings() {
+    let (source, hub) = pair("authority-batches");
+    let path = source.new_rune("source", "start");
+    {
+        let lock = source.engine.lock_write().unwrap();
+        for n in 0..1000 {
+            let text = rune("source", &format!("edit {n}")).replacen(
+                "}\n---",
+                "  dep \"rn-late\"\n  dep \"rn-missing\"\n}\n---",
+                1,
+            );
+            fs::write(source.root.join(&path), text).unwrap();
+            source
+                .engine
+                .record(&lock, std::slice::from_ref(&path), &meta("edit"))
+                .unwrap();
+        }
+    }
+    source.new_rune("late", "arrives in the final batch");
+    let mut server = hub.server().with_authority(true);
+    let report = exchange::push(&source.engine, &mut server, "hub", None).unwrap();
+    assert!(report.sent.len() > 1000);
+    assert_eq!(
+        report.report.dangling,
+        vec![("rn-source".into(), "rn-missing".into())]
+    );
+    assert!(hub.read(&path).contains("dep \"rn-late\""));
+}
