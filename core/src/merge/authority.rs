@@ -68,7 +68,7 @@ type Insert = (
 /// What to do to the drawn file.
 #[derive(Default)]
 struct Plan<'a> {
-    cyclic: bool,
+    separators: std::collections::HashMap<(Vertex<ChangeId>, pc::pristine::ChangePosition), String>,
     delete: Vec<&'a Line>,
     /// Lines deleted by some change and kept: their deleted edges are
     /// made alive again (Pijul's own resurrection), so each line keeps its
@@ -317,8 +317,6 @@ fn in_comments(view: &View, l: &Line) -> Result<bool> {
 /// What stays of a conflict.
 #[derive(Default)]
 struct Settled<'a> {
-    /// The text that stays, in order.
-    kept: String,
     /// The lines that stay, as drawn (joins are made between them).
     lines: Vec<&'a Line>,
 }
@@ -365,7 +363,6 @@ fn walk<'a>(
             Item::Begin(_) => {
                 let end = matching_end(items, i);
                 let inner = settle(view, hist, items, i, end, plan)?;
-                out.kept.push_str(&inner.kept);
                 out.lines.extend(inner.lines);
                 i = end + 1;
                 continue;
@@ -373,7 +370,6 @@ fn walk<'a>(
             Item::Line(l) if zombie => {
                 let (del, keep) = deleters_and_keepers(view, l.v)?;
                 if del.is_empty() {
-                    out.kept.push_str(&l.text);
                     out.lines.push(l);
                 } else {
                     // Only a person's deletion counts: a Runes resolution
@@ -400,13 +396,11 @@ fn walk<'a>(
                         plan.delete.push(l);
                     } else {
                         plan.resurrect.push(l);
-                        out.kept.push_str(&l.text);
                         out.lines.push(l);
                     }
                 }
             }
             Item::Line(l) => {
-                out.kept.push_str(&l.text);
                 out.lines.push(l);
             }
             _ => {}
@@ -529,26 +523,32 @@ fn order_conflict<'a>(
         headed += usize::from(role == Role::Headed);
     }
     let mut lines = Vec::new();
-    let mut separators = std::collections::HashMap::new();
     for &(s, t, sep) in &pieces {
         let mut piece = Settled::default();
         walk(view, hist, items, s, t, false, plan, &mut piece)?;
         if let Some(first) = piece.lines.iter().find(|l| !l.v.change.is_root()) {
             if !sep.is_empty() {
-                separators.insert((first.v, first.start), sep);
+                plan.separators
+                    .insert((first.v, first.start), sep.to_string());
             }
         }
         lines.extend(piece.lines.into_iter().filter(|l| !l.v.change.is_root()));
     }
+    Ok(Settled { lines })
+}
+
+fn join_lines(view: &View, lines: Vec<&Line>, plan: &mut Plan) -> Result<bool> {
     let Some((lines, children)) = causal_lines(view, lines)? else {
-        plan.cyclic = true;
-        return Ok(Settled::default());
+        return Ok(false);
     };
     let deleted: std::collections::HashSet<_> = plan.delete.iter().map(|l| l.v).collect();
-    let mut out = Settled::default();
     let mut prev: Option<&Line> = None;
     for line in lines {
-        let sep = separators.get(&(line.v, line.start)).copied().unwrap_or("");
+        let sep = plan
+            .separators
+            .get(&(line.v, line.start))
+            .map(String::as_str)
+            .unwrap_or("");
         if let Some(p) = prev {
             let connected = if p.v == line.v {
                 p.end == line.start
@@ -563,12 +563,9 @@ fn order_conflict<'a>(
                 ));
             }
         }
-        out.kept.push_str(sep);
-        out.kept.push_str(&line.text);
-        out.lines.push(line);
         prev = Some(line);
     }
-    Ok(out)
+    Ok(true)
 }
 
 type Children = std::collections::HashMap<Vertex<ChangeId>, Vec<Vertex<ChangeId>>>;
@@ -707,6 +704,7 @@ pub(crate) fn build(
     let again = in_place_failed(view, hist)?;
     let heading = super::comments::heading(items);
     let mut plan = Plan::default();
+    let mut kept = Vec::new();
     for (b, e) in spans {
         if b < fence {
             continue;
@@ -716,9 +714,10 @@ pub(crate) fn build(
         if again && !heading.is_some_and(|h| b > h) {
             return Ok(Outcome::Escalate(ESCALATED.to_string()));
         }
-        settle(view, hist, items, b, e, &mut plan)?;
+        kept.extend(settle(view, hist, items, b, e, &mut plan)?.lines);
     }
-    if plan.cyclic {
+    // Nested choices must share one order; independently planned joins can cycle.
+    if !join_lines(view, kept, &mut plan)? {
         return Ok(Outcome::Escalate("the kept comment vertices already form a cycle; their content and authorship were preserved".into()));
     }
     if plan.delete.is_empty() && plan.insert.is_empty() && plan.resurrect.is_empty() {
