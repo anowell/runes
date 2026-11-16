@@ -886,6 +886,7 @@ fn touched(
 }
 
 struct Inserter<'c> {
+    conn: &'c Connection,
     row: rusqlite::CachedStatement<'c>,
     fts: rusqlite::CachedStatement<'c>,
     dep: rusqlite::CachedStatement<'c>,
@@ -895,10 +896,10 @@ struct Inserter<'c> {
 impl<'c> Inserter<'c> {
     fn new(conn: &'c Connection) -> Result<Self> {
         Ok(Inserter {
+            conn,
             row: conn.prepare_cached(
                 "INSERT INTO runes (path, id, short_id, project, kind, status, state, assignee, title, labels, archived, conflict, vertex, created, updated, size, mtime_ns, hash, recorded, touched)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-                 RETURNING rowid"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"
             )?,
             fts: conn.prepare_cached("INSERT INTO rune_fts (rowid, title, body) VALUES (?1, ?2, ?3)")?,
             dep: conn.prepare_cached("INSERT OR IGNORE INTO rune_deps (rune, dep_id) VALUES (?1, ?2)")?,
@@ -917,37 +918,35 @@ impl<'c> Inserter<'c> {
         recorded: Option<&str>,
     ) -> Result<i64> {
         let e = &s.entry;
-        let rowid: i64 = self.row.query_row(
-            params![
-                s.rel,
-                e.id,
-                e.short_id(),
-                e.project(),
-                e.kind,
-                e.status,
-                e.state(),
-                e.assignee,
-                e.title,
-                e.labels.join(","),
-                archived_code(e),
-                e.conflict,
-                vertex,
-                created,
-                updated,
-                s.stat.size,
-                s.stat.mtime_ns,
-                s.hash,
+        self.row.execute(params![
+            s.rel,
+            e.id,
+            e.short_id(),
+            e.project(),
+            e.kind,
+            e.status,
+            e.state(),
+            e.assignee,
+            e.title,
+            e.labels.join(","),
+            archived_code(e),
+            e.conflict,
+            vertex,
+            created,
+            updated,
+            s.stat.size,
+            s.stat.mtime_ns,
+            s.hash,
+            recorded,
+            touched(
+                vertex.is_some(),
                 recorded,
-                touched(
-                    vertex.is_some(),
-                    recorded,
-                    &s.hash,
-                    updated,
-                    s.stat.mtime_ns
-                )
-            ],
-            |r| r.get(0),
-        )?;
+                &s.hash,
+                updated,
+                s.stat.mtime_ns
+            )
+        ])?;
+        let rowid = self.conn.last_insert_rowid();
         // An unparsable file's title comes from its name: search sees only
         // its text.
         let fts_title = if e.conflict >= scan::UNPARSABLE {
