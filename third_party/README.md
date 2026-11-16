@@ -44,3 +44,6 @@ those four declarations disabled previously passed the available 158 tests
 (2 ignored; 10 ignored doctests). Reproducing that upstream-only check requires
 an isolated copy, documenting those exclusions rather than inventing the
 missing tests or modifying this dependency to hide them.
+
+Use the repository's normal `cargo fmt` command. `cargo fmt --all` also
+traverses path dependencies and fails on those unpublished test modules.

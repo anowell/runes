@@ -1285,15 +1285,33 @@ fn sync_trial_full_pinned(seed: u64, rounds: usize, log: &mut Vec<String>) -> Re
             let rel = v["relPath"].as_str().unwrap_or_default().to_string();
             let engine = Engine::open(&ms[*r].store()).unwrap();
             let recorded = engine.recorded_text(Path::new(&rel)).ok().flatten();
-            return Err(full_failure(
+            let written = fs::read_to_string(ms[*r].store().join(&rel)).unwrap_or_default();
+            let mut f = full_failure(
                 FailureKind::CommandFailed,
                 BTreeSet::from([id.clone()]),
                 format!(
                     "r{r}: {id} still modified after commit\n--- disk\n{}\n--- recorded\n{}",
-                    fs::read_to_string(ms[*r].store().join(&rel)).unwrap_or_default(),
-                    recorded.unwrap_or_default()
+                    written,
+                    recorded.as_deref().unwrap_or_default()
                 ),
-            ));
+            );
+            // A truthful recorded hash exposes bug 3 here, before the next
+            // sync folds this mismatch as a draft. Keep that observed failure,
+            // with replay proof; unrelated command failures remain unknown.
+            if prose_resolved.contains(id) && came_back.contains(id) {
+                let replayed = testing::log(&engine)
+                    .and_then(|log| testing::text_replayed(&engine, Path::new(&rel), &log));
+                if let (Some(recorded), Ok(replayed)) = (&recorded, replayed) {
+                    if recorded == &replayed && same_cycle_payload(&written, &replayed) {
+                        f.kind = FailureKind::NotSettled;
+                        f.prose_resolved.insert(id.clone());
+                        f.symptoms
+                            .insert(id.clone(), BTreeSet::from([Symptom::CycleOrReorder]));
+                        f.detail.push_str("\nFresh replay reproduces the native cycle with every written payload line.\n");
+                    }
+                }
+            }
+            return Err(f);
         }
     }
     for attempt in 0..3 {
@@ -1423,6 +1441,25 @@ fn note_came_back_as_cycle(m: &Machine, id: &str, came_back: &mut BTreeSet<Strin
     }
 }
 
+/// A cycle may reorder lines; it must not excuse losing or duplicating one.
+fn same_cycle_payload(written: &str, replayed: &str) -> bool {
+    if has_markers(written) || !replayed.lines().any(|line| line == ">>>>>>> 0") {
+        return false;
+    }
+    let mut expected: Vec<_> = written.lines().collect();
+    let mut actual: Vec<_> = replayed
+        .lines()
+        .filter(|line| {
+            !line.starts_with(">>>>>>>")
+                && !line.starts_with("=======")
+                && !line.starts_with("<<<<<<<")
+        })
+        .collect();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    expected == actual
+}
+
 /// Whether every machine's recorded text of rune `id` is the same.
 fn recorded_states_agree<'a>(ms: impl Iterator<Item = &'a Machine>, id: &str) -> bool {
     let mut seen: BTreeSet<Option<String>> = BTreeSet::new();
@@ -1449,24 +1486,38 @@ fn recorded_states_agree<'a>(ms: impl Iterator<Item = &'a Machine>, id: &str) ->
 /// conflict holds that unread block and the root line, so the protocol
 /// escalates it (it never deletes a line it does not read). A person
 /// removes the markers in their draft and records it; replayed, that
-/// record draws as a cycle (`>>>>>>> 0`), so their working copy matches no
-/// drawing of the recorded state and the next pull folds it as a draft,
-/// leaving `draft (temporary)` markers on two replicas while the recorded
-/// states agree. Classified rn-c3w/3; replays exactly (pinned clock and
-/// randomness). Not minimised further.
+/// record draws as a cycle (`>>>>>>> 0`). Graph-derived recorded hashes
+/// now expose that mismatch immediately: it is still modified after commit.
+/// Fresh replay reproduces the native cycle without losing payload lines.
+/// Classified rn-c3w/3; replays exactly (pinned clock and randomness).
+/// Not minimised further.
 #[test]
 fn full_fuzz_f6042_is_bug3_through_an_escalated_frontmatter_conflict() {
     let mut log = Vec::new();
     match sync_trial_full(0xf6042, 40, &mut log) {
         Ok(()) => panic!("0xf6042 converged: bug 3 no longer reached; update the pin"),
-        Err(f) => assert_eq!(
-            classify(&f).map(|b| b.id),
-            Some("rn-c3w/3"),
-            "{:?} in {:?}\n{}",
-            f.kind,
-            f.files,
-            f.detail
-        ),
+        Err(f) => {
+            assert_eq!(f.kind, FailureKind::NotSettled, "{f:?}");
+            assert_eq!(classify(&f).map(|b| b.id), Some("rn-c3w/3"), "{f:?}");
+            // The same symptom never excuses a command error or comment loss.
+            for kind in [FailureKind::CommandFailed, FailureKind::CommentsLost] {
+                let mut unrelated = f.clone();
+                unrelated.kind = kind;
+                assert!(classify(&unrelated).is_none(), "{unrelated:?}");
+            }
+            assert!(same_cycle_payload(
+                "kept\n\ncomment\n",
+                ">>>>>>> 0\ncomment\n\nkept\n<<<<<<< 0\n"
+            ));
+            assert!(!same_cycle_payload(
+                "kept\n\ncomment\n",
+                ">>>>>>> 0\nkept\n\n<<<<<<< 0\n"
+            ));
+            assert!(!same_cycle_payload(
+                "kept\n\ncomment\n",
+                ">>>>>>> 0\nkept\n\ncomment\ncomment\n<<<<<<< 0\n"
+            ));
+        }
     }
 }
 
