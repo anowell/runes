@@ -100,6 +100,59 @@ fn resolve_reads_no_documents() {
 }
 
 #[test]
+fn batch_resolution_matches_independent_filename_lookups() {
+    let t = mixed_store();
+    for rel in [
+        "rn/0bd/abcde--unrecorded-duplicate.md",
+        "rn/_archive/child--conflicted.md",
+        "zz/0bd/abcde--other-project.md",
+        "rn/0bd/abcde--extra--long-id.md",
+    ] {
+        t.write(rel);
+        fs::write(t.root.join(rel), ">>>>>>> 0\nnot parseable frontmatter\n").unwrap();
+    }
+    // The filename filter, not parsing or an index, must find every holder.
+    // Overlapping accepted prefixes preserve the single-ID resolver semantics.
+    let ids = [
+        "rn-abcde",
+        "rn-abcde--extra",
+        "rn-child",
+        "rn-mlstn",
+        "rn-mold",
+        "rn-old",
+        "rn-arc",
+        "rn-nope",
+        "zz-abcde",
+        "zz-nope",
+        "rn-abcde",
+    ];
+    let before = model::parse_count();
+    let batch = layout::resolve_many(&t.root, ids).unwrap();
+    for id in ids {
+        assert_eq!(batch[id], layout::resolve(&t.root, id).unwrap(), "{id}");
+    }
+    assert_eq!(batch["rn-abcde"].len(), 3);
+    assert_eq!(batch["rn-child"].len(), 2);
+    assert_eq!(model::parse_count(), before);
+    assert!(layout::resolve_many(&t.root, []).unwrap().is_empty());
+    assert!(layout::resolve_many(&t.root, ["invalid"]).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn batch_resolution_keeps_the_same_non_utf8_filename_filter() {
+    use std::os::unix::ffi::OsStrExt;
+    let t = mixed_store();
+    let name = std::ffi::OsStr::from_bytes(b"abcde--\xff--draft.md");
+    fs::write(t.root.join("rn/0bd").join(name), "draft").unwrap();
+    let ids = ["rn-abcde", "rn-abcde--\u{fffd}"];
+    let batch = layout::resolve_many(&t.root, ids).unwrap();
+    for id in ids {
+        assert_eq!(batch[id], layout::resolve(&t.root, id).unwrap(), "{id}");
+    }
+}
+
+#[test]
 fn three_char_ids_still_resolve() {
     let t = mixed_store();
     assert_eq!(

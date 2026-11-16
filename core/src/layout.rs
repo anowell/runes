@@ -321,6 +321,49 @@ pub fn resolve(store: &Path, id: &str) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// Resolve several IDs with one directory traversal per project. Uses the same
+/// filename-only visitor as `resolve`, including unrecorded and unparsable files.
+/// Every requested ID is returned, with a sorted (possibly empty) path list.
+pub fn resolve_many<'a>(
+    store: &Path,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<std::collections::BTreeMap<String, Vec<PathBuf>>> {
+    use std::collections::BTreeMap;
+    let mut projects: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut out: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for id in ids {
+        let parsed = crate::model::parse_full_id(id)?;
+        projects
+            .entry(parsed.project)
+            .or_default()
+            .insert(format!("{}--", parsed.short), parsed.full.clone());
+        out.entry(parsed.full).or_default();
+    }
+    for (project, needles) in projects {
+        visit(
+            &store.join(&project),
+            Path::new(&project),
+            true,
+            &|name| {
+                needles
+                    .keys()
+                    .any(|needle| name.starts_with(needle.as_bytes()))
+            },
+            &mut |rel, name| {
+                for (needle, id) in &needles {
+                    if name.starts_with(needle.as_bytes()) {
+                        out.get_mut(id).unwrap().push(rel.clone());
+                    }
+                }
+            },
+        )?;
+    }
+    for paths in out.values_mut() {
+        paths.sort();
+    }
+    Ok(out)
+}
+
 /// The short ids of every rune of `project`, from its directory listings.
 pub fn project_ids(store: &Path, project: &str) -> Result<std::collections::HashSet<String>> {
     let mut out = std::collections::HashSet::new();
@@ -330,7 +373,7 @@ pub fn project_ids(store: &Path, project: &str) -> Result<std::collections::Hash
         true,
         &|_| true,
         &mut |_, name| {
-            if let Some((short, _)) = name.split_once("--") {
+            if let Some((short, _)) = String::from_utf8_lossy(name).split_once("--") {
                 out.insert(short.to_string());
             }
         },
@@ -370,7 +413,7 @@ fn visit(
     rel: &Path,
     descend: bool,
     want: &dyn Fn(&[u8]) -> bool,
-    found: &mut dyn FnMut(PathBuf, &str),
+    found: &mut dyn FnMut(PathBuf, &[u8]),
 ) -> Result<()> {
     let iter = match fs::read_dir(dir) {
         Ok(iter) => iter,
@@ -389,7 +432,7 @@ fn visit(
         if bytes.ends_with(b".md") {
             if is_rune_name && want(bytes) && entry.file_type()?.is_file() {
                 let name = os_name.to_string_lossy();
-                found(rel.join(&*name), &name);
+                found(rel.join(&*name), bytes);
             }
             continue;
         }
@@ -399,7 +442,7 @@ fn visit(
         let name = os_name.to_string_lossy();
         if is_rune_name {
             if want(bytes) && entry.path().join(MILESTONE_FILE).is_file() {
-                found(rel.join(&*name).join(MILESTONE_FILE), &name);
+                found(rel.join(&*name).join(MILESTONE_FILE), bytes);
             }
             visit_container(&entry.path(), &rel.join(&*name), want, found)?;
         } else if descend {
@@ -414,7 +457,7 @@ fn visit_container(
     dir: &Path,
     rel: &Path,
     want: &dyn Fn(&[u8]) -> bool,
-    found: &mut dyn FnMut(PathBuf, &str),
+    found: &mut dyn FnMut(PathBuf, &[u8]),
 ) -> Result<()> {
     for child in entries(dir)? {
         let name = child.file_name().to_string_lossy().to_string();
@@ -423,7 +466,7 @@ fn visit_container(
             && want(name.as_bytes())
             && child.file_type()?.is_file()
         {
-            found(rel.join(&name), &name);
+            found(rel.join(&name), name.as_bytes());
         }
     }
     Ok(())
