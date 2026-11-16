@@ -52,7 +52,7 @@ impl Engine {
         channel: &Channel,
         groups: &[(Vec<PathBuf>, ChangeMeta)],
     ) -> Result<Option<Vec<Option<ChangeHash>>>> {
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let workers = 2;
         #[cfg(test)]
         let workers = match std::env::var("RUNES_TEST_RECORD_WORKERS")
             .ok()
