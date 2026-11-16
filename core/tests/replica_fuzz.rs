@@ -1596,8 +1596,10 @@ impl Trial {
             .then(|| self.failure(FailureKind::Divergence, differ.clone(), detail));
         let out = checkout(&self.rs[0])?;
         if self.hub.is_some() && diverged.is_none() {
-            let paths: Vec<PathBuf> = out.keys().map(PathBuf::from).collect();
-            let domain = self.resolve(self.hub.expect("authority topology"), &paths)?;
+            let hub = self.hub.expect("authority topology");
+            // Checkout can draw another concurrent rename; resolve requires tracked names.
+            let paths = self.engine(hub).tracked_files().map_err(err("tracked"))?;
+            let domain = self.resolve(hub, &paths)?;
             let expected = dep_cycle(&out);
             let reported = match &expected {
                 Some(cycle) => cycle.iter().enumerate().all(|(i, id)| {
@@ -2187,6 +2189,18 @@ fn authority_comment_and_stale_marker_regressions_converge() {
             "0x{seed:x}"
         );
     }
+}
+
+#[test]
+fn authority_reports_cycles_after_concurrent_renames() {
+    let mut stats = BTreeMap::new();
+    let outcome = trial(0xa0f0_008f, 4, 40, false, true, &mut stats);
+    assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+    assert_eq!(
+        stats.get("trials_with_reported_dependency_cycles"),
+        Some(&1)
+    );
+    assert_eq!(stats.get("escalated_comments").copied().unwrap_or(0), 0);
 }
 
 #[test]
