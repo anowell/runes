@@ -1114,6 +1114,54 @@ fn save_does_not_overwrite_a_draft_written_during_the_save() {
     s.assert_clean();
 }
 
+fn bulk_refresh_keeps_foreign_draft(step: &str) {
+    let s = setup(&format!("mos-refresh-{step}"));
+    let drafted = s.new_rune("Foreign draft");
+    let other = s.new_rune("Other bulk rune");
+    let path = s.file(&drafted);
+    let out = paused(
+        &s,
+        step,
+        &["edit", &drafted, &other, "--label", "batch"],
+        || {
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(&path, format!("{text}\nFOREIGN DRAFT\n")).unwrap();
+        },
+    );
+    assert_eq!(
+        out.status.success(),
+        step == "commit-before-refresh",
+        "{}",
+        stderr(&out)
+    );
+    assert!(s.recorded(&other).contains("\"batch\""));
+    assert!(!s.recorded(&drafted).contains("FOREIGN DRAFT"));
+
+    let next = s.json(&["edit", &drafted, &other, "--label", "next"]);
+    let recorded = s.recorded(&drafted);
+    assert!(!recorded.contains("FOREIGN DRAFT"), "{step}: {recorded}");
+    assert!(recorded.contains("\"next\""), "{recorded}");
+    assert!(s.text(&drafted).contains("FOREIGN DRAFT"));
+    assert!(
+        next["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == drafted && row["modified"] == true),
+        "{next}"
+    );
+}
+
+#[test]
+fn bulk_refresh_keeps_skipped_draft_unrecorded() {
+    bulk_refresh_keeps_foreign_draft("commit-before-record");
+}
+
+#[test]
+fn bulk_refresh_keeps_postcommit_draft_unrecorded() {
+    bulk_refresh_keeps_foreign_draft("commit-before-refresh");
+}
+
 /// Black-box C1 matrix (local): a person hand-edits labels, a dep or the
 /// milestone (unrecorded) together with a body line; then a command on the
 /// same rune edits a field. Every hand-edited line is still in the file,

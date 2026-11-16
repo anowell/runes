@@ -1830,6 +1830,10 @@ fn commit_scope(
     }
     let recorded = engine.record_each(&lock, &groups)?;
     drop(lock);
+    #[cfg(debug_assertions)]
+    if std::env::var_os("RUNES_TEST_GUARD").is_some() {
+        runes_core::engine::pause_point("commit-before-refresh");
+    }
     let when = (recorded.iter().any(Option::is_some)).then(now_epoch_secs);
     let mut refreshed = paths.clone();
     refreshed.extend(

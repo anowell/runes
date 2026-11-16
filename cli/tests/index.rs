@@ -187,6 +187,64 @@ fn counters(out: &Output) -> BTreeMap<String, usize> {
 // ---- schema, rebuilds, deletion ----
 
 #[test]
+fn old_recorded_hash_cache_cannot_certify_a_foreign_draft() {
+    let s = setup("idx-old-recorded-hash");
+    let id = s.new_rune("Draft owner");
+    let other = s.new_rune("Other rune");
+    let path = s.file(&id);
+    let draft = format!("{}\nFOREIGN DRAFT\n", fs::read_to_string(&path).unwrap());
+    fs::write(&path, &draft).unwrap();
+    s.list(&["--all"]);
+    // Version 11 could promote an editor's bytes during a recorded batch refresh.
+    s.db()
+        .execute("UPDATE runes SET recorded = hash WHERE id = ?1", [&id])
+        .unwrap();
+    s.db().pragma_update(None, "user_version", 11).unwrap();
+
+    s.ok(&["edit", &id, &other, "--label", "owned"]);
+    let rel = path.strip_prefix(&s.path).unwrap();
+    let recorded = s.engine().recorded_bytes(rel).unwrap().unwrap();
+    assert!(!text(&recorded).contains("FOREIGN DRAFT"));
+    assert!(fs::read_to_string(path).unwrap().contains("FOREIGN DRAFT"));
+    assert_eq!(s.row(&[], &id).unwrap()["modified"], true);
+}
+
+#[test]
+fn unreadable_recorded_text_does_not_certify_a_foreign_draft() {
+    let s = setup("idx-unreadable-recorded-hash");
+    let id = s.new_rune("Draft owner");
+    let other = s.new_rune("Other rune");
+    s.ok(&["comment", &id, "-m", "Recorded comment"]);
+    let engine = s.engine();
+    let change = engine.change_file(engine.log(1, false).unwrap()[0].hash);
+    let saved = fs::read(&change).unwrap();
+    fs::write(&change, b"damaged change").unwrap();
+    let path = s.file(&id);
+    let draft = format!("{}\nFOREIGN DRAFT\n", fs::read_to_string(&path).unwrap());
+    fs::write(&path, &draft).unwrap();
+    s.remove_index();
+    s.list(&["--all"]);
+    let recorded: Option<String> = s
+        .db()
+        .query_row("SELECT recorded FROM runes WHERE id = ?1", [&id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(recorded, None);
+    assert_eq!(s.row(&[], &id).unwrap()["modified"], true);
+    let out = s.run(&["edit", &id, &other, "--label", "owned"]);
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), draft);
+
+    fs::write(change, saved).unwrap();
+    s.ok(&["edit", &id, &other, "--label", "owned"]);
+    let rel = path.strip_prefix(&s.path).unwrap();
+    let recorded = s.engine().recorded_bytes(rel).unwrap().unwrap();
+    assert!(!text(&recorded).contains("FOREIGN DRAFT"));
+    assert!(fs::read_to_string(path).unwrap().contains("FOREIGN DRAFT"));
+}
+
+#[test]
 fn cache_schema_mismatch_rebuilds() {
     let s = setup("idx-schema");
     let id = s.new_rune("Schema check");

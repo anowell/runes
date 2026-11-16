@@ -75,7 +75,7 @@ Index (not canonical, rebuildable; `core/src/index/`):
 
 ```text
 ~/.runes/cache/
-  <store>.index.sqlite        # sqlite, WAL; schema version (10) in PRAGMA user_version
+  <store>.index.sqlite        # sqlite, WAL; schema version (12) in PRAGMA user_version
   <store>.index.sqlite.lock   # serializes index writers
 ```
 
@@ -127,12 +127,16 @@ Freshness contract (Shown by the tests in `cli/tests/index.rs`):
   which `stat` every file of the scope (and pick up files created outside
   Runes). Agents that edit files directly run `runes commit <id>` or pass
   `--fresh`.
-- **Modified.** A row is `modified` when its content differs from what was
-  last recorded: known from the hash at record time, or read from the
-  channel when the row is written (for every tracked file during a rebuild,
-  and for the files of changes ingested from the channel), so a read never
-  reads recorded text (`first_full_read_after_a_rebuild_reads_no_recorded_text`).
-  A file's mtime is never taken as proof that it holds what was recorded.
+- **Modified.** A row is `modified` when its content differs from its
+  graph-derived recorded hash. Refreshing a writer's rows preserves that
+  hash: an editor may have changed the file after recording, or a batch
+  may have skipped it. Unreadable recorded content leaves the hash unknown;
+  the row is conservatively modified, and write commands read the graph or
+  fail before changing the draft.
+  Version 12 rebuilds older caches once to discard hashes that earlier
+  refreshes could have guessed from disk. A normal rebuild or catch-up
+  reads recorded text once, so subsequent reads do not
+  (`first_full_read_after_a_rebuild_reads_no_recorded_text`).
   Drafts (never recorded) are `draft`.
 - **History.** A per-file history (keyed by the file's inode vertex, so it
   follows moves) serves `log <id>` and created/updated times: the earliest
