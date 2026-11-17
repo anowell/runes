@@ -139,5 +139,7 @@ target "commit.merge-conflict" tier="small" p95-ms=500 gate=#true owner="rn-ghj"
 target "fold.one" tier="small" p95-ms=31 gate=#true owner="rn-ghj"
 target "sync.noop" tier="standard" p95-ms=50 gate=#true owner="rn-esd"
 target "sync.authority-noop" tier="standard" p95-ms=50 gate=#true owner="rn-25l"
-target "pull.100" tier="standard" gate=#false owner="rn-esd"
-target "push.100" tier="standard" gate=#false owner="rn-esd"
+// Baseline c854a107: 30 quiet samples, pull/push p95 262.8/259.9ms.
+// Accepted rule ceil(stored p95 * 1.5); evidence: baselines/remote-2026-11-16.json.
+target "pull.100" tier="standard" p95-ms=395 gate=#true owner="rn-esd"
+target "push.100" tier="standard" p95-ms=390 gate=#true owner="rn-esd"

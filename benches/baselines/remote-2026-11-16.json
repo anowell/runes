@@ -1,0 +1,50 @@
+{
+  "baseline_revision": "c854a107861669e9b5682133dcff8e65b74106bc",
+  "binary_sha256": "c1dc3f73a042802713f363da415e95a8b1dc768856abe9c3a5c12dc2b6463295",
+  "runner_sha256": "b95c98e7e09847106a2a56ac5daa528cdfe5a48ba51449b1e86a132ee80e42ef",
+  "baseline_json_sha256": "ac9cf9020fc321000a5b36fc3dd0c793562ac1ed00d4e6e50bee995cc4d9da25",
+  "rule": "ceil(stored baseline p95_ms * 1.5), whole milliseconds",
+  "individual_durations": "Not retained by existing runner; aggregate JSON/log preserved.",
+  "targets": {
+    "pull.100": {
+      "baseline_p95_ms": 262.8,
+      "multiplier": 1.5,
+      "ceiling_ms": 395,
+      "runs": 30
+    },
+    "push.100": {
+      "baseline_p95_ms": 259.9,
+      "multiplier": 1.5,
+      "ceiling_ms": 390,
+      "runs": 30
+    }
+  },
+  "fixture": {
+    "key": "2002925fa44c1e74",
+    "runes": 100000,
+    "edits": 20000,
+    "build_secs": null
+  },
+  "warmup_runs": 3,
+  "measured_runs": 30,
+  "engine": "pijul-core-1.0.0-beta.26",
+  "quiet_conditions": "No other team jobs; persistent loopback demo remained live; user activity was not monitored.",
+  "scenarios": {
+    "pull.100": {
+      "p50_ms": 254.1,
+      "p95_ms": 262.8,
+      "runs": 30
+    },
+    "push.100": {
+      "p50_ms": 248.3,
+      "p95_ms": 259.9,
+      "runs": 30
+    },
+    "sync.noop": {
+      "p50_ms": 6.8,
+      "p95_ms": 7.3,
+      "runs": 30
+    }
+  },
+  "baseline_exclusions": "Earlier 2f rows had 9/11 samples because of the nongated 60-second budget and a diagnosed repeated filename-scan regression. They did not qualify and set no caps."
+}
