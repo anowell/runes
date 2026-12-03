@@ -19,22 +19,22 @@ separate editor draft. Live conversion and binary replacement are user-run
 steps. Use the [jj conversion procedure](../README.md#converting-a-jj-store)
 for dry-run review, verification and rollback.
 
-Runehub has a separate Git history. Transfer `runehub-909f069d.bundle` and clone
-it alongside Runes if resuming the hub work:
+For hub work, clone the private Runehub repository alongside Runes from a
+GitHub account with access:
 
 ```sh
-git clone /path/to/runehub-909f069d.bundle runehub
-git -C runehub rev-parse HEAD
+git clone git@github.com:anowell/runehub.git runehub
 ```
 
-The expected hub revision is `909f069d3722442e15f3cceb9ed0eeda8d83a96e`.
-The bundle SHA-256 is
+Start with the [Runehub README](https://github.com/anowell/runehub/blob/main/README.md)
+on `main`. Its setup instructions stage the pinned Runes source at
+`runes/core` for the Runehub server manifest. The live demo uses an older
+revision and has its own runtime data and credentials.
+
+For an offline checkout of the historical Runehub snapshot, run
+`git clone /path/to/runehub-909f069d.bundle runehub`. That restores a detached
+checkout at `909f069d3722442e15f3cceb9ed0eeda8d83a96e`. The bundle SHA-256 is
 `750d081a2e259a6ba1c9aef5f344f5f7690a7ab84bd7502f6fbe6c2b656f20a6`.
-The bundle restores a detached checkout at that revision. Follow
-`runehub/server/README.md` or `runehub/deploy/README.md` to stage source with
-`RUNES_SOURCE` pointing to the Runes clone and `RUNES_REVISION` set to the
-accepted runtime above. The live demo uses an older revision and has its own
-runtime data and credentials.
 
 ## Accepted evidence from November 16, 2026
 
